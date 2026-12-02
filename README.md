@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/license-MIT-111111" alt="MIT">
   <img src="https://img.shields.io/npm/dm/@rmyndharis/aimhooman?label=downloads" alt="Downloads">
   <img src="https://img.shields.io/github/stars/rmyndharis/aimhooman?style=social" alt="GitHub Stars">
-  <a href="https://buymeacoffee.com/rmyndharis"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
+  <a href="https://github.com/sponsors/rmyndharis"><img src="https://img.shields.io/badge/GitHub_Sponsors-support-EA4AAA?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors"></a>
 </p>
 
 <p align="center">aimhooman: <i>AI works. Hoomans ship.</i></p>
@@ -154,9 +154,9 @@ by participating you agree to abide by it. To report a security issue, see
 
 ## Support
 
-If aimhooman keeps your Git history clean, you can support its development by buying me a coffee.
+If aimhooman keeps your Git history clean, you can support its development on [GitHub Sponsors](https://github.com/sponsors/rmyndharis).
 
-<a href="https://buymeacoffee.com/rmyndharis"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"/></a>
+<a href="https://github.com/sponsors/rmyndharis"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
 
 ## License
 

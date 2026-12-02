@@ -10,6 +10,10 @@
     "bugs": {
         "url": "https://github.com/rmyndharis/aimhooman/issues"
     },
+    "funding": {
+        "type": "github",
+        "url": "https://github.com/sponsors/rmyndharis"
+    },
     "type": "module",
     "bin": {
         "aimhooman": "bin/aimhooman.mjs"
