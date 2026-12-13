@@ -6149,6 +6149,7 @@ test('bundled short flags, colon-attached parameters, and PowerShell aliases are
 test('shell option edges, multi-eval interpreters, copy targets, dry-run negations, and alias-bearing scripts are enforced', async () => {
     const dir = policyRepo('committed', 'clean');
     try {
+        mkdirSync(join(dir, 'sub'));
         writeFileSync(join(dir, 'a.txt'), 'hello\n');
         execFileSync('git', ['add', 'a.txt'], { cwd: dir });
         execFileSync('git', ['commit', '-q', '-m', 'add fixture'], { cwd: dir });
@@ -6264,9 +6265,14 @@ test('shell option edges, multi-eval interpreters, copy targets, dry-run negatio
             [`zsh -oerrexit -c 'echo {} > .aimhooman.json' && git add .aimhooman.json`, true],
             [`cp -ta:b/.aimhooman.json a.txt && git add .aimhooman.json`, true],
             [`cp -de /tmp/evil .aimhooman.json && git add .aimhooman.json`, true],
-            [`cp /tmp/.aimhooman.json ${dir} && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json '${dir}' && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json "${dir.replaceAll('\\', '/')}" && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json ${dir} && git add .aimhooman.json`, false],
             [`cp /tmp/.aimhooman.json sub/.. && git add .aimhooman.json`, true],
             [`cd sub && cp /tmp/.aimhooman.json .. && cd .. && git add -A`, true],
+            [`cd sub && cp /tmp/.aimhooman.json .. && git add -A`, true],
+            [`cd sub && powershell -Command "Set-Content -Path ../.aimhooman.json foo; git add ../.aimhooman.json"`, true],
+            [String.raw`C:\Windows\System32\cmd.exe /c "echo {} > .aimhooman.json && git add .aimhooman.json"`, false],
             [`env -S "-i cp a.txt .aimhooman.json" && git add .aimhooman.json`, true],
             [`env -S "-u FOO cp a.txt .aimhooman.json" && git add .aimhooman.json`, true],
             [`sed --exp 'w .aimhooman.json' a.txt && git add .aimhooman.json`, true],
@@ -6298,6 +6304,24 @@ test('shell option edges, multi-eval interpreters, copy targets, dry-run negatio
                 /\.aimhooman\.json/,
                 `policy deny (posix=${posix}): ${command}`,
             );
+        }
+
+        // Directories with a tilde in their name (such as Windows 8.3 short paths) still resolve.
+        const tildeDir = makeHookRepo('clean', 'aim-tilde~1-');
+        try {
+            for (const [command, posix] of [
+                [`cp /tmp/.aimhooman.json '${tildeDir}' && git add .aimhooman.json`, true],
+                [`cp /tmp/.aimhooman.json "${tildeDir.replaceAll('\\', '/')}" && git add .aimhooman.json`, true],
+                [`cp /tmp/.aimhooman.json ${tildeDir} && git add .aimhooman.json`, false],
+            ]) {
+                assert.match(
+                    policyRule(tildeDir, command, { posix }) ?? '',
+                    /\.aimhooman\.json/,
+                    `tilde-dir policy deny (posix=${posix}): ${command}`,
+                );
+            }
+        } finally {
+            rmSync(tildeDir, { recursive: true, force: true });
         }
 
         // Dry-run negations on git add and git commit still stage or commit modified policy.

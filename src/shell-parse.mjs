@@ -33,7 +33,7 @@ export function parseGit(cmd, initialCwd = process.cwd(), { posix = true } = {})
                 }
             }
         }
-        return parsed;
+        return { ...parsed, initialCwd };
     } finally {
         if (outermost) writtenInLine = null;
     }

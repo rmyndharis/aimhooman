@@ -9,6 +9,7 @@
 // change to a tracked file, a new file, an ignored one, none), and each add or
 // commit takes some of those: add -u and commit -a take only tracked changes,
 // add -A and a pathspec take new files too, and only add -f takes an ignored one.
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { canonicalPath } from './git-path.mjs';
 import { gitBuf, openRepo } from './gitx.mjs';
@@ -266,7 +267,9 @@ const POLICY_PS_OTHER_VALUE_FLAG = /^-(?:fi|fil|filt|filte|filter|in|inc|incl|in
 const POLICY_PS_SWITCH_FLAG = /^-(?:fo|for|forc|force|re|rec|recu|recur|recurs|recurse|pas|pass|passt|passth|passthr|passthru|con|cont|conta|contai|contain|containe|container|conf|confi|confir|confirm|wh|wha|what|whati|whatif)(?::.*)?$/i;
 
 function namesFile(word, posix) {
-    const raw = posix ? String(word || '') : String(word || '').replaceAll('\\', '/');
+    const raw = (!posix || process.platform === 'win32')
+        ? String(word || '').replaceAll('\\', '/')
+        : String(word || '');
     const check = (value) => {
         const path = value.toLowerCase();
         return path === POLICY_FILE || path.endsWith(`/${POLICY_FILE}`);
@@ -277,13 +280,54 @@ function namesFile(word, posix) {
     return unescaped !== raw && check(unescaped);
 }
 
+function expandHomePath(value, posix) {
+    if (value === '~') return homedir();
+    if (value.startsWith('~/') || (!posix && value.startsWith('~\\'))) {
+        return resolve(homedir(), value.slice(2));
+    }
+    return value;
+}
+
+function commandBaseName(word, posix) {
+    const clean = unescapeNonPosix(word, posix);
+    const norm = (!posix || process.platform === 'win32') ? clean.replaceAll('\\', '/') : clean;
+    return basename(norm).toLowerCase().replace(/\.exe$/, '');
+}
+
 function isPolicyDir(dest, posix, { root = null, cwd = null } = {}) {
     const clean = unescapeNonPosix(dest, posix);
     if (/^\.(?:[/\\]\.?)*$/.test(clean)) return true;
-    if (!root || !clean || /[$`~*?[\]{}]/.test(clean)) return false;
+    if (!root || !clean || /[$`*?[\]{}]/.test(clean)) return false;
+    const expanded = expandHomePath(clean, posix);
+    if (expanded.startsWith('~')) return false;
     const base = cwd || root;
-    const norm = posix ? clean : clean.replaceAll('\\', '/');
-    return physical(resolve(base, norm)).toLowerCase() === physical(root).toLowerCase();
+    const norm = (!posix || process.platform === 'win32') ? expanded.replaceAll('\\', '/') : expanded;
+    const rootPath = physical(root).toLowerCase();
+    if (physical(resolve(base, norm)).toLowerCase() === rootPath) return true;
+    if (process.platform === 'win32' && posix) {
+        const msys = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(norm);
+        if (msys && physical(resolve(base, `${msys[1]}:/${msys[2] ?? ''}`)).toLowerCase() === rootPath) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function stepUnitCwd(unitCwd, args, posix) {
+    if (!unitCwd) return unitCwd;
+    const target = args[0] === '--' ? args[1] : args.find((arg) => !arg.startsWith('-'));
+    if (!target) return posix ? homedir() : unitCwd;
+    if (target === '-' || /[$`*?[\]{}]/.test(target)) return unitCwd;
+    const clean = (!posix || process.platform === 'win32')
+        ? unescapeNonPosix(target, posix).replaceAll('\\', '/')
+        : target;
+    const expanded = expandHomePath(clean, posix);
+    if (expanded.startsWith('~')) return unitCwd;
+    if (process.platform === 'win32' && posix) {
+        const msys = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(expanded);
+        if (msys) return resolve(unitCwd, `${msys[1]}:/${msys[2] ?? ''}`);
+    }
+    return resolve(unitCwd, expanded);
 }
 
 function nonOptionOperands(args) {
@@ -544,7 +588,7 @@ function unwrapPolicyCommand(words, posix) {
     for (;;) {
         while (start < queue.length && /^[A-Za-z_]\w*=/.test(queue[start])) start += 1;
         if (start >= queue.length) break;
-        const wrapper = basename(queue[start]).toLowerCase();
+        const wrapper = commandBaseName(queue[start], posix);
         const spec = WRAPPER_SPECS.get(wrapper);
         if (!spec) break;
         const valOpts = spec.values;
@@ -607,14 +651,10 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
         const words = dropRedirects(shellWords(unit.text, 512, { escape: posix }));
         const cmdWords = unwrapPolicyCommand(words, posix);
         if (!cmdWords.length) continue;
-        const name = basename(unescapeNonPosix(cmdWords[0], posix)).toLowerCase().replace(/\.exe$/, '');
+        const name = commandBaseName(cmdWords[0], posix);
         const args = cmdWords.slice(1);
         if (name === 'cd' && unitCwd) {
-            const target = args[0] === '--' ? args[1] : args.find((arg) => !arg.startsWith('-'));
-            if (target && target !== '-' && !/[$`]/.test(target)) {
-                const norm = posix ? target : unescapeNonPosix(target, false).replaceAll('\\', '/');
-                unitCwd = resolve(unitCwd, norm);
-            }
+            unitCwd = stepUnitCwd(unitCwd, args, posix);
             continue;
         }
         if (depth < 8) {
@@ -662,26 +702,31 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
 function windowsPayloadCommands(text, posix, cwd, depth = 0) {
     if (depth >= 8) return [];
     const found = [];
+    let unitCwd = cwd;
     for (const unit of lineUnits(text, posix)) {
         const words = dropRedirects(shellWords(unit.text, 512, { escape: posix }));
         const cmdWords = unwrapPolicyCommand(words, posix);
         if (!cmdWords.length) continue;
-        const name = basename(unescapeNonPosix(cmdWords[0], posix)).toLowerCase().replace(/\.exe$/, '');
+        const name = commandBaseName(cmdWords[0], posix);
         const args = cmdWords.slice(1);
+        if (name === 'cd' && unitCwd) {
+            unitCwd = stepUnitCwd(unitCwd, args, posix);
+            continue;
+        }
         const nested = nestedShellPayload(cmdWords);
         if (nested !== null) {
-            found.push(...windowsPayloadCommands(nested, true, cwd, depth + 1));
+            found.push(...windowsPayloadCommands(nested, true, unitCwd, depth + 1));
             continue;
         }
         const winPayload = windowsShellPayload(name, args);
         if (winPayload !== null) {
-            const ran = parseGit(winPayload, cwd, { posix: false });
+            const ran = parseGit(winPayload, unitCwd, { posix: false });
             for (const candidate of ran.commands) {
                 if (candidate.verb === 'add' || candidate.verb === 'commit') {
                     found.push({ ...candidate, posix: false });
                 }
             }
-            found.push(...windowsPayloadCommands(winPayload, false, cwd, depth + 1));
+            found.push(...windowsPayloadCommands(winPayload, false, unitCwd, depth + 1));
         }
     }
     return found;
@@ -705,9 +750,10 @@ function hiddenAdd(text) {
 // PowerShell and cmd tools, where a backslash separates directories.
 export function policyChangeReason(parsed, command, { posix = true } = {}) {
     const text = String(command ?? '');
-    const initialCwd = parsed.commands[0]?.cwd || (() => {
+    const startCwd = parsed.initialCwd || (() => {
         try { return process.cwd(); } catch { return ''; }
     })();
+    const initialCwd = startCwd || parsed.commands[0]?.cwd || '';
     const winCommands = /\b(?:powershell|pwsh|cmd)(?:\.exe)?\b/i.test(text)
         ? windowsPayloadCommands(text, posix, initialCwd)
         : [];
@@ -744,9 +790,9 @@ export function policyChangeReason(parsed, command, { posix = true } = {}) {
     let here = null;
     try { here = repoAt(process.cwd()); } catch { /* a working directory that is gone */ }
     const states = new Map();
-    const stateOf = (repo, cwd) => {
+    const stateOf = (repo, fallbackCwd) => {
         if (!states.has(repo.root)) {
-            const writes = writesPolicy(text, posix, { root: repo.root, cwd: cwd || repo.root });
+            const writes = writesPolicy(text, posix, { root: repo.root, cwd: initialCwd || fallbackCwd || repo.root });
             states.set(repo.root, writes ? 'written' : policyState(repo));
         }
         return states.get(repo.root);
