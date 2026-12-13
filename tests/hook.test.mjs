@@ -5169,14 +5169,55 @@ test('standalone commands that remove or redirect Git hooks are refused while re
             }
             for (const command of [
                 'Remove-Item -Recurse -Force .git',
+                'Remove-Item -path .git -Recurse -Force',
+                'Remove-Item -Path:.git -Recurse -Force',
+                'Remove-Item -LiteralPath:.git -Recurse -Force',
                 'Move-Item .git .git.bak',
+                'Move-Item -path .git -Destination .git.bak',
+                'Move-Item -Path:.git -Destination:.git.bak',
                 'Rename-Item .git .git.bak',
+                'Rename-Item -path .git -NewName .git.bak',
+                'Rename-Item -Path:.git -NewName:.git.bak',
+                'Set-Content -path .git/[h]ooks/pre-commit foo',
+                'Set-Content -Path:.git/[h]ooks/pre-commit foo',
                 'rd /s /q .git',
                 'move .git .git.bak',
                 'ren .git .git.bak',
+                'cmd /c rd /s /q .git',
+                'cmd /c "rd /s /q .git"',
+                'cmd /c"rd /s /q .git"',
+                String.raw`cmd.exe /C "rd /s /q C:\repo\.git"`,
+                'pwsh -Command "Remove-Item -Recurse -Force .git"',
+                'pwsh -Command Remove-Item -Recurse -Force .git',
+                'pwsh -Command:"Remove-Item -Recurse -Force .git"',
+                'powershell -NoProfile -Command "Remove-Item -Path:.git -Recurse -Force"',
             ]) {
-                const out = await invokePreToolUse(dir, { tool_name: 'PowerShell', tool_input: { command } });
+                assert.equal(
+                    parseGit(command, undefined, { posix: false }).commands.some((c) => c.verb === 'aimhooman-hooks'),
+                    true,
+                    `non-posix: ${command}`,
+                );
+                const out = await decide(command);
                 assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
+                assert.match(out?.permissionDecisionReason || '', /Git hooks/i, `${profile}: ${command}`);
+            }
+            for (const command of [
+                'cmd /c "git push --no-verify"',
+                'pwsh -Command "git push --no-verify"',
+                'powershell -NoProfile -Command "git push --no-verify"',
+            ]) {
+                assert.equal(
+                    parseGit(command, undefined, { posix: false }).commands.some((c) => c.verb === 'push' && c.noVerify),
+                    true,
+                    `non-posix: ${command}`,
+                );
+                const out = await decide(command);
+                assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            if (profile === 'clean') {
+                for (const command of ['cmd /c dir', 'pwsh -Command "Get-ChildItem"']) {
+                    assert.equal(await decide(command), null, `${profile}: ${command}`);
+                }
             }
         } finally {
             rmSync(dir, { recursive: true, force: true });
@@ -5278,6 +5319,9 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `bun --frozen-lockfile 'data:text/javascript,1' | head`,
         `bun -q eval 'console.log(1)' | head`,
         `bun --cwd apps/web sh -c 'echo 1' | head`,
+        `bun run --elide-lines 10 sh -c 'echo 1' | head`,
+        `bun run --elide-lines 10 -e 'console.log(1)' | head`,
+        `ruby -S --frozen-string-literal sh echo hi | head`,
         `bun -c bunfig.toml -e 'console.log(1)' | head`,
         `bun --define FOO=1 -p '1+1' | head`,
         `bun -r 'data:text/javascript,console.log(1)' script.ts | head`,
@@ -5368,12 +5412,28 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `npx -c'a=1' echo ok | head`,
         `npm exec -- node -e 'console.log(1)' | head`,
         `npm exec -c 'echo 1' | head`,
+        `npm exec --yes true -c 'echo 1' | head`,
+        `npm exec --yes false -- node -e 'console.log(1)' | head`,
+        `npm --color always exec -- sh -c 'echo 1' | head`,
+        `npm --ignore-scripts false exec -- sh -c 'echo 1' | head`,
+        `npm --yes null exec -- sh -c 'echo 1' | head`,
+        `npm -y false exec -- sh -c 'echo 1' | head`,
+        `npm -sy false exec -- sh -c 'echo 1' | head`,
+        `npm --no-fund false exec -- sh -c 'echo 1' | head`,
+        `npm --color always --call 'echo 1' exec | head`,
         `npm --call='echo 1' exec -- jest | head`,
         `npm_config_call='echo 1' npm exec -- jest | head`,
         `npm x -- node -e 'console.log(1)' | head`,
         `npm explore pkg -- sh -c 'id' | head`,
+        `npx --yes true sh -c 'echo 1' | head`,
         `pnpm exec node -e 'console.log(1)' | head`,
         `pnpm exec -c 'echo 1' | head`,
+        `pnpm --shell-mode=true exec echo 'hi; echo 1' | head`,
+        `pnpm --offline false exec sh -c 'echo 1' | head`,
+        `pnpm --offline TRUE exec sh -c 'echo 1' | head`,
+        `pnpm --ignore-scripts false exec sh -c 'echo 1' | head`,
+        `pnpm --frozen-lockfile false exec sh -c 'echo 1' | head`,
+        `pnpm --store-dir with 10 sh -c 'echo 1' | head`,
         `pnpm dlx node -e 'console.log(1)' | head`,
         `pnpm sh -c 'echo 1' | head`,
         `pnpm --dir /tmp sh -c 'echo 1' | head`,
@@ -5384,17 +5444,28 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `pnpm with 10 sh -c 'echo 1' | head`,
         `pnpx node -e 'console.log(1)' | head`,
         `yarn exec node -e 'console.log(1)' | head`,
+        `yarn --production true exec sh -c 'echo 1' | head`,
+        `yarn --emoji true exec sh -c 'echo 1' | head`,
         `yarn dlx node -e 'console.log(1)' | head`,
         `yarn node -e 'console.log(1)' | head`,
         `bunx node -e 'console.log(1)' | head`,
+        `uv -n run sh -c 'echo 1' | head`,
+        `uv -p run sh -c 'echo 1' | head`,
+        `uv run --no-group test sh -c 'echo 1' | head`,
+        `uv run --no-extra echo sh -c 'echo 1' | head`,
+        `uv run --no-editable-package echo sh -c 'echo 1' | head`,
         `uv run python3 -c 'print(1)' | head`,
         `uv run --with requests python3 -c 'print(1)' | head`,
         `uv run -m timeit 'print(1)' | head`,
         `uv run bash -c 'echo 1' | head`,
         `uv tool run python3 -c 'print(1)' | head`,
+        `poetry -n run sh -c 'echo 1' | head`,
+        `poetry run -n sh echo hi | head`,
         `poetry run python3 -c 'print(1)' | head`,
+        `pdm -n run sh -c 'echo 1' | head`,
         `pdm run python3 -c 'print(1)' | head`,
         `rye run python3 -c 'print(1)' | head`,
+        `bundle -n exec sh -c 'echo 1' | head`,
         `bundle exec ruby -e 'puts 1' | head`,
         `bundle exec rake -e 'puts 1' | head`,
         `bundle exec sh -c 'echo 1' | head`,
@@ -5446,6 +5517,9 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `bun -br 'data:text/javascript,require("child_process").execSync("git commit --no-verify -m x")' script.ts`,
         `pnpm node -e 'require("child_process").execSync("git commit --no-verify -m x")'`,
         `pnpm python3 -c 'import subprocess; subprocess.run(["git", "commit", "--no-verify"])'`,
+        `pnpm --shell-mode=true exec "git commit --no-verify -m x"`,
+        `pnpm --shell-mode=true exec echo "hi; git commit --no-verify -m x"`,
+        `pnpm exec -c echo "hi; git commit --no-verify -m x"`,
     ]) {
         assert.equal(parseGit(command).commit, true, command);
     }
@@ -5505,6 +5579,7 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'bun --smol script.ts -e dev | tail',
             'bun -br ./preload.ts script.ts | head',
             'bun run build | tail',
+            'bun run --elide-lines 10 test | tail',
             'bun run script.ts | head',
             `bun run '.\\scripts\\build.ts' | head`,
             'bun run -r ./preload.ts script.ts | head',
@@ -5536,6 +5611,7 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'npx jest | tail',
             'npx -y tsc --noEmit | head',
             'npm exec -- jest | tail',
+            'npm --color always test | tail',
             'npm --if-present run test | tail',
             'npm --ignore-scripts ci | tail',
             'npm --offline test | tail',
@@ -5558,11 +5634,14 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'uv --preview run pytest | tail',
             'uv --isolated run pytest | tail',
             'uv --native-tls sync | tail',
+            'uv -n run pytest | tail',
+            'uv run --no-group dev pytest | tail',
             'uv run pytest | tail',
             'uv run pytest -m unit | tail',
             'uv run --with requests pytest | tail',
             'uv run -m pytest | tail',
             'uv run script.py | head',
+            'poetry -n run pytest | tail',
             'poetry run pytest | tail',
             'pdm run pytest | tail',
             'rye run pytest | tail',
