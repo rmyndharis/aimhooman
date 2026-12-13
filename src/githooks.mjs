@@ -1099,7 +1099,10 @@ fi
         ref:*) ;;
         *)
           if [ -n "$AIMHOOMAN_REF" ] && [ "$AIMHOOMAN_REF" != "$AIMHOOMAN_REST" ] && [ "$AIMHOOMAN_REF" != "HEAD" ]; then
-            aimhooman_policy_strict "$AIMHOOMAN_REF:.aimhooman.json" && { set +f; IFS=$AIMHOOMAN_IFS; return 0; }
+            AIMHOOMAN_REF_OID=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git rev-parse --verify -q "$AIMHOOMAN_REF" 2>/dev/null) || AIMHOOMAN_REF_OID=
+            if [ -n "$AIMHOOMAN_REF_OID" ]; then
+              aimhooman_policy_strict "$AIMHOOMAN_REF_OID:.aimhooman.json" && { set +f; IFS=$AIMHOOMAN_IFS; return 0; }
+            fi
           fi ;;
       esac
     fi
@@ -1121,7 +1124,7 @@ AIMHOOMAN_NODE=${shq(nodePath)}
 AIMHOOMAN_PATH=${shq(shellPathValue)}
 AIMHOOMAN_COMPILE_CACHE=${shq(compileCacheDir)}
 ${captureTree}${captureTransaction}${guardHelper}aimhooman_policy_strict() {
-  AIMHOOMAN_POLICY=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 git show "$1" 2>/dev/null) || return 1
+  AIMHOOMAN_POLICY=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "$1" 2>/dev/null) || return 1
   printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' && return 0
   printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' || return 0
   return 1
