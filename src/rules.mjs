@@ -2,6 +2,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeGitPath } from './git-path.mjs';
+import { stripBom } from './state.mjs';
 
 const RULES_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'rules');
 const KINDS = new Set(['path', 'message', 'code']);
@@ -405,7 +406,7 @@ function readPack(file, source, knownIds) {
     }
     let parsed;
     try {
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(stripBom(text));
     } catch (error) {
         throw new RulePackError(source, file, 'INVALID_JSON', `invalid JSON: ${error.message}`, error);
     }

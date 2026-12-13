@@ -15,7 +15,7 @@ import { loadRulesWithDiagnostics } from './rules.mjs';
 
 // A tiebreak for the one profile a range report has to name, not a strength
 // lattice. Clean and compliance are not ordered against each other: compliance
-// allows the six attribution rules clean blocks or reviews, no shipped rule runs
+// allows the attribution rules clean blocks or reviews, no shipped rule runs
 // the other way, and applyExplicitProfile refuses to move between them in either
 // direction. No single profile is truthful for a mixed range, so this only
 // settles which policy object gets reported — clean outranks compliance because

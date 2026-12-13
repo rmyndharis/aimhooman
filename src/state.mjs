@@ -76,7 +76,7 @@ export function loadProjectPolicy(root) {
 
 // Strip a single leading UTF-8 BOM: Node's utf8 decoder keeps it, and
 // JSON.parse rejects it with a misleading "invalid JSON" syntax error.
-function stripBom(text) {
+export function stripBom(text) {
     return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
 }
 
