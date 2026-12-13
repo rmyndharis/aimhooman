@@ -5,6 +5,7 @@
 // analysis only: nothing here touches a repository, policy, or output.
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
+import { globToRegExp } from './rules.mjs';
 
 // Each nested payload (sh -c, rebase --exec, a command-valued variable) is
 // parsed again. Real commands nest a few levels; past this many the line is
@@ -367,21 +368,52 @@ function parseGitLine(command, initialCwd, posix = true) {
     let stdinCode = false;
     const writtenFiles = writtenInLine;
     let echoedBefore = null;
+    const assignedProtectedPath = () => {
+        if (assignedHooks === undefined) {
+            const values = shellUnits(unitCmd)
+                .flatMap((unit) => shellWords(unit.text.trim(), Infinity, { escape: posix }))
+                .map((word) => word.replace(/^[({]+/, '').replace(/[)}]+$/, ''))
+                .filter(isAssignment)
+                .map((word) => word.slice(word.indexOf('=') + 1));
+            assignedDirectHooks = values.some((val) => namesGitInternals(val, true) || namesGlobalGitConfig(val));
+            assignedHooks = assignedDirectHooks || commandMayTouchHooks(['', ...values], '');
+        }
+        return assignedDirectHooks;
+    };
+    let assignedDirectHooks = false;
     // A command before Git can take the hooks away when its words name them,
     // when it runs inside .git (cd .git && rm -rf hooks), or when it expands a
     // word and the line assigns a value that names them (H=.git/hooks; rm -rf $H).
-    const prefixTouchesHooks = (tokens, text, cwd) => commandMayTouchHooks(tokens, text)
-        || (!FILE_READERS.has(shellExecutable(tokens[0])) && (insideGitDirectory(cwd)
-            || (/[$`]/.test(text) && (assignedHooks ??= commandMayTouchHooks(
-                shellWords(unitCmd).filter(isAssignment).map((word) => word.slice(word.indexOf('=') + 1)),
-                '',
-            )))));
-    let shellCwd = initialCwd;
-    const directoryStack = [];
+    const prefixTouchesHooks = (tokens, text, cwd) => commandMayTouchHooks(tokens, text, cwd)
+        || ((!FILE_READERS.has(shellExecutable(tokens[0])) && (insideGitDirectory(cwd)
+            || ((/[$`]/.test(text) || dirState.expandedCwd) && (assignedProtectedPath(), assignedHooks))))
+            || ((redirectTargets(text).some((target) => /[$`]/.test(target))
+                || (dirState.expandedCwd && redirectTargets(text).length > 0))
+                && (assignedProtectedPath(), assignedHooks)));
+    const directlyTampersHooks = (tokens, text, cwd) => {
+        if (writesProtectedPath(tokens, text, cwd)) return true;
+        const reader = DATA_ARGUMENT_PROGRAMS.has(shellExecutable(tokens[0]));
+        if (!reader && (
+            /--git-path\s+hooks\b/i.test(pathText(tokens, text))
+            || interpreterCodeTouchesHooks(tokens)
+        )) {
+            return true;
+        }
+        const targets = redirectTargets(text);
+        return ((!reader && (/[$`]/.test(text) || dirState.expandedCwd))
+            || targets.some((target) => /[$`]/.test(target))
+            || (dirState.expandedCwd && targets.length > 0))
+            && assignedProtectedPath();
+    };
+    const dirState = {
+        cwd: initialCwd,
+        directoryStack: [],
+        targetUncertain: false,
+        pathDialectUncertain: false,
+        expandedCwd: false,
+    };
     let subshellDepth = 0;
     let previousOperator = null;
-    let shellTargetUncertain = false;
-    let shellPathDialectUncertain = false;
     const definesShellFunction = SHELL_FUNCTION.test(cmd);
     const persistentEnvironmentRisk = new Set();
     let prefixRisk = false;
@@ -444,17 +476,17 @@ function parseGitLine(command, initialCwd, posix = true) {
             // An exported GIT_SSH_COMMAND runs under the Git commands after it.
             const exported = environmentCommands(words.filter(isAssignment));
             const text = exported.join('\n');
-            if (exported.length) mergeGitRun(parseGit(text, shellCwd), shellCwd);
+            if (exported.length) mergeGitRun(parseGit(text, dirState.cwd), dirState.cwd);
             continue;
         }
         // Stripping prefixes one word at a time is quadratic, and a real command
         // has a handful. Past the limit the line cannot be read in time.
         if (prefixChainTooLong(words)) {
             markUncertain();
-            commands.push(unreadableCommand(shellCwd));
+            commands.push(unreadableCommand(dirState.cwd));
             continue;
         }
-        let unwrapped = unwrapCommand(words, shellCwd);
+        let unwrapped = unwrapCommand(words, dirState.cwd);
         // time, timeout, nice and the like run the command after them with the
         // same argv, so that command is unwrapped again, env and all.
         for (let after = passthroughTarget(unwrapped.tokens); after; after = passthroughTarget(unwrapped.tokens)) {
@@ -476,9 +508,9 @@ function parseGitLine(command, initialCwd, posix = true) {
         }
         const admin = aimhoomanInvocation(toks) ?? expandedAimhoomanInvocation(toks, () => (setNames ??= namesSetIn(cmd)));
         if (admin) commands.push({ verb: 'aimhooman', ...admin, cwd: unwrapped.cwd });
-        let commandPathDialectUncertain = shellPathDialectUncertain
+        let commandPathDialectUncertain = dirState.pathDialectUncertain
             || unwrapped.pathDialectUncertain;
-        let commandTargetUncertain = shellTargetUncertain || unwrapped.targetUncertain;
+        let commandTargetUncertain = dirState.targetUncertain || unwrapped.targetUncertain;
         let commandExplicitTargetOption = unwrapped.explicitTargetOption;
         const nested = nestedShellPayload(toks);
         if (nested !== null) {
@@ -552,51 +584,14 @@ function parseGitLine(command, initialCwd, posix = true) {
             }
             continue;
         }
-        const directoryTokens = directoryCommandTokens(toks);
-        if (String(directoryTokens[0]).replace(/^[({]+/, '') === 'cd') {
-            const args = directoryTokens.slice(1);
-            const hasEndOfOptions = args[0] === '--';
-            const positionals = hasEndOfOptions ? args.slice(1) : args;
-            const path = positionals[0];
-            const directoryEnvironmentRisk = assignmentRiskNames(unwrapped.assignments)
-                .some((name) => name === 'CDPATH' || name === 'HOME');
-            if (unitInSubshell || unwrapped.targetUncertain) {
-                shellTargetUncertain = true;
-                shellPathDialectUncertain ||= shellPathIsAmbiguous(path);
-            } else if (positionals.length !== 1
-                || (!hasEndOfOptions && path?.startsWith('-'))
-                || path === '-'
-                || shellPathHasExpansion(path)) {
-                shellTargetUncertain = true;
-            } else {
-                shellCwd = resolveShellPath(shellCwd, path);
-                shellTargetUncertain ||= directoryExecutionUncertain
-                    || directoryEnvironmentRisk
-                    || cdpathMayRedirect(path)
-                    || (unit.operator !== '&&' && unit.operator !== null);
-                shellPathDialectUncertain ||= shellPathIsAmbiguous(path);
-            }
-            continue;
-        }
-        if ((unitInSubshell || unwrapped.targetUncertain)
-            && ['pushd', 'popd'].includes(shellExecutable(directoryTokens[0]))) {
-            shellTargetUncertain = true;
-            continue;
-        }
-        const stackChange = updateDirectoryStack(
+        if (applyDirectoryChange(
+            dirState,
             toks,
-            shellCwd,
-            directoryStack,
+            unwrapped,
             unit.operator,
-        );
-        if (stackChange) {
-            shellCwd = stackChange.cwd;
-            const directoryEnvironmentRisk = assignmentRiskNames(unwrapped.assignments)
-                .some((name) => name === 'CDPATH' || name === 'HOME');
-            shellTargetUncertain ||= directoryExecutionUncertain
-                || stackChange.uncertain
-                || directoryEnvironmentRisk;
-            shellPathDialectUncertain ||= stackChange.pathDialectUncertain;
+            directoryExecutionUncertain,
+            unitInSubshell,
+        )) {
             continue;
         }
         // printf -v NAME stores its output in NAME, a value this check never
@@ -609,7 +604,7 @@ function parseGitLine(command, initialCwd, posix = true) {
             if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(printfName)
                 || COMMAND_ENVIRONMENT.has(printfName)
                 || gitConfigEnvName(printfName)) {
-                commands.push(unreadableCommand(shellCwd));
+                commands.push(unreadableCommand(dirState.cwd));
             }
         }
         if (SHELL_CONTROL_DECLARATIONS.has(toks[0])) continue;
@@ -634,6 +629,9 @@ function parseGitLine(command, initialCwd, posix = true) {
             if (toks.length && (!READ_ONLY_SHELL_COMMANDS.has(basename(toks[0])) || hasFileRedirect(unit.text))) {
                 prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, unit.text);
                 prefixHooksRisk ||= prefixTouchesHooks(toks, unit.text, unwrapped.cwd);
+                if (directlyTampersHooks(toks, unit.text, unwrapped.cwd)) {
+                    commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
+                }
                 prefixRisk = true;
             }
             continue;
@@ -708,7 +706,7 @@ function parseGitLine(command, initialCwd, posix = true) {
                 });
                 for (const command of wrappedCommands(shellExecutable(g0), args)) texts.push(command.map(quoteShellWord).join(' '));
                 const program = interpreterCode(toks);
-                if (program && (SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) || CODE_RUNS_COMMANDS.test(program.code))) {
+                if (program && (program.shell || SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) || CODE_RUNS_COMMANDS.test(program.code))) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
                 }
                 const script = executedScript(toks);
@@ -733,9 +731,12 @@ function parseGitLine(command, initialCwd, posix = true) {
                 && !PASSTHROUGH_PREFIX_EXECUTORS.has(shellExecutable(g0))) {
                 prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, unit.text);
                 prefixHooksRisk ||= prefixTouchesHooks(toks, unit.text, unwrapped.cwd);
+                if (directlyTampersHooks(toks, unit.text, unwrapped.cwd)) {
+                    commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
+                }
                 prefixRisk = true;
                 if (CURRENT_SHELL_MUTATORS.has(shellExecutable(g0)) || definesShellFunction) {
-                    shellTargetUncertain = true;
+                    dirState.targetUncertain = true;
                 }
             }
             continue;
@@ -985,7 +986,9 @@ function parseGitLine(command, initialCwd, posix = true) {
         } else if (verb === 'config') {
             if (gitConfigMayMutate(toks.slice(i + 1))) {
                 prefixRisk = true;
-                prefixHooksRisk ||= commandMayTouchHooks(toks, unit.text);
+                const risk = gitConfigHookRisk(verbArgs, toks, unit.text, cwd);
+                prefixHooksRisk ||= risk.touches;
+                if (risk.tampers) commands.push({ verb: 'aimhooman-hooks', cwd });
             }
         } else if (verb === 'init') {
             // init copies the hook templates into the hooks directory, and
@@ -1146,7 +1149,7 @@ export function unwrapShellControl(input) {
 // The guard's own notes among the commands of a line: a script it is to read, an
 // aimhooman command, a write into its state. They are not Git, and a line that
 // holds only these has no Git command in it.
-const NOTE_VERBS = new Set(['aimhooman', 'aimhooman-state', 'script']);
+const NOTE_VERBS = new Set(['aimhooman', 'aimhooman-state', 'aimhooman-hooks', 'script']);
 
 export function hasGitCandidate(commands) {
     return commands.some((candidate) => !NOTE_VERBS.has(candidate.verb));
@@ -1807,6 +1810,67 @@ function stripCommandGrouping(tokens) {
     return words;
 }
 
+function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecutionUncertain, unitInSubshell) {
+    const directoryTokens = directoryCommandTokens(tokens);
+    if (String(directoryTokens[0]).replace(/^[({]+/, '') === 'cd') {
+        const args = directoryTokens.slice(1);
+        const hasEndOfOptions = args[0] === '--';
+        const positionals = hasEndOfOptions ? args.slice(1) : args;
+        const path = positionals[0];
+        const directoryEnvironmentRisk = assignmentRiskNames(unwrapped.assignments)
+            .some((name) => name === 'CDPATH' || name === 'HOME');
+        const hasExpansion = shellPathHasExpansion(path);
+        if (hasExpansion) state.expandedCwd = true;
+        if (unitInSubshell || unwrapped.targetUncertain) {
+            state.targetUncertain = true;
+            state.pathDialectUncertain ||= shellPathIsAmbiguous(path);
+        } else if (positionals.length !== 1
+            || (!hasEndOfOptions && path?.startsWith('-'))
+            || path === '-'
+            || hasExpansion) {
+            state.targetUncertain = true;
+        } else {
+            state.cwd = resolveShellPath(state.cwd, path);
+            state.expandedCwd = false;
+            state.targetUncertain ||= directoryExecutionUncertain
+                || directoryEnvironmentRisk
+                || cdpathMayRedirect(path)
+                || (operator !== '&&' && operator !== null);
+            state.pathDialectUncertain ||= unwrapped.pathDialectUncertain
+                || shellPathIsAmbiguous(path);
+        }
+        return true;
+    }
+    if ((unitInSubshell || unwrapped.targetUncertain)
+        && ['pushd', 'popd'].includes(shellExecutable(directoryTokens[0]))) {
+        state.targetUncertain = true;
+        if (shellExecutable(directoryTokens[0]) === 'pushd'
+            && directoryTokens.slice(1).some((arg) => !arg.startsWith('-') && shellPathHasExpansion(arg))) {
+            state.expandedCwd = true;
+        }
+        return true;
+    }
+    const stackChange = updateDirectoryStack(
+        tokens,
+        state.cwd,
+        state.directoryStack,
+        operator,
+    );
+    if (stackChange) {
+        state.cwd = stackChange.cwd;
+        if (stackChange.expanded) state.expandedCwd = true;
+        else if (!stackChange.uncertain) state.expandedCwd = false;
+        const directoryEnvironmentRisk = assignmentRiskNames(unwrapped.assignments)
+            .some((name) => name === 'CDPATH' || name === 'HOME');
+        state.targetUncertain ||= directoryExecutionUncertain
+            || stackChange.uncertain
+            || directoryEnvironmentRisk;
+        state.pathDialectUncertain ||= stackChange.pathDialectUncertain;
+        return true;
+    }
+    return false;
+}
+
 function updateDirectoryStack(tokens, cwd, stack, followingOperator) {
     const command = directoryCommandTokens(tokens);
     const executable = shellExecutable(command[0]);
@@ -1832,7 +1896,7 @@ function updateDirectoryStack(tokens, cwd, stack, followingOperator) {
         }
         const path = positionals[0];
         if (shellPathHasExpansion(path)) {
-            return { cwd, uncertain: true, pathDialectUncertain: false };
+            return { cwd, uncertain: true, pathDialectUncertain: false, expanded: true };
         }
         stack.push(cwd);
         return {
@@ -1883,7 +1947,7 @@ function commandMayReplaceIndex(tokens, source) {
 // the guard is gone all the same. hooksPathOverrideConfig already counts it for
 // the -c spelling, so leaving it out here would let the two spellings of one
 // bypass disagree.
-export function commandMayTouchHooks(tokens, source) {
+export function commandMayTouchHooks(tokens, source, cwd = '') {
     const text = pathText(tokens, source);
     // The directory need not be spelled in full to be removed: `.git/h*` takes
     // it just as well as `.git/hooks`. Match the segment and step around HEAD,
@@ -1898,7 +1962,7 @@ export function commandMayTouchHooks(tokens, source) {
         || namesIncludePath(text)
         // Whatever is written into .git/config can set core.hooksPath.
         || /(?:^|[\s"'=/])\.git\/config\b/i.test(text)
-        || writesProtectedPath(tokens, source);
+        || writesProtectedPath(tokens, source, cwd);
 }
 
 // Options whose value is a pattern to match, not a path to touch:
@@ -1914,22 +1978,94 @@ const PATH_DESTROYERS = new Set(['mv', 'rm', 'rmdir', 'shred', 'unlink']);
 // directory removed or moved, or the global gitconfig. A reader writes only
 // through a redirect, cp, install and ln write only their last path, and a
 // pattern given to find, grep or rsync is not a path.
-function writesProtectedPath(tokens, source) {
+const COPY_TARGET_DIR_COMMANDS = new Set(['cp', 'install', 'ln']);
+const INSTALL_VALUE_OPTIONS = new Set(['-S', '--suffix', '-m', '--mode', '-o', '--owner', '-g', '--group']);
+const COPY_SUFFIX_OPTIONS = new Set(['-S', '--suffix']);
+
+function writesProtectedPath(tokens, source, cwd = '') {
     const executable = shellExecutable(tokens[0]);
+    const reader = DATA_ARGUMENT_PROGRAMS.has(executable);
+    const targets = redirectTargets(source);
+    const inHooksDir = /(?:^|\/)\.git\/hooks(?:\/|$)/i.test(String(cwd || '').replace(/\\/g, '/'));
+    if (inHooksDir && (!reader || targets.some((target) => /[$`]/.test(target)))) return true;
+    const targetDirCopy = COPY_TARGET_DIR_COMMANDS.has(executable);
+    const hasTargetDirFlag = targetDirCopy || executable === 'mv';
+    const copyValueOptions = executable === 'install' ? INSTALL_VALUE_OPTIONS : COPY_SUFFIX_OPTIONS;
+    const copyValueShortChars = executable === 'install' ? 'Smog' : 'S';
     const written = [];
-    if (!FILE_READERS.has(executable)) {
+    const optionValues = [];
+    const targetDirs = [];
+    if (!reader) {
+        let afterDoubleDash = false;
         for (let i = 1; i < tokens.length; i += 1) {
             const word = tokens[i];
-            if (PATTERN_VALUE_OPTIONS.has(word)) i += 1;
-            else if (!word.startsWith('-')) written.push(word);
+            if (afterDoubleDash) {
+                written.push(word);
+                continue;
+            }
+            if (word === '--') {
+                afterDoubleDash = true;
+                continue;
+            }
+            if (PATTERN_VALUE_OPTIONS.has(word)) {
+                i += 1;
+            } else if (hasTargetDirFlag && (word === '-t' || word === '--target-directory')
+                && typeof tokens[i + 1] === 'string') {
+                targetDirs.push(tokens[++i]);
+            } else if (hasTargetDirFlag && copyValueOptions.has(word) && typeof tokens[i + 1] === 'string') {
+                i += 1;
+            } else if (word.startsWith('--') && word.includes('=')) {
+                const eq = word.indexOf('=');
+                const flag = word.slice(0, eq);
+                const value = word.slice(eq + 1);
+                if (PATTERN_VALUE_OPTIONS.has(flag)) continue;
+                if (hasTargetDirFlag && flag === '--target-directory') targetDirs.push(value);
+                else optionValues.push(value);
+            } else if (hasTargetDirFlag && word.startsWith('-') && !word.startsWith('--') && word.length > 2) {
+                const chars = word.slice(1);
+                for (let j = 0; j < chars.length; j += 1) {
+                    const ch = chars[j];
+                    if (ch === 't') {
+                        if (j < chars.length - 1) targetDirs.push(chars.slice(j + 1));
+                        else if (typeof tokens[i + 1] === 'string') targetDirs.push(tokens[++i]);
+                        break;
+                    }
+                    if (copyValueShortChars.includes(ch)) {
+                        if (j === chars.length - 1 && typeof tokens[i + 1] === 'string') i += 1;
+                        break;
+                    }
+                }
+            } else if (!word.startsWith('-')) {
+                written.push(word);
+                if (!targetDirCopy) {
+                    const keyValue = /^[A-Za-z_][A-Za-z0-9_-]*=(.+)$/.exec(word);
+                    if (keyValue) optionValues.push(keyValue[1]);
+                }
+            }
         }
     }
-    const paths = ['cp', 'install', 'ln'].includes(executable) ? written.slice(-1) : written;
+    const paths = targetDirCopy
+        ? (targetDirs.length ? targetDirs : written.slice(-1))
+        : [...written, ...targetDirs, ...optionValues];
     const destroys = PATH_DESTROYERS.has(executable)
         || (executable === 'find' && tokens.some((word) => ['-delete', '-exec', '-execdir', '-ok'].includes(word)));
-    return [...paths, ...redirectTargets(source)].some((word) => (
-        namesGitInternals(word, destroys) || namesGlobalGitConfig(word)
-    ));
+    const inGit = insideGitDirectory(cwd);
+    const gitBase = inGit ? String(cwd).replace(/\\/g, '/') : '';
+    return [...paths, ...targets].some((word) => {
+        if (namesGitInternals(word, destroys) || namesGlobalGitConfig(word)) return true;
+        if (!inGit || /\s/.test(word) || /^[/~\\$]/.test(word)) return false;
+        return namesGitInternals(posix.join(gitBase, String(word).replace(/\\/g, '/')), destroys);
+    });
+}
+
+function interpreterCodeTouchesHooks(tokens) {
+    const program = interpreterCode(tokens);
+    if (!program?.code) return false;
+    const code = program.code.replace(/\\/g, '/');
+    return /(?:^|[\s"'=/(`])\.git\/h(?!ead\b)/i.test(code)
+        || /(?:^|[\s"'=/(`])\.git\/config\b/i.test(code)
+        || /--git-path\s+hooks\b/i.test(code)
+        || /(?:^|[\s"'=/(`])(?:\.gitconfig|\.config\/git\/config|\/etc\/gitconfig)\b/i.test(code);
 }
 
 // Whether the word is a path to the hooks directory or the config file inside a
@@ -1937,11 +2073,11 @@ function writesProtectedPath(tokens, source) {
 // command removes or moves what it names.
 function namesGitInternals(word, destroys) {
     if (/\s/.test(word)) return false;
-    const segments = posix.normalize(String(word).replace(/\\/g, '/')).split('/');
-    const at = segments.indexOf('.git');
+    const segments = posix.normalize(String(word).replace(/\\/g, '/')).replace(/\/+$/, '').split('/');
+    const at = segments.findIndex((segment) => segment.toLowerCase() === '.git');
     if (at < 0) return false;
     if (at === segments.length - 1) return destroys;
-    const next = segments[at + 1];
+    const next = segments[at + 1].toLowerCase();
     const last = at + 2 === segments.length;
     return next === 'hooks' || (next === 'config' && last)
         || (/[*?[]/.test(next) && (globMatches(next, 'hooks') || (last && globMatches(next, 'config'))));
@@ -1953,21 +2089,11 @@ function namesGlobalGitConfig(word) {
         .test(posix.normalize(String(word).replace(/\\/g, '/')));
 }
 
-// A shell glob segment against a name: * ? and [..] only.
+// A shell glob segment against a name, reusing the DP matcher in rules.mjs
+// and failing closed on malformed character classes.
 function globMatches(pattern, name) {
-    let source = '^';
-    for (let i = 0; i < pattern.length; i += 1) {
-        const char = pattern[i];
-        if (char === '*') source += '[^/]*';
-        else if (char === '?') source += '[^/]';
-        else if (char === '[' && pattern.indexOf(']', i + 2) > 0) {
-            const close = pattern.indexOf(']', i + 2);
-            source += `[${pattern.slice(i + 1, close).replace(/^!/, '^').replace(/\\/g, '\\\\')}]`;
-            i = close;
-        } else source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-    }
     try {
-        return new RegExp(`${source}$`).test(name);
+        return globToRegExp(pattern).test(name);
     } catch {
         return true;
     }
@@ -2159,16 +2285,6 @@ const GIT_BRANCH_MUTATING_FLAGS = new Set([
     '-u', '--set-upstream-to', '--unset-upstream', '--set-upstream', '-t',
     '--track', '--unset-track', '-f', '--force',
 ]);
-const GIT_REMOTE_MUTATING_SUBCOMMANDS = new Set([
-    'add', 'rename', 'rm', 'remove', 'set-url', 'set-head', 'prune', 'update',
-    'set-urladd',
-]);
-const GIT_STASH_MUTATING_SUBCOMMANDS = new Set([
-    'push', 'pop', 'apply', 'drop', 'clear', 'save', 'create', 'store', 'branch',
-]);
-const GIT_NOTES_MUTATING_SUBCOMMANDS = new Set([
-    'add', 'append', 'copy', 'remove', 'rm', 'edit', 'prune',
-]);
 
 export function gitReadOnlyRefCommand(verb, args = []) {
     const { flags, positionals } = refListingWords(verb, args);
@@ -2191,19 +2307,16 @@ export function gitReadOnlyRefCommand(verb, args = []) {
         // and `git remote get-url <n>` are read-only; everything else mutates.
         if (positionals.length === 0) return flags.every((flag) => flag === '-v' || flag === '--verbose');
         const sub = positionals[0];
-        if (GIT_REMOTE_MUTATING_SUBCOMMANDS.has(sub)) return false;
         return sub === 'show' || sub === 'get-url';
     }
     if (verb === 'stash') {
         // No subcommand defaults to `push` (a mutation). Only list/show are read.
         const sub = positionals[0] || 'push';
-        if (GIT_STASH_MUTATING_SUBCOMMANDS.has(sub)) return false;
         return sub === 'list' || sub === 'show';
     }
     if (verb === 'notes') {
         // No subcommand defaults to `list` (read). list/show are read-only.
         const sub = positionals[0] || 'list';
-        if (GIT_NOTES_MUTATING_SUBCOMMANDS.has(sub)) return false;
         return sub === 'list' || sub === 'show';
     }
     if (verb === 'tag') {
@@ -2305,6 +2418,51 @@ export function gitIndexMutationRisk(verb, args = []) {
     return false;
 }
 
+const GIT_CONFIG_VALUE_OPTIONS = new Set(['-f', '--file', '--blob', '--type', '--default', '--value']);
+const GIT_CONFIG_MUTATING_SUBCOMMANDS = new Set(['set', 'unset', 'rename-section', 'remove-section', 'edit']);
+const GIT_CONFIG_READONLY_SUBCOMMANDS = new Set(['list', 'get']);
+
+function gitConfigPositionals(args) {
+    const positionals = [];
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (arg === '--') {
+            positionals.push(...args.slice(i + 1));
+            break;
+        }
+        if (GIT_CONFIG_VALUE_OPTIONS.has(arg)) {
+            i += 1;
+            continue;
+        }
+        if (arg.startsWith('-')) continue;
+        positionals.push(arg);
+    }
+    return positionals;
+}
+
+export function gitConfigHookRisk(verbArgs, tokens, source, cwd = '') {
+    const configPositionals = gitConfigPositionals(verbArgs);
+    const subcommand = configPositionals[0];
+    const isEdit = verbArgs.some((arg) => arg === '--edit' || arg === '-e') || subcommand === 'edit';
+    const sectionOp = verbArgs.some((arg) => arg === '--remove-section' || arg === '--rename-section')
+        || subcommand === 'remove-section' || subcommand === 'rename-section';
+    const sectionName = subcommand === 'remove-section' || subcommand === 'rename-section'
+        ? configPositionals[1]
+        : configPositionals[0];
+    const touchesProtectedSection = sectionOp
+        && /^(?:core|include|includeif(?:\.|$)|hook(?:\.|$)|protocol(?:\.|$))/i.test(String(sectionName || ''));
+    const touches = isEdit || touchesProtectedSection || commandMayTouchHooks(tokens, source, cwd);
+    // Unsetting a dangerous override (hook.*, include.path, protocol.ext.allow)
+    // is the remediation aimhooman itself prescribes; setting them, editing
+    // config directly, removing/renaming protected sections, or altering
+    // core.hooksPath disarms the managed hooks.
+    const isUnset = verbArgs.some((arg) => arg === '--unset' || arg === '--unset-all')
+        || subcommand === 'unset';
+    const unsettingNonHooksPath = isUnset && !isEdit && !touchesProtectedSection
+        && !/\bhookspath\b/i.test(pathText(tokens, source));
+    return { touches, tampers: touches && !unsettingNonHooksPath };
+}
+
 export function gitConfigMayMutate(args) {
     if (args.some((arg) => [
         '--add', '--edit', '-e', '--remove-section', '--rename-section',
@@ -2313,7 +2471,9 @@ export function gitConfigMayMutate(args) {
     if (args.some((arg) => [
         '--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l',
     ].includes(arg))) return false;
-    const positionals = args.filter((arg) => !arg.startsWith('-'));
+    const positionals = gitConfigPositionals(args);
+    if (GIT_CONFIG_MUTATING_SUBCOMMANDS.has(positionals[0])) return true;
+    if (GIT_CONFIG_READONLY_SUBCOMMANDS.has(positionals[0])) return false;
     return positionals.length > 1;
 }
 
@@ -3201,7 +3361,7 @@ const SAFE_BUILD_PIPE_EXECUTABLES = new Set([
     // package managers & task runners
     'npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'bun', 'bunx', 'deno', 'cargo',
     'rustc', 'go', 'make', 'cmake', 'ninja', 'bazel', 'buck', 'pants', 'mill',
-    'sbt', 'mvn', 'mvnw', 'gradle', 'gradlew', 'rake', 'bundle', 'gem', 'rake',
+    'sbt', 'mvn', 'mvnw', 'gradle', 'gradlew', 'rake', 'bundle', 'gem',
     'pip', 'pip3', 'pipx', 'poetry', 'pdm', 'uv', 'rye', 'conda', 'mamba',
     // test runners / formatters / linters / type-checkers
     'jest', 'vitest', 'mocha', 'karma', 'ava', 'tape', 'tap', 'pytest',
@@ -3211,8 +3371,8 @@ const SAFE_BUILD_PIPE_EXECUTABLES = new Set([
     'stylelint', 'ruff', 'flake8', 'pylint', 'mypy', 'black', 'isort', 'rubocop',
     'golangci-lint', 'staticcheck', 'revive', 'clippy', 'shellcheck',
     'hadolint', 'actionlint', 'markdownlint', 'remark', 'knip',
-    // language runtimes used as direct tools
-    'node', 'python', 'python3', 'ruby', 'php', 'java', 'javac', 'dotnet',
+    // language runtimes used as direct tools (eval flags excluded in safeBuildPipeSource)
+    'node', 'python', 'python3', 'ruby', 'php', 'java', 'javac',
 ]);
 
 // GIT_READONLY_PIPE_SUBCOMMANDS are Git subcommands safe as the SOURCE of a
@@ -3246,8 +3406,13 @@ const GIT_READONLY_PIPE_SUBCOMMANDS = new Set([
 // not hide a mutating subcommand.
 function gitPipeSourceSubcommand(segment) {
     const words = shellWords(segment.trim());
+    const assignments = [];
     let i = 0;
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i += 1;
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) {
+        assignments.push(words[i]);
+        i += 1;
+    }
+    if (assignmentRiskNames(assignments).length > 0) return null;
     if (i >= words.length || !isGitExecutable(words[i])) return null;
     i += 1;
     while (i < words.length && words[i].startsWith('-') && words[i] !== '--') {
@@ -3339,16 +3504,1216 @@ function splitPipeSegments(command) {
     return segments;
 }
 
-// pipelineSegmentExecutable returns the shellExecutable basename of the first
-// non-environment-assignment token in a pipe segment, or null when the segment
-// has no command. A leading redirect token (e.g. 2>&1 before the command) is
-// treated as unlisted -> null -> not benign (fail-closed), which is safe.
-function pipelineSegmentExecutable(segment) {
-    for (const word of shellWords(segment.trim())) {
-        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
-        return shellExecutable(word);
+// pipelineSegmentWords returns the tokens of a pipe segment starting from the
+// command name (skipping leading benign environment assignments), [] when only
+// benign assignments are present, or null when a risky runtime/Git assignment
+// prefixes the segment.
+function pipelineSegmentWords(segment) {
+    const words = shellWords(segment.trim());
+    const assignments = [];
+    while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) assignments.push(words.shift());
+    if (assignmentRiskNames(assignments).length > 0) return null;
+    return words;
+}
+
+const PYTHON_BOOLEAN_LONG_OPTIONS = new Set([
+    '--help', '--help-env', '--help-xoptions', '--help-all', '--version',
+]);
+const PYTHON_VALUE_LONG_OPTIONS = new Set(['--check-hash-based-pycs']);
+const PYTHON_OPAQUE_MODULES = new Set([
+    'timeit', 'code', 'pdb', 'asyncio', 'idlelib', 'idlelib.idle', 'idlelib.pyshell', 'runpy',
+]);
+const PYTHON_DELEGATED_MODULES = new Set([
+    'uv', 'poetry', 'pdm', 'rye', 'pipx',
+]);
+const PYTHON_PROFILE_SPEC = {
+    boolFlags: new Set(['-h', '--help', '-m']),
+    boolShortChars: 'hm',
+    valueFlags: new Set(['-o', '--outfile', '-s', '--sort']),
+    allowShortValueAttach: true,
+    allowLongPrefix: true,
+};
+const PYTHON_TRACE_SPEC = {
+    boolFlags: new Set([
+        '-h', '--help', '--version', '-c', '--count', '-t', '--trace',
+        '-l', '--listfuncs', '-T', '--trackcalls', '-r', '--report',
+        '-R', '--no-report', '-m', '--missing', '-s', '--summary',
+        '-g', '--timing', '--module',
+    ]),
+    boolShortChars: 'hctlTrRmsg',
+    valueFlags: new Set([
+        '-f', '--file', '-C', '--coverdir', '--ignore-module', '--ignore-dir',
+    ]),
+    allowShortValueAttach: true,
+    allowLongPrefix: true,
+};
+const NODE_BOOLEAN_OPTIONS = new Set([
+    '-c', '--check', '-h', '--help', '-i', '--interactive', '-v', '--version',
+    '--test', '--test-only', '--test-force-exit', '--test-update-snapshots',
+    '--experimental-test-coverage', '--experimental-test-module-mocks',
+    '--watch', '--watch-preserve-output',
+    '--inspect', '--inspect-brk', '--inspect-wait',
+    '--no-warnings', '--no-deprecation', '--throw-deprecation', '--trace-deprecation',
+    '--trace-warnings', '--pending-deprecation', '--enable-source-maps',
+    '--preserve-symlinks', '--preserve-symlinks-main', '--experimental-vm-modules',
+    '--experimental-strip-types', '--experimental-transform-types',
+    '--experimental-require-module', '--no-experimental-detect-module',
+    '--no-experimental-strip-types', '--no-experimental-require-module',
+    '--experimental-default-config-file', '--expose-gc', '--zero-fill-buffers',
+    '--prof', '--cpu-prof', '--heap-prof', '--permission', '--experimental-permission',
+    '--allow-addons', '--allow-child-process', '--allow-wasi', '--allow-worker',
+    '--abort-on-uncaught-exception', '--frozen-intrinsics', '--jitless', '--no-addons',
+    '--use-system-ca', '--use-bundled-ca', '--use-openssl-ca', '--use-env-proxy',
+    '--trace-uncaught', '--trace-exit', '--trace-promises', '--trace-sigint',
+    '--trace-sync-io', '--trace-tls', '--trace-env', '--trace-env-js-stack',
+    '--trace-env-native-stack', '--track-heap-objects', '--report-compact',
+    '--report-exclude-env', '--report-exclude-network', '--report-on-fatalerror',
+    '--report-on-signal', '--report-uncaught-exception', '--insecure-http-parser',
+    '--enable-fips', '--force-fips', '--entry-url', '--completion-bash',
+    '--v8-options', '--build-snapshot', '--disable-sigusr1',
+    '--disable-wasm-trap-handler', '--disallow-code-generation-from-strings',
+    '--huge-max-old-generation-size', '--interpreted-frames-native-stack',
+    '--openssl-shared-config', '--force-context-aware',
+    '--force-node-api-uncaught-exceptions-policy', '--prof-process',
+    '--openssl-legacy-provider',
+]);
+const BUN_BOOLEAN_OPTIONS = new Set([
+    '-b', '--bun', '-v', '--version', '-h', '--help',
+    '--smol', '--watch', '--hot', '--silent', '--no-install',
+    '--prefer-offline', '--prefer-latest', '--no-clear-screen',
+    '--expose-gc', '--no-macros', '--no-deprecation', '--zero-fill-buffers',
+    '--inspect', '--inspect-brk', '--inspect-wait',
+]);
+const RUBY_BOOLEAN_LONG_OPTIONS = new Set([
+    '--debug', '--verbose', '--version', '--help', '--copyright',
+    '--jit', '--yjit', '--rjit', '--mjit', '--prism',
+    '--jit-warnings', '--jit-debug', '--jit-wait', '--jit-save-temps',
+]);
+const PHP_BOOLEAN_LONG_OPTIONS = new Set([
+    '--no-php-ini', '--syntax-highlight', '--strip', '--version', '--help',
+    '--info', '--modules', '--ini', '--syntax-check', '--extended-info', '--hide-args',
+]);
+const DENO_VALUE_OPTIONS = new Set([
+    '-c', '--config', '--import-map', '--ext', '--location', '--seed',
+    '-L', '--log-level', '--cert', '--v8-flags', '--inspect-port',
+    '--preload', '--watch-exclude',
+]);
+const DENO_BOOLEAN_OPTIONS = new Set([
+    '-q', '--quiet', '-h', '--help', '-V', '--version', '-A',
+    '--cached-only', '--check', '--watch', '--vendor', '--reload', '-r', '--frozen',
+    '--inspect', '--inspect-brk', '--inspect-wait', '--node-modules-dir',
+]);
+const DENO_OPAQUE_SUBCOMMANDS = new Set(['eval', 'repl', 'run', 'x', 'jupyter']);
+const SWIFT_BOOLEAN_OPTIONS = new Set([
+    '-v', '--version', '-h', '--help', '-g', '-O', '-Onone', '-Osize',
+    '-suppress-warnings', '-warnings-as-errors',
+]);
+const NPX_WRAPPER_SPEC = {
+    rejectFlags: new Set(['-c', '--call']),
+    boolFlags: new Set([
+        '-y', '--yes', '-q', '--quiet', '-n', '--no', '--no-install',
+        '--prefer-offline', '--prefer-online', '--offline', '--ignore-existing',
+        '--workspaces', '--include-workspace-root', '-b', '--bun',
+    ]),
+    boolShortChars: 'yqnb',
+    valueFlags: new Set([
+        '-p', '--package', '--cache', '--userconfig', '--prefix',
+        '--registry', '--workspace', '-w', '--cwd',
+    ]),
+};
+const RUNNER_GLOBAL_SPEC = {
+    boolFlags: new Set([
+        '-q', '--quiet', '-v', '--verbose', '-s', '--silent', '--offline',
+        '--frozen', '--locked', '--no-ansi', '--ansi',
+    ]),
+    boolShortChars: 'qvs',
+    valueFlags: new Set([
+        '-C', '--directory', '--project', '--color', '-p', '--python',
+        '--prefix', '-n', '--name', '--gemfile', '--cwd',
+    ]),
+};
+
+function scanWrapperArgs(args, spec = {}) {
+    const rejectFlags = spec.rejectFlags || new Set();
+    const boolFlags = spec.boolFlags || new Set();
+    const boolShortChars = spec.boolShortChars || '';
+    const valueFlags = spec.valueFlags || new Set();
+    const allowNoPrefix = spec.allowNoPrefix === true;
+    const allowShortValueAttach = spec.allowShortValueAttach === true;
+    const allowLongPrefix = spec.allowLongPrefix === true;
+    const resolveLongFlag = (flag) => {
+        if (!allowLongPrefix || !flag.startsWith('--') || flag.length <= 2
+            || rejectFlags.has(flag) || boolFlags.has(flag) || valueFlags.has(flag)) return flag;
+        const matches = [];
+        for (const set of [rejectFlags, boolFlags, valueFlags]) {
+            for (const candidate of set) {
+                if (candidate.startsWith('--') && candidate.startsWith(flag)) matches.push(candidate);
+            }
+        }
+        return matches.length === 1 ? matches[0] : flag;
+    };
+    const seenFlags = [];
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (arg === '--') return { opaque: false, eval: null, rest: args.slice(i + 1), seenFlags };
+        if (!arg.startsWith('-')) return { opaque: false, eval: null, rest: args.slice(i), seenFlags };
+        const eq = arg.indexOf('=');
+        const rawFlag = eq >= 0 ? arg.slice(0, eq) : arg;
+        const flag = resolveLongFlag(rawFlag);
+        if (rejectFlags.has(flag)) {
+            const code = eq >= 0 ? arg.slice(eq + 1) : (args[i + 1] ?? '');
+            const rest = eq >= 0 ? args.slice(i + 1) : args.slice(i + 2);
+            return { opaque: true, eval: { code, rest, shell: true }, rest: [], seenFlags };
+        }
+        if (!arg.startsWith('--') && arg.length > 2) {
+            const chars = arg.slice(1);
+            for (let k = 0; k < chars.length; k += 1) {
+                const ch = chars[k];
+                if (rejectFlags.has(`-${ch}`)) {
+                    const attached = k < chars.length - 1;
+                    const tail = attached ? chars.slice(k + 1) : '';
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: attached ? (tail.startsWith('=') ? tail.slice(1) : tail) : (args[i + 1] ?? ''),
+                            rest: attached ? args.slice(i + 1) : args.slice(i + 2),
+                            shell: true,
+                        },
+                        rest: [],
+                        seenFlags,
+                    };
+                }
+                if (!boolShortChars.includes(ch)) break;
+            }
+        }
+        if (allowShortValueAttach && !arg.startsWith('--') && arg.length > 2) {
+            const chars = arg.slice(1);
+            const clusterFlags = [];
+            let valid = true;
+            for (let k = 0; k < chars.length; k += 1) {
+                const ch = chars[k];
+                if (boolShortChars.includes(ch)) {
+                    clusterFlags.push(`-${ch}`);
+                    continue;
+                }
+                if (valueFlags.has(`-${ch}`)) {
+                    clusterFlags.push(`-${ch}`);
+                    if (k === chars.length - 1) i += 1;
+                    break;
+                }
+                valid = false;
+                break;
+            }
+            if (valid) {
+                seenFlags.push(...clusterFlags);
+                continue;
+            }
+            return { opaque: true, eval: null, rest: [], seenFlags };
+        }
+        if (eq >= 0) {
+            if ((!arg.startsWith('--') || allowLongPrefix) && !valueFlags.has(flag)) {
+                return { opaque: true, eval: null, rest: [], seenFlags };
+            }
+            seenFlags.push(flag);
+            continue;
+        }
+        if (boolFlags.has(flag) || (allowNoPrefix && /^--no-[a-z0-9-]+$/.test(arg))) {
+            seenFlags.push(flag);
+            continue;
+        }
+        if (valueFlags.has(flag)) {
+            seenFlags.push(flag);
+            i += 1;
+            continue;
+        }
+        if (!arg.startsWith('--') && arg.length > 2 && boolShortChars
+            && [...arg.slice(1)].every((ch) => boolShortChars.includes(ch))) {
+            seenFlags.push(arg);
+            continue;
+        }
+        return { opaque: true, eval: null, rest: [], seenFlags };
+    }
+    return { opaque: false, eval: null, rest: [], seenFlags };
+}
+
+const BUN_RUN_VALUE_FLAGS = new Set([
+    '-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload',
+    '--require', '--import', '--loader',
+]);
+const PNPM_BUILTIN_SUBCOMMANDS = new Set(['env', 'find', 'start', 'test']);
+
+function isDelegatedExecutable(name) {
+    return SAFE_BUILD_PIPE_EXECUTABLES.has(name)
+        || isCodeReader(name)
+        || INDIRECT_EXECUTORS.has(name)
+        || PREFIX_WORDS.has(name);
+}
+
+function shouldDelegateRuntimeTarget(words) {
+    const target = words[0];
+    const targetExec = shellExecutable(target);
+    if (isDelegatedExecutable(targetExec) || isGitExecutable(target) || dashedGitInvocation(words)) {
+        return true;
+    }
+    return target.includes('\\') && isDelegatedExecutable(shellExecutable(target.replace(/\\/g, '/')));
+}
+
+function bunPreloadDataEval(args, limit = args.length) {
+    for (let j = 0; j < limit; j += 1) {
+        const opt = args[j];
+        if (opt === '--' || !opt.startsWith('-')) break;
+        if (/^--(?:import|loader|preload|require)=data:/i.test(opt)) {
+            return { code: opt.slice(opt.indexOf('=') + 1), rest: args.slice(j + 1) };
+        }
+        if (/^-b*r=?data:/i.test(opt)) {
+            const idx = opt.toLowerCase().indexOf('data:');
+            return { code: opt.slice(idx), rest: args.slice(j + 1) };
+        }
+        if ((opt === '--import' || opt === '--loader' || opt === '--preload'
+            || opt === '--require' || /^-b*r$/.test(opt))
+            && /^data:/i.test(args[j + 1] ?? '')) {
+            return { code: args[j + 1], rest: args.slice(j + 2) };
+        }
+        if (!opt.includes('=') && (BUN_RUN_VALUE_FLAGS.has(opt) || /^-b*r$/.test(opt))) j += 1;
     }
     return null;
+}
+
+function denoPreloadDataEval(words, index) {
+    const word = words[index];
+    if (/^--preload=data:/i.test(word)) {
+        return { code: word.slice(word.indexOf('=') + 1), rest: words.slice(index + 1) };
+    }
+    if (word === '--preload' && /^data:/i.test(words[index + 1] ?? '')) {
+        return { code: words[index + 1], rest: words.slice(index + 2) };
+    }
+    return null;
+}
+
+function isDenoBool(flag) {
+    return DENO_BOOLEAN_OPTIONS.has(flag)
+        || /^--(?:unstable(?:-[a-z0-9-]+)?|allow-[a-z0-9-]+|deny-[a-z0-9-]+|no-[a-z0-9-]+)$/.test(flag);
+}
+
+function stepDenoOption(words, index) {
+    const word = words[index];
+    if (word.includes('=') || isDenoBool(word)) return index;
+    if (DENO_VALUE_OPTIONS.has(word)) return index + 1;
+    const next = words[index + 1];
+    const nextSkippable = Boolean(
+        next && !next.startsWith('-') && !DENO_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next),
+    );
+    if (!word.startsWith('--')) {
+        for (let j = 1; j < word.length; j += 1) {
+            const ch = word[j];
+            if (ch === 'c' || ch === 'L') return j === word.length - 1 ? index + 1 : index;
+            if (!'qhVAr'.includes(ch)) return j === word.length - 1 && nextSkippable ? index + 1 : index;
+        }
+        return index;
+    }
+    return nextSkippable ? index + 1 : index;
+}
+
+function isPhpDangerousIni(value) {
+    return /^(?:auto_prepend_file|auto_append_file)\s*=\s*(?:data:|php:|expect:|phar:)/i.test(String(value || '').trim());
+}
+
+function isPhpStdinFile(value) {
+    return value === '-' || /^php:\/\/stdin$/i.test(String(value || ''));
+}
+
+function isRakeExecuteLong(word) {
+    if (!word.startsWith('--')) return false;
+    const eq = word.indexOf('=');
+    const name = eq >= 0 ? word.slice(0, eq) : word;
+    return name.length >= 3 && (
+        '--execute'.startsWith(name)
+        || '--execute-continue'.startsWith(name)
+        || '--execute-print'.startsWith(name)
+    );
+}
+
+function inspectPdbArgs(args) {
+    const commands = [];
+    const positional = [];
+    let leadingDoubleDash = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i];
+        if (arg === '--') {
+            if (!positional.length) {
+                leadingDoubleDash = true;
+                positional.push(...args.slice(i + 1));
+            } else {
+                positional.push(...args.slice(i));
+            }
+            break;
+        }
+        if (arg === '-c' || arg === '--command') {
+            if (typeof args[i + 1] === 'string') commands.push(args[++i]);
+            continue;
+        }
+        if (arg.startsWith('--command=')) {
+            commands.push(arg.slice('--command='.length));
+            continue;
+        }
+        if (arg.startsWith('-c') && arg.length > 2) {
+            commands.push(arg.slice(2));
+            continue;
+        }
+        positional.push(arg);
+    }
+    let delegated = null;
+    if (!leadingDoubleDash) {
+        if (positional[0] === '-m' && positional[1]) {
+            delegated = ['python3', '-m', ...positional.slice(1)];
+        } else if (positional[0]?.startsWith('-m') && positional[0].length > 2) {
+            delegated = ['python3', '-m', positional[0].slice(2), ...positional.slice(1)];
+        }
+    }
+    return {
+        eval: commands.length ? { code: commands.join('\n'), rest: positional } : null,
+        delegated,
+    };
+}
+
+// inspectRuntimeInvocation classifies language runtimes, build tools, and
+// delegation runners so both safeBuildPipeSource and interpreterCode share one
+// option grammar. Returns null for executables without specialized handling.
+function inspectRuntimeInvocation(words, executable) {
+    if (/^python(?:\d+(?:\.\d+)*)?$/.test(executable)) {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') return { opaque: words[i + 1] === '-', eval: null, delegated: null };
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (!word.startsWith('-')) break;
+            if (word.startsWith('--')) {
+                if (word.includes('=') || PYTHON_BOOLEAN_LONG_OPTIONS.has(word)) continue;
+                if (PYTHON_VALUE_LONG_OPTIONS.has(word)
+                    || (words[i + 1] && !words[i + 1].startsWith('-'))) {
+                    i += 1;
+                }
+                continue;
+            }
+            for (let j = 1; j < word.length; j += 1) {
+                const ch = word[j];
+                if (ch === 'c') {
+                    const attached = j < word.length - 1;
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
+                            rest: attached ? words.slice(i + 1) : words.slice(i + 2),
+                        },
+                        delegated: null,
+                    };
+                }
+                if (ch === 'm') {
+                    const attached = j < word.length - 1;
+                    const mod = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
+                    const modArgs = attached ? words.slice(i + 1) : words.slice(i + 2);
+                    const baseMod = mod.endsWith('.__main__') ? mod.slice(0, -'.__main__'.length) : mod;
+                    if (!mod || mod.startsWith('-') || PYTHON_OPAQUE_MODULES.has(mod) || PYTHON_OPAQUE_MODULES.has(baseMod)) {
+                        if (baseMod === 'timeit') {
+                            return { opaque: true, eval: { code: modArgs.join(' '), rest: [] }, delegated: null };
+                        }
+                        if (baseMod === 'pdb') {
+                            return { opaque: true, ...inspectPdbArgs(modArgs) };
+                        }
+                        if (baseMod === 'runpy') {
+                            return {
+                                opaque: true,
+                                eval: null,
+                                delegated: modArgs.length ? ['python3', '-m', ...modArgs] : null,
+                            };
+                        }
+                        return { opaque: true, eval: null, delegated: null };
+                    }
+                    if (PYTHON_DELEGATED_MODULES.has(baseMod)) {
+                        return { opaque: false, eval: null, delegated: [baseMod, ...modArgs] };
+                    }
+                    if (mod === 'cProfile' || mod === 'profile' || mod === 'trace') {
+                        const isTrace = mod === 'trace';
+                        const scanned = scanWrapperArgs(modArgs, isTrace ? PYTHON_TRACE_SPEC : PYTHON_PROFILE_SPEC);
+                        if (scanned.opaque) return { opaque: true, eval: null, delegated: null };
+                        if (scanned.seenFlags.includes(isTrace ? '--module' : '-m')) {
+                            if (!scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+                            return { opaque: false, eval: null, delegated: ['python3', '-m', ...scanned.rest] };
+                        }
+                        return { opaque: scanned.rest[0] === '-', eval: null, delegated: null };
+                    }
+                    return { opaque: false, eval: null, delegated: null };
+                }
+                if (ch === 'W' || ch === 'X') {
+                    if (j === word.length - 1) i += 1;
+                    break;
+                }
+                if (!'bBdEh?iIOPqsSuvVx'.includes(ch)) {
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    break;
+                }
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'node' || executable === 'nodejs') {
+        let sawInspect = false;
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (!sawInspect && word === 'inspect') {
+                sawInspect = true;
+                continue;
+            }
+            if (word === '--') return { opaque: words[i + 1] === '-', eval: null, delegated: null };
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (word === '-e' || word === '--eval' || word === '-p' || word === '--print') {
+                return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
+            }
+            if (word.startsWith('--eval=') || word.startsWith('--print=')) {
+                return {
+                    opaque: true,
+                    eval: { code: word.slice(word.indexOf('=') + 1), rest: words.slice(i + 1) },
+                    delegated: null,
+                };
+            }
+            if (/^--(?:import|loader|experimental-loader)=data:/i.test(word)) {
+                return {
+                    opaque: true,
+                    eval: { code: word.slice(word.indexOf('=') + 1), rest: words.slice(i + 1) },
+                    delegated: null,
+                };
+            }
+            if ((word === '--import' || word === '--loader' || word === '--experimental-loader')
+                && /^data:/i.test(words[i + 1] ?? '')) {
+                return { opaque: true, eval: { code: words[i + 1], rest: words.slice(i + 2) }, delegated: null };
+            }
+            if (!word.startsWith('-')) break;
+            if (!word.startsWith('--')) {
+                for (let j = 1; j < word.length; j += 1) {
+                    const ch = word[j];
+                    if (ch === 'e' || ch === 'p') {
+                        const tail = word.slice(j + 1);
+                        const clusteredFlags = tail.length === 0 || /^[A-Za-z]+$/.test(tail);
+                        return {
+                            opaque: true,
+                            eval: {
+                                code: clusteredFlags ? (words[i + 1] ?? '') : tail,
+                                rest: clusteredFlags ? words.slice(i + 2) : words.slice(i + 1),
+                            },
+                            delegated: null,
+                        };
+                    }
+                    if (ch === 'r' || ch === 'C') {
+                        if (j === word.length - 1) i += 1;
+                        break;
+                    }
+                    if (!'chiv'.includes(ch)) {
+                        if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
+                            && words[i + 1] !== 'inspect') {
+                            i += 1;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (word.includes('=') || NODE_BOOLEAN_OPTIONS.has(word)) continue;
+            if (words[i + 1] && !words[i + 1].startsWith('-') && words[i + 1] !== 'inspect') i += 1;
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'bun') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') {
+                const target = words[i + 1] ?? '';
+                return {
+                    opaque: target === '-' || /^data:/i.test(target),
+                    eval: /^data:/i.test(target) ? { code: target, rest: words.slice(i + 2) } : null,
+                    delegated: null,
+                };
+            }
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (word === '-e' || word === '--eval' || word === '-p' || word === '--print') {
+                return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
+            }
+            if (word.startsWith('--eval=') || word.startsWith('--print=')) {
+                return {
+                    opaque: true,
+                    eval: { code: word.slice(word.indexOf('=') + 1), rest: words.slice(i + 1) },
+                    delegated: null,
+                };
+            }
+            if (/^--(?:import|loader|preload|require)=data:/i.test(word)) {
+                return {
+                    opaque: true,
+                    eval: { code: word.slice(word.indexOf('=') + 1), rest: words.slice(i + 1) },
+                    delegated: null,
+                };
+            }
+            if ((word === '--import' || word === '--loader' || word === '--preload'
+                || word === '--require' || word === '-r')
+                && /^data:/i.test(words[i + 1] ?? '')) {
+                return { opaque: true, eval: { code: words[i + 1], rest: words.slice(i + 2) }, delegated: null };
+            }
+            if (!word.startsWith('-')) {
+                if (/^data:/i.test(word)) {
+                    return { opaque: true, eval: { code: word, rest: words.slice(i + 1) }, delegated: null };
+                }
+                if (word === 'eval') {
+                    return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
+                }
+                if (word === 'repl') return { opaque: true, eval: null, delegated: null };
+                if (word === 'x' || word === 'exec') {
+                    const scanned = scanWrapperArgs(words.slice(i + 1), NPX_WRAPPER_SPEC);
+                    if (scanned.opaque || !scanned.rest.length) {
+                        return { opaque: true, eval: scanned.eval, delegated: null };
+                    }
+                    return { opaque: false, eval: null, delegated: scanned.rest };
+                }
+                if (word === 'run') {
+                    const runArgs = words.slice(i + 1);
+                    const scanned = scanWrapperArgs(runArgs, {
+                        rejectFlags: new Set(['-e', '--eval', '-p', '--print']),
+                        boolFlags: new Set([
+                            '-b', '--bun', '--watch', '--hot', '--silent', '--smol',
+                            '--elide-lines', '--if-present', '--workspaces',
+                        ]),
+                        boolShortChars: 'b',
+                        valueFlags: new Set(['-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload']),
+                    });
+                    if (scanned.opaque || !scanned.rest.length) {
+                        const preloadEval = scanned.eval || bunPreloadDataEval(runArgs);
+                        return { opaque: true, eval: preloadEval, delegated: null };
+                    }
+                    const runOptionCount = runArgs.length - scanned.rest.length;
+                    const preloadEval = bunPreloadDataEval(runArgs, runOptionCount);
+                    if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
+                    const target = scanned.rest[0];
+                    if (target === '-' || /^data:/i.test(target)) {
+                        return { opaque: true, eval: /^data:/i.test(target) ? { code: target, rest: scanned.rest.slice(1) } : null, delegated: null };
+                    }
+                    if (shouldDelegateRuntimeTarget(scanned.rest)) {
+                        return { opaque: false, eval: null, delegated: scanned.rest };
+                    }
+                    return { opaque: false, eval: null, delegated: null };
+                }
+                if (word !== 'test' && word !== 'start' && shouldDelegateRuntimeTarget(words.slice(i))) {
+                    return { opaque: false, eval: null, delegated: words.slice(i) };
+                }
+                break;
+            }
+            if (!word.startsWith('--')) {
+                for (let j = 1; j < word.length; j += 1) {
+                    const ch = word[j];
+                    if (ch === 'e' || ch === 'p') {
+                        const tail = word.slice(j + 1);
+                        const clusteredFlags = tail.length === 0 || /^[A-Za-z]+$/.test(tail);
+                        return {
+                            opaque: true,
+                            eval: {
+                                code: clusteredFlags ? (words[i + 1] ?? '') : tail,
+                                rest: clusteredFlags ? words.slice(i + 2) : words.slice(i + 1),
+                            },
+                            delegated: null,
+                        };
+                    }
+                    if (ch === 'r') {
+                        const attached = j < word.length - 1;
+                        const raw = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
+                        const value = attached && raw.startsWith('=') ? raw.slice(1) : raw;
+                        if (/^data:/i.test(value)) {
+                            return {
+                                opaque: true,
+                                eval: { code: value, rest: attached ? words.slice(i + 1) : words.slice(i + 2) },
+                                delegated: null,
+                            };
+                        }
+                        if (!attached) i += 1;
+                        break;
+                    }
+                    if ('cdu'.includes(ch)) {
+                        if (j === word.length - 1) i += 1;
+                        break;
+                    }
+                    if (!'bvh'.includes(ch)) {
+                        if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (word.includes('=') || BUN_BOOLEAN_OPTIONS.has(word)) continue;
+            if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'ruby') {
+        let pathLookup = false;
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') {
+                if (pathLookup) {
+                    return words[i + 1]
+                        ? { opaque: false, eval: null, delegated: words.slice(i + 1) }
+                        : { opaque: true, eval: null, delegated: null };
+                }
+                return { opaque: words[i + 1] === '-', eval: null, delegated: null };
+            }
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (!word.startsWith('-')) {
+                if (pathLookup) return { opaque: false, eval: null, delegated: words.slice(i) };
+                break;
+            }
+            if (word.startsWith('--')) {
+                if (word.includes('=') || RUBY_BOOLEAN_LONG_OPTIONS.has(word)
+                    || /^--(?:enable|disable)-/.test(word)) continue;
+                if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                continue;
+            }
+            for (let j = 1; j < word.length; j += 1) {
+                const ch = word[j];
+                if (ch === 'e') {
+                    const attached = j < word.length - 1;
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
+                            rest: attached ? words.slice(i + 1) : words.slice(i + 2),
+                        },
+                        delegated: null,
+                    };
+                }
+                if ('CEIr'.includes(ch)) {
+                    if (j === word.length - 1) i += 1;
+                    break;
+                }
+                if (ch === '0') {
+                    while (j + 1 < word.length && /[0-7]/.test(word[j + 1])) j += 1;
+                    continue;
+                }
+                if (ch === 'W') {
+                    if (word[j + 1] === ':') break;
+                    if (j + 1 < word.length && /[012]/.test(word[j + 1])) j += 1;
+                    continue;
+                }
+                if (ch === 'T') {
+                    while (j + 1 < word.length && /[0-9]/.test(word[j + 1])) j += 1;
+                    continue;
+                }
+                if ('FiKx'.includes(ch)) break;
+                if (ch === 'S') {
+                    pathLookup = true;
+                    continue;
+                }
+                if (!'acdhlnsSpUvwy'.includes(ch)) {
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    break;
+                }
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'php') {
+        let sawFile = false;
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') return { opaque: !sawFile || words[i + 1] === '-', eval: null, delegated: null };
+            if (isPhpStdinFile(word)) return { opaque: true, eval: null, delegated: null };
+            if (!word.startsWith('-')) break;
+            if (word.startsWith('--')) {
+                if (word === '--interactive') return { opaque: true, eval: null, delegated: null };
+                const evalLong = ['--run', '--process-begin', '--process-code', '--process-end'].find(
+                    (flag) => word === flag || word.startsWith(`${flag}=`),
+                );
+                if (evalLong) {
+                    const eq = word.indexOf('=');
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''),
+                            rest: eq >= 0 ? words.slice(i + 1) : words.slice(i + 2),
+                        },
+                        delegated: null,
+                    };
+                }
+                if (word === '--file' || word === '--process-file') {
+                    sawFile = true;
+                    if (isPhpStdinFile(words[i + 1])) return { opaque: true, eval: null, delegated: null };
+                    i += 1;
+                    continue;
+                }
+                if (word.startsWith('--file=') || word.startsWith('--process-file=')) {
+                    sawFile = true;
+                    if (isPhpStdinFile(word.slice(word.indexOf('=') + 1))) {
+                        return { opaque: true, eval: null, delegated: null };
+                    }
+                    continue;
+                }
+                if (word === '--define') {
+                    if (isPhpDangerousIni(words[i + 1])) {
+                        return { opaque: true, eval: { code: words[i + 1], rest: words.slice(i + 2) }, delegated: null };
+                    }
+                    i += 1;
+                    continue;
+                }
+                if (word.startsWith('--define=')) {
+                    const val = word.slice(word.indexOf('=') + 1);
+                    if (isPhpDangerousIni(val)) {
+                        return { opaque: true, eval: { code: val, rest: words.slice(i + 1) }, delegated: null };
+                    }
+                    continue;
+                }
+                if (word.includes('=') || PHP_BOOLEAN_LONG_OPTIONS.has(word)) continue;
+                if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                continue;
+            }
+            for (let j = 1; j < word.length; j += 1) {
+                const ch = word[j];
+                if ('rBRE'.includes(ch)) {
+                    const attached = j < word.length - 1;
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
+                            rest: attached ? words.slice(i + 1) : words.slice(i + 2),
+                        },
+                        delegated: null,
+                    };
+                }
+                if (ch === 'a') return { opaque: true, eval: null, delegated: null };
+                if ('cdfFzSt'.includes(ch)) {
+                    const attached = j < word.length - 1;
+                    const val = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
+                    if (ch === 'f' || ch === 'F') {
+                        sawFile = true;
+                        if (isPhpStdinFile(val)) return { opaque: true, eval: null, delegated: null };
+                    }
+                    if (ch === 'd' && isPhpDangerousIni(val)) {
+                        return {
+                            opaque: true,
+                            eval: { code: val, rest: attached ? words.slice(i + 1) : words.slice(i + 2) },
+                            delegated: null,
+                        };
+                    }
+                    if (!attached) i += 1;
+                    break;
+                }
+                if (!'nehilmHsvwqC'.includes(ch)) {
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    break;
+                }
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'deno') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') {
+                const target = words[i + 1] ?? '';
+                return {
+                    opaque: target === '-' || /^data:/i.test(target),
+                    eval: /^data:/i.test(target) ? { code: target, rest: words.slice(i + 2) } : null,
+                    delegated: null,
+                };
+            }
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (word === '--eval' || word.startsWith('--eval=')) {
+                const eq = word.indexOf('=');
+                return {
+                    opaque: true,
+                    eval: {
+                        code: eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''),
+                        rest: eq >= 0 ? words.slice(i + 1) : words.slice(i + 2),
+                    },
+                    delegated: null,
+                };
+            }
+            if (word.startsWith('-')) {
+                const preloadEval = denoPreloadDataEval(words, i);
+                if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
+                i = stepDenoOption(words, i);
+                continue;
+            }
+            if (/^data:/i.test(word)) {
+                return { opaque: true, eval: { code: word, rest: words.slice(i + 1) }, delegated: null };
+            }
+            if (word === 'eval') {
+                let code = null;
+                let rest = [];
+                for (let j = i + 1; j < words.length; j += 1) {
+                    const arg = words[j];
+                    if (arg === '--') {
+                        code = words[j + 1] ?? null;
+                        rest = words.slice(j + 2);
+                        break;
+                    }
+                    if (arg.startsWith('-') && arg !== '-') {
+                        j = stepDenoOption(words, j);
+                        continue;
+                    }
+                    code = arg;
+                    rest = words.slice(j + 1);
+                    break;
+                }
+                return { opaque: true, eval: code !== null ? { code, rest } : null, delegated: null };
+            }
+            if (word === 'repl' || word === 'jupyter') {
+                return { opaque: true, eval: null, delegated: null };
+            }
+            if (word === 'x') {
+                const scanned = scanWrapperArgs(words.slice(i + 1), {
+                    boolFlags: new Set(['-y', '--yes', '-q', '--quiet', '-A']),
+                    boolShortChars: 'yqA',
+                    valueFlags: new Set(['-c', '--config', '--import-map']),
+                    allowNoPrefix: true,
+                });
+                if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+                return { opaque: false, eval: null, delegated: scanned.rest };
+            }
+            if (word === 'run') {
+                for (let j = i + 1; j < words.length; j += 1) {
+                    const arg = words[j];
+                    if (arg === '--') {
+                        const target = words[j + 1] ?? '';
+                        return {
+                            opaque: target === '-' || /^data:/i.test(target),
+                            eval: /^data:/i.test(target) ? { code: target, rest: words.slice(j + 2) } : null,
+                            delegated: null,
+                        };
+                    }
+                    if (arg === '-') return { opaque: true, eval: null, delegated: null };
+                    if (arg === '--eval' || arg.startsWith('--eval=')) {
+                        const eq = arg.indexOf('=');
+                        return {
+                            opaque: true,
+                            eval: {
+                                code: eq >= 0 ? arg.slice(eq + 1) : (words[j + 1] ?? ''),
+                                rest: eq >= 0 ? words.slice(j + 1) : words.slice(j + 2),
+                            },
+                            delegated: null,
+                        };
+                    }
+                    if (/^data:/i.test(arg)) {
+                        return { opaque: true, eval: { code: arg, rest: words.slice(j + 1) }, delegated: null };
+                    }
+                    if (!arg.startsWith('-')) break;
+                    const preloadEval = denoPreloadDataEval(words, j);
+                    if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
+                    j = stepDenoOption(words, j);
+                }
+            }
+            break;
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'make' || executable === 'gmake') {
+        let afterDoubleDash = false;
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (!afterDoubleDash) {
+                if (word === '--') {
+                    afterDoubleDash = true;
+                    continue;
+                }
+                if (word === '-' || word === '--file=-' || word === '--makefile=-') {
+                    return { opaque: true, eval: null, delegated: null };
+                }
+                if (word === '--eval' || word.startsWith('--eval=')) {
+                    const eq = word.indexOf('=');
+                    return {
+                        opaque: true,
+                        eval: {
+                            code: eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''),
+                            rest: eq >= 0 ? words.slice(i + 1) : words.slice(i + 2),
+                        },
+                        delegated: null,
+                    };
+                }
+                if (word.startsWith('-') && !word.startsWith('--') && word.length > 1) {
+                    for (let j = 1; j < word.length; j += 1) {
+                        const ch = word[j];
+                        if (ch === 'E') {
+                            const attached = j < word.length - 1;
+                            return {
+                                opaque: true,
+                                eval: {
+                                    code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
+                                    rest: attached ? words.slice(i + 1) : words.slice(i + 2),
+                                },
+                                delegated: null,
+                            };
+                        }
+                        if (ch === 'f') {
+                            if (word.slice(j + 1) === '-') return { opaque: true, eval: null, delegated: null };
+                            break;
+                        }
+                        if ('CIoWO'.includes(ch)) break;
+                    }
+                    continue;
+                }
+            }
+            if (/^[A-Za-z0-9_.-]+\s*!=/.test(word)) {
+                return { opaque: true, eval: { code: word.slice(word.indexOf('!=') + 2), rest: [] }, delegated: null };
+            }
+            if (/\$[({]/.test(word)) {
+                return { opaque: true, eval: { code: word, rest: [] }, delegated: null };
+            }
+            if (/^(?:SHELL|\.SHELLFLAGS|MAKESHELL)\s*(?:[:+?]?=|::=)/.test(word)) {
+                return { opaque: true, eval: null, delegated: null };
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'rake') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') break;
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (isRakeExecuteLong(word)) {
+                const eq = word.indexOf('=');
+                return {
+                    opaque: true,
+                    eval: {
+                        code: eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''),
+                        rest: eq >= 0 ? words.slice(i + 1) : words.slice(i + 2),
+                    },
+                    delegated: null,
+                };
+            }
+            if (word.startsWith('-') && !word.startsWith('--') && word.length > 1) {
+                for (let j = 1; j < word.length; j += 1) {
+                    const ch = word[j];
+                    if ('eEp'.includes(ch)) {
+                        const attached = j < word.length - 1;
+                        return {
+                            opaque: true,
+                            eval: {
+                                code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
+                                rest: attached ? words.slice(i + 1) : words.slice(i + 2),
+                            },
+                            delegated: null,
+                        };
+                    }
+                    if ('fIrRDjtTW'.includes(ch)) break;
+                }
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'swift') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') return { opaque: words[i + 1] === '-', eval: null, delegated: null };
+            if (word === '-') return { opaque: true, eval: null, delegated: null };
+            if (word === '-e') {
+                return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
+            }
+            if (!word.startsWith('-')) {
+                if (word === 'repl') return { opaque: true, eval: null, delegated: null };
+                break;
+            }
+            if (word.includes('=') || SWIFT_BOOLEAN_OPTIONS.has(word)) continue;
+            const next = words[i + 1];
+            if (next && !next.startsWith('-') && next !== 'repl') i += 1;
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'go') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') break;
+            if (/^--?(?:exec|toolexec)(?:=|$)/.test(word)) {
+                return { opaque: true, eval: null, delegated: null };
+            }
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'cmake') {
+        for (let i = 1; i < words.length; i += 1) {
+            const word = words[i];
+            if (word === '--') break;
+            if (word === '-P' || word === '-E') return { opaque: true, eval: null, delegated: null };
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'npx' || executable === 'pnpx' || executable === 'bunx') {
+        const scanned = scanWrapperArgs(words.slice(1), NPX_WRAPPER_SPEC);
+        if (scanned.opaque || !scanned.rest.length) {
+            return { opaque: true, eval: scanned.eval, delegated: null };
+        }
+        return { opaque: false, eval: null, delegated: scanned.rest };
+    }
+    if (executable === 'npm') {
+        const global = scanWrapperArgs(words.slice(1), {
+            rejectFlags: new Set(['-c', '--call']),
+            boolFlags: new Set(['-s', '--silent', '-q', '--quiet', '--workspaces', '--include-workspace-root']),
+            boolShortChars: 'sq',
+            valueFlags: new Set(['--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry', '--userconfig', '--cache']),
+            allowNoPrefix: true,
+        });
+        if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
+        const sub = global.rest[0];
+        if (sub === 'exec' || sub === 'x') {
+            const scanned = scanWrapperArgs(global.rest.slice(1), NPX_WRAPPER_SPEC);
+            if (scanned.opaque || !scanned.rest.length) {
+                return { opaque: true, eval: scanned.eval, delegated: null };
+            }
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        if (sub === 'explore') return { opaque: true, eval: null, delegated: null };
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'pnpm') {
+        const global = scanWrapperArgs(words.slice(1), {
+            boolFlags: new Set([
+                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent',
+                '--stream', '--parallel', '--aggregate-output',
+            ]),
+            boolShortChars: 'rws',
+            valueFlags: new Set(['-C', '--dir', '-F', '--filter']),
+            allowNoPrefix: true,
+        });
+        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        const sub = global.rest[0];
+        if (sub === 'exec' || sub === 'dlx') {
+            const scanned = scanWrapperArgs(global.rest.slice(1), {
+                rejectFlags: new Set(['-c', '--shell-mode']),
+                boolFlags: new Set(['-r', '--recursive', '--parallel', '-s', '--silent', '--report-summary']),
+                boolShortChars: 'rs',
+                valueFlags: new Set(['-p', '--package', '-F', '--filter', '-C', '--dir']),
+            });
+            if (scanned.opaque || !scanned.rest.length) {
+                return { opaque: true, eval: scanned.eval, delegated: null };
+            }
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        if (sub === 'with' && global.rest.length > 2) {
+            return { opaque: false, eval: null, delegated: ['pnpm', ...global.rest.slice(2)] };
+        }
+        if (sub && !PNPM_BUILTIN_SUBCOMMANDS.has(sub) && shouldDelegateRuntimeTarget(global.rest)) {
+            return { opaque: false, eval: null, delegated: global.rest };
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'yarn') {
+        const global = scanWrapperArgs(words.slice(1), {
+            boolFlags: new Set(['-s', '--silent', '--verbose']),
+            boolShortChars: 's',
+            valueFlags: new Set(['--cwd']),
+            allowNoPrefix: true,
+        });
+        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        const sub = global.rest[0];
+        if (sub === 'exec' || sub === 'dlx') {
+            const scanned = scanWrapperArgs(global.rest.slice(1), {
+                boolFlags: new Set(['-q', '--quiet', '-s', '--silent']),
+                boolShortChars: 'qs',
+                valueFlags: new Set(['-p', '--package']),
+            });
+            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        if (sub === 'node') return { opaque: false, eval: null, delegated: ['node', ...global.rest.slice(1)] };
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'uv') {
+        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        const sub = global.rest[0];
+        const runArgs = sub === 'run'
+            ? global.rest.slice(1)
+            : sub === 'tool' && global.rest[1] === 'run'
+                ? global.rest.slice(2)
+                : null;
+        if (runArgs) {
+            const scanned = scanWrapperArgs(runArgs, {
+                boolFlags: new Set([
+                    '-q', '--quiet', '-v', '--verbose', '--all-extras', '--all-groups',
+                    '--no-dev', '--no-sync', '--no-project', '--isolated', '--frozen',
+                    '--locked', '--offline', '-s', '--script', '-m', '--module',
+                ]),
+                boolShortChars: 'qvsm',
+                valueFlags: new Set([
+                    '-w', '--with', '--with-requirements', '-p', '--python', '--directory',
+                    '--project', '--group', '--extra', '--env-file', '--from',
+                ]),
+                allowNoPrefix: true,
+            });
+            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+            const moduleMode = scanned.seenFlags.some((flag) => flag === '-m' || flag === '--module'
+                || (!flag.startsWith('--') && flag.startsWith('-') && flag.includes('m')));
+            if (moduleMode) return { opaque: false, eval: null, delegated: ['python3', '-m', ...scanned.rest] };
+            if (sub === 'run' && /\.py$/i.test(scanned.rest[0]) && scanned.rest[0] !== '-') {
+                return { opaque: false, eval: null, delegated: null };
+            }
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (['poetry', 'pdm', 'rye', 'pipx', 'conda', 'mamba'].includes(executable)) {
+        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        if (global.rest[0] === 'run') {
+            const scanned = scanWrapperArgs(global.rest.slice(1), {
+                boolFlags: new Set([
+                    '-q', '--quiet', '-v', '--verbose', '--live-stream',
+                    '--no-capture-output', '--no-ansi', '--ansi',
+                ]),
+                boolShortChars: 'qv',
+                valueFlags: new Set([
+                    '-n', '--name', '-p', '--prefix', '--cwd', '--python',
+                    '--spec', '--index-url', '--directory', '--project',
+                ]),
+                allowNoPrefix: true,
+            });
+            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    if (executable === 'bundle') {
+        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        if (global.rest[0] === 'exec') {
+            const scanned = scanWrapperArgs(global.rest.slice(1), {
+                boolFlags: new Set(['--keep-file-descriptors', '-q', '--quiet']),
+                boolShortChars: 'q',
+                valueFlags: new Set(['--gemfile']),
+            });
+            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
+            return { opaque: false, eval: null, delegated: scanned.rest };
+        }
+        return { opaque: false, eval: null, delegated: null };
+    }
+    return null;
+}
+
+// Language runtimes and build tools are benign pipe sources when running a
+// project command or script file, never when evaluating inline code from an
+// eval flag (python -c, node -e, ruby -e, php -r/--run, make --eval, bun -e,
+// deno eval/repl, rake -e, swift -e), reading code from stdin (-), or
+// delegating through a wrapper (npx, uv run, bundle exec, etc.) to an unsafe
+// command. Unknown runtime options without '=' fail closed by assuming a
+// following non-flag token may be their value.
+function safeBuildPipeSource(words, executable, depth = 0) {
+    if (depth > 8 || !executable || !SAFE_BUILD_PIPE_EXECUTABLES.has(executable)) return false;
+    const inspected = inspectRuntimeInvocation(words, executable);
+    if (inspected) {
+        if (inspected.opaque) return false;
+        if (inspected.delegated) {
+            const subWords = inspected.delegated;
+            if (!subWords.length) return false;
+            const subExec = shellExecutable(subWords[0]);
+            if (SAFE_PIPE_EXECUTABLES.has(subExec)) return true;
+            return safeBuildPipeSource(subWords, subExec, depth + 1);
+        }
+        return true;
+    }
+    const evalOptions = INTERPRETER_EVAL_OPTIONS.get(executable);
+    if (evalOptions && evalFlagCode(words, evalOptions)) return false;
+    if (words.slice(1).includes('-')) return false;
+    return true;
 }
 
 // splitLogicalUnits splits a command line on unquoted command separators that
@@ -3390,23 +4755,25 @@ function benignReadOnlyUnit(unit) {
         // A single command (no pipe). Benign when it is a known safe command, a
         // build/test toolchain command, a read-only Git command, or a directory
         // change.
-        const words = shellWords(text);
-        while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+        const words = pipelineSegmentWords(text);
+        if (!words) return false;
         if (!words.length) return true;
         const executable = shellExecutable(words[0]);
         if (SAFE_PIPE_EXECUTABLES.has(executable)) return true;
-        if (SAFE_BUILD_PIPE_EXECUTABLES.has(executable)) return true;
+        if (safeBuildPipeSource(words, executable)) return true;
         if (executable === 'cd' || executable === 'pushd' || executable === 'popd') return true;
         return gitPipeSourceSubcommand(text) !== null;
     }
     return segments.every((segment, index) => {
-        const executable = pipelineSegmentExecutable(segment);
+        const words = pipelineSegmentWords(segment);
+        if (!words) return false;
+        const executable = words.length ? shellExecutable(words[0]) : null;
         if (executable !== null && SAFE_PIPE_EXECUTABLES.has(executable)) return true;
         if (index === 0) {
             // Source-only segments: a read-only Git command, or a build/test
             // toolchain command. Build tools and interpreters must never be a
             // later (sink) segment, where stdin could feed a program or patch.
-            if (executable !== null && SAFE_BUILD_PIPE_EXECUTABLES.has(executable)) return true;
+            if (safeBuildPipeSource(words, executable)) return true;
             if (gitPipeSourceSubcommand(segment) !== null) return true;
         }
         return false;
@@ -3433,13 +4800,15 @@ function benignReadOnlyPipeline(command) {
 function pipedShellCommitInvocations(source, initialCwd) {
     const units = shellUnits(source);
     const commits = [];
-    let cwd = initialCwd;
-    const directoryStack = [];
+    const dirState = {
+        cwd: initialCwd,
+        directoryStack: [],
+        targetUncertain: false,
+        pathDialectUncertain: false,
+    };
     let subshellDepth = 0;
     let previousOperator = null;
     const persistentEnvironmentRisk = new Set();
-    let targetUncertain = false;
-    let pathDialectUncertain = false;
     const uncertainSyntax = hasUncertainShellSyntax(source);
     const commands = units.map((unit) => {
         const precedingOperator = previousOperator;
@@ -3453,74 +4822,25 @@ function pipedShellCommitInvocations(source, initialCwd) {
         subshellDepth = Math.max(0, subshellDepth + subshellState.delta);
         const words = shellWords(unit.text.trim());
         updatePersistentEnvironment(words, persistentEnvironmentRisk);
-        const parsedCommand = unwrapCommand(words, cwd);
+        const parsedCommand = unwrapCommand(words, dirState.cwd);
         const environmentRisk = unique([
             ...persistentEnvironmentRisk,
             ...assignmentRiskNames(parsedCommand.assignments),
         ]);
         const commandCwd = parsedCommand.cwd;
-        const commandTargetUncertain = targetUncertain || parsedCommand.targetUncertain;
-        const commandPathDialectUncertain = pathDialectUncertain
+        const commandTargetUncertain = dirState.targetUncertain || parsedCommand.targetUncertain;
+        const commandPathDialectUncertain = dirState.pathDialectUncertain
             || parsedCommand.pathDialectUncertain;
         const tokens = parsedCommand.tokens;
-        const directoryTokens = directoryCommandTokens(tokens);
-        if (String(directoryTokens[0]).replace(/^[({]+/, '') === 'cd') {
-            const args = directoryTokens.slice(1);
-            const hasEndOfOptions = args[0] === '--';
-            const positionals = hasEndOfOptions ? args.slice(1) : args;
-            const path = positionals[0];
-            const directoryEnvironmentRisk = assignmentRiskNames(parsedCommand.assignments)
-                .some((name) => name === 'CDPATH' || name === 'HOME');
-            if (unitInSubshell || parsedCommand.targetUncertain) {
-                targetUncertain = true;
-                pathDialectUncertain ||= shellPathIsAmbiguous(path);
-            } else if (positionals.length !== 1
-                || (!hasEndOfOptions && path?.startsWith('-'))
-                || path === '-'
-                || shellPathHasExpansion(path)) {
-                targetUncertain = true;
-            } else {
-                cwd = resolveShellPath(cwd, path);
-                targetUncertain ||= directoryExecutionUncertain
-                    || directoryEnvironmentRisk
-                    || cdpathMayRedirect(path)
-                    || (unit.operator !== '&&' && unit.operator !== null);
-                pathDialectUncertain ||= parsedCommand.pathDialectUncertain
-                    || shellPathIsAmbiguous(path);
-            }
-        } else {
-            if ((unitInSubshell || parsedCommand.targetUncertain)
-                && ['pushd', 'popd'].includes(shellExecutable(directoryTokens[0]))) {
-                targetUncertain = true;
-                return {
-                    ...parsedCommand,
-                    cwd: commandCwd,
-                    environmentRisk,
-                    targetEnvironmentRisk: hasCrossTargetEnvironmentRisk(
-                        environmentRisk,
-                        parsedCommand.tokens[0],
-                    ),
-                    targetUncertain: commandTargetUncertain,
-                    pathDialectUncertain: commandPathDialectUncertain,
-                };
-            }
-            const stackChange = updateDirectoryStack(
-                tokens,
-                cwd,
-                directoryStack,
-                unit.operator,
-            );
-            if (stackChange) {
-                cwd = stackChange.cwd;
-                const directoryEnvironmentRisk = assignmentRiskNames(parsedCommand.assignments)
-                    .some((name) => name === 'CDPATH' || name === 'HOME');
-                targetUncertain ||= directoryExecutionUncertain
-                    || stackChange.uncertain
-                    || directoryEnvironmentRisk;
-                pathDialectUncertain ||= stackChange.pathDialectUncertain;
-            } else if (CURRENT_SHELL_MUTATORS.has(shellExecutable(tokens[0]))) {
-                targetUncertain = true;
-            }
+        if (!applyDirectoryChange(
+            dirState,
+            tokens,
+            parsedCommand,
+            unit.operator,
+            directoryExecutionUncertain,
+            unitInSubshell,
+        ) && CURRENT_SHELL_MUTATORS.has(shellExecutable(tokens[0]))) {
+            dirState.targetUncertain = true;
         }
         return {
             ...parsedCommand,
@@ -4046,7 +5366,7 @@ const INTERPRETER_EVAL_OPTIONS = new Map([
     ['nodejs', ['-e', '--eval', '-p', '--print']],
     ['perl', ['-e']],
     ['ruby', ['-e']],
-    ['php', ['-r']],
+    ['php', ['-r', '-B', '-R', '-E', '--run', '--process-begin', '--process-code', '--process-end']],
     ['lua', ['-e']],
     ['luajit', ['-e']],
     ['rscript', ['-e']],
@@ -4104,12 +5424,23 @@ function interpretedCommitInvocation(words, initialCwd) {
 
 // The code an interpreter runs from its command line, with the words after it,
 // or null.
-function interpreterCode(words) {
-    if (!words.length) return null;
+function interpreterCode(words, depth = 0) {
+    if (depth > 8 || !words.length) return null;
     const executable = shellExecutable(words[0]);
+    const inspected = inspectRuntimeInvocation(words, executable);
+    if (inspected) {
+        const delegatedEval = inspected.delegated ? interpreterCode(inspected.delegated, depth + 1) : null;
+        if (inspected.eval && delegatedEval) {
+            return {
+                code: `${inspected.eval.code}\n${delegatedEval.code}`,
+                rest: [...(inspected.eval.rest || []), ...(delegatedEval.rest || [])],
+                ...(inspected.eval.shell || delegatedEval.shell ? { shell: true } : {}),
+            };
+        }
+        return inspected.eval || delegatedEval;
+    }
 
-    const options = /^python(?:\d+(?:\.\d+)*)?$/.test(executable) ? ['-c']
-        : INTERPRETER_EVAL_OPTIONS.get(executable);
+    const options = INTERPRETER_EVAL_OPTIONS.get(executable);
     if (options) {
         const found = evalFlagCode(words, options);
         if (found) return found;
@@ -4462,11 +5793,15 @@ function plainEditor(value) {
 }
 
 const RUNTIME_ASSIGNMENTS = new Set([
-    'BASH_ENV', 'CDPATH', 'ENV', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR',
-    'EDITOR', 'GIT_DIR', 'GIT_EDITOR', 'GIT_EXEC_PATH', 'GIT_INDEX_FILE',
-    'GIT_OBJECT_DIRECTORY', 'GIT_SEQUENCE_EDITOR', 'GIT_WORK_TREE', 'IFS',
-    'LD_LIBRARY_PATH', 'LD_PRELOAD', 'NODE_OPTIONS', 'NODE_PATH',
-    'NODE_REPL_EXTERNAL_MODULE', 'PATH', 'SHELLOPTS', 'VISUAL', 'ZDOTDIR',
+    'BASH_ENV', 'CDPATH', 'DOTNET_STARTUP_HOOKS', 'EDITOR', 'ENV',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_DIR', 'GIT_EDITOR',
+    'GIT_EXEC_PATH', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_SEQUENCE_EDITOR',
+    'GIT_WORK_TREE', 'GNUMAKEFLAGS', 'GOCACHEPROG', 'GOFLAGS', 'IFS',
+    'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', 'LD_LIBRARY_PATH', 'LD_PRELOAD',
+    'MAKEFILES', 'MAKEFLAGS', 'NODE_OPTIONS', 'NODE_PATH',
+    'NODE_REPL_EXTERNAL_MODULE', 'NPM_CONFIG_CALL', 'PATH', 'PERL5DB',
+    'PERL5OPT', 'PHPRC', 'PHP_INI_SCAN_DIR', 'PYTHONINSPECT', 'PYTHONSTARTUP',
+    'RAKEOPT', 'RUBYOPT', 'SHELLOPTS', 'VISUAL', 'ZDOTDIR', '_JAVA_OPTIONS',
 ]);
 
 const CROSS_TARGET_ASSIGNMENTS = new Set([
