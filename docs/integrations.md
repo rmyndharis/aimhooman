@@ -62,8 +62,8 @@ jobs:
 
 `fetch-depth: 0` is required. The range is triple-dot, so the scan starts at
 the merge base of the two commits, and a shallow checkout does not have that
-commit. The action installs aimhooman from npm and defaults to the `strict`
-profile.
+commit. The action runs the bundled CLI from the pinned action ref and defaults
+to the `strict` profile.
 
 `profile:` under `with:` follows the same rule as `check --profile`: it can
 repeat the repository's own profile or raise it to `strict`, nothing else.
@@ -80,10 +80,10 @@ it. Under `clean` those changes are notices and the check passes; under
 from its owner through CI scripts that the npm package does not carry and the
 action never runs ([docs/policy.md](policy.md#owner-authorization-in-ci)).
 
-Pinning the action tag (`@v0.7.1`) pins only the action's steps, not the CLI:
-the action npm-installs aimhooman at run time, and the `version` input
-defaults to `latest`. Set `version:` under `with:` (for example
-`version: 0.7.1`) to pin the CLI itself.
+Pinning the action tag (`@v0.7.1`) pins both the action and the CLI: the action
+runs the bundled zero-dependency CLI directly with no network install. Set
+`version:` under `with:` (for example `version: 0.7.1`) only when you want a
+specific npm version installed instead.
 
 For `push` events, use `base: ${{ github.event.before }}` and
 `head: ${{ github.event.after }}`. On the first push to a branch `before` is

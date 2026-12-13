@@ -12,18 +12,19 @@ inputs:
     required: false
     default: strict
   version:
-    description: aimhooman npm version to install (pin this; the action tag does not pin the CLI)
+    description: optional aimhooman npm version to install instead of running the CLI bundled with this action tag
     required: false
-    default: latest
+    default: ''
 runs:
   using: composite
   steps:
     - name: Set up Node
-      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+      uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
       with:
         node-version: 24
     - name: Install aimhooman
-      run: npm install -g @rmyndharis/aimhooman@"$AIMHOOMAN_VERSION"
+      if: ${{ inputs.version != '' }}
+      run: npm install -g --ignore-scripts @rmyndharis/aimhooman@"$AIMHOOMAN_VERSION"
       shell: bash
       env:
         AIMHOOMAN_VERSION: ${{ inputs.version }}
@@ -50,11 +51,16 @@ runs:
           echo "aimhooman: $HEAD adds no commits outside $DEFAULT_BRANCH"
           exit 0
         fi
-        aimhooman check --range "$BASE...$HEAD" --profile "$PROFILE"
+        if [ -n "${AIMHOOMAN_VERSION:-}" ]; then
+          aimhooman check --range "$BASE...$HEAD" --profile "$PROFILE"
+        else
+          node "$GITHUB_ACTION_PATH/bin/aimhooman.mjs" check --range "$BASE...$HEAD" --profile "$PROFILE"
+        fi
       shell: bash
       env:
         BASE: ${{ inputs.base }}
         HEAD: ${{ inputs.head }}
         PROFILE: ${{ inputs.profile }}
+        AIMHOOMAN_VERSION: ${{ inputs.version }}
         REF_NAME: ${{ github.ref_name }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
