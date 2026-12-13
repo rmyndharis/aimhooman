@@ -70,13 +70,14 @@ function typeForMode(mode) {
     return 'blob';
 }
 
-function objectMetadata(repo, oids) {
+export function objectMetadata(repo, oids, { maxBuffer, strict = true } = {}) {
     const unique = [...new Set(oids.filter(Boolean))];
     if (!unique.length) return new Map();
     const output = gitBuf(
         ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
         repo.root,
         Buffer.from(unique.join('\n') + '\n'),
+        maxBuffer,
     ).toString('utf8').trimEnd().split('\n');
     const metadata = new Map();
 
@@ -86,7 +87,7 @@ function objectMetadata(repo, oids) {
             metadata.set(unique[i], { type: null, size: null });
         } else if (fields.length === 3 && /^\d+$/.test(fields[2])) {
             metadata.set(unique[i], { type: fields[1], size: Number(fields[2]) });
-        } else {
+        } else if (strict) {
             throw new Error('unexpected output from git cat-file --batch-check');
         }
     }
@@ -464,8 +465,14 @@ export function trackedEntries(repo) {
 export function withIndexFromTree(repo, treeOid, fn) {
     assertOid(treeOid);
     if (typeof fn !== 'function') throw new TypeError('fn must be a function');
-    const type = gitStr(['cat-file', '-t', treeOid], repo.root);
-    if (type !== 'tree') throw new TypeError('treeOid must identify a Git tree');
+    let type;
+    try {
+        type = gitStr(['cat-file', '-t', treeOid], repo.root);
+    } catch (error) {
+        if (error?.status === 128) throw new GitRevisionError(treeOid, 'does not resolve to a tree', error);
+        throw error;
+    }
+    if (type !== 'tree') throw new GitRevisionError(treeOid, `must identify a Git tree, not a ${type}`);
 
     mkdirSync(repo.stateDir, { recursive: true });
     const temporary = mkdtempSync(join(repo.stateDir, '.commit-tree-index-'));

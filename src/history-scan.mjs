@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { GitRevisionError, gitBuf, parseRawDiff } from './gitx.mjs';
+import { ArgumentError } from './args.mjs';
+import { GitRevisionError, gitBuf, objectMetadata, parseRawDiff } from './gitx.mjs';
 import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
 
 // History scans stream whole-commit diffs and trees, which can outgrow gitx's
@@ -34,7 +35,7 @@ function gitStringQuiet(repo, args) {
 // from the command line, so control characters are rejected as well.
 function assertRevision(value, label) {
     if (typeof value !== 'string' || !value || value.startsWith('-') || /[\u0000-\u001f\u007f]/.test(value)) {
-        throw new TypeError(`${label} must be a non-empty Git revision`);
+        throw new ArgumentError(`${label} must be a non-empty Git revision`);
     }
 }
 
@@ -42,7 +43,7 @@ export function parseHistoryRange(value) {
     assertRevision(value, 'range');
     const match = /^(.+?)(\.\.\.?)(.+)$/.exec(value);
     if (!match || match[1].includes('..') || match[3].includes('..')) {
-        throw new TypeError('range must contain both endpoints exactly once, for example base..head');
+        throw new ArgumentError('range must contain both endpoints exactly once, for example base..head');
     }
     const [, base, operator, head] = match;
     assertRevision(base, 'range base');
@@ -120,8 +121,15 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
     }
 
     const entries = [...grouped.values()].sort(compareEntries);
-    const sizes = objectSizes(repo, entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid));
-    for (const entry of entries) entry.size = entry.type === 'blob' ? sizes.get(entry.oid) ?? null : null;
+    const metadata = objectMetadata(
+        repo,
+        entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid),
+        { maxBuffer: HISTORY_MAX_BUFFER, strict: false },
+    );
+    for (const entry of entries) {
+        const object = entry.type === 'blob' ? metadata.get(entry.oid) : null;
+        entry.size = object?.type === 'blob' ? object.size : null;
+    }
     return {
         commit,
         parents,
@@ -147,8 +155,15 @@ export function commitSnapshot(repo, revision) {
             parents,
         };
     });
-    const sizes = objectSizes(repo, entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid));
-    for (const entry of entries) entry.size = entry.type === 'blob' ? sizes.get(entry.oid) ?? null : null;
+    const metadata = objectMetadata(
+        repo,
+        entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid),
+        { maxBuffer: HISTORY_MAX_BUFFER, strict: false },
+    );
+    for (const entry of entries) {
+        const object = entry.type === 'blob' ? metadata.get(entry.oid) : null;
+        entry.size = object?.type === 'blob' ? object.size : null;
+    }
     const { message } = commitMessage(repo, commit, commit);
     const changes = commitChanges(repo, commit, commit, parents).entries;
     return { commit, parents, shallowBoundary, message, entries, changes };
@@ -275,22 +290,6 @@ function isZeroObjectId(value) {
 // from one batched cat-file per commit.
 function parseCommitDiff(buffer) {
     return parseRawDiff(buffer, 'diff-tree').map((entry) => ({ ...entry, size: null }));
-}
-
-function objectSizes(repo, objectIds) {
-    const unique = [...new Set(objectIds)];
-    if (!unique.length) return new Map();
-    const lines = gitBuffer(
-        repo,
-        ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
-        Buffer.from(unique.join('\n') + '\n'),
-    ).toString('utf8').trimEnd().split('\n');
-    const sizes = new Map();
-    for (let index = 0; index < unique.length; index++) {
-        const fields = (lines[index] || '').split(' ');
-        if (fields[1] === 'blob' && /^\d+$/.test(fields[2])) sizes.set(unique[index], Number(fields[2]));
-    }
-    return sizes;
 }
 
 function compareEntries(left, right) {

@@ -2342,3 +2342,143 @@ test('a write-tree that cannot answer keeps the incomplete-scan warning a warnin
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('commitmsg honors the strict floor for unreadable messages, stale clean markers, and --tree validation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-commitmsg-floor-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'strict policy'], { cwd: dir });
+        const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+        // Stage a downgrade to clean without policy-review.
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        const downgradedTree = execFileSync('git', ['write-tree'], { cwd: dir, encoding: 'utf8' }).trim();
+
+        // Unreadable message file must fail closed (exit 30), not exit 0 under clean.
+        const missingMsg = join(dir, 'does-not-exist.txt');
+        const unread = result('commitmsg', [missingMsg, '--tree', downgradedTree], dir);
+        assert.equal(unread.status, 30, unread.stderr);
+        assert.match(unread.stderr, /cannot read message file/);
+
+        // Stale precommit-clean marker for (downgradedTree, "clean") must NOT bypass treeScan under the strict floor.
+        mkdirSync(join(dir, '.git', 'aimhooman'), { recursive: true });
+        writeFileSync(
+            join(dir, '.git', 'aimhooman', 'precommit-clean.json'),
+            JSON.stringify({ version: 1, tree: downgradedTree, profile: 'clean', complete: true }),
+        );
+        const msg = join(dir, 'COMMIT_EDITMSG');
+        writeFileSync(msg, 'downgrade attempt\n');
+        const blocked = result('commitmsg', [msg, '--tree', downgradedTree], dir);
+        assert.equal(blocked.status, 10, blocked.stderr);
+        assert.match(blocked.stderr, /generic\.project-policy/);
+
+        // Invalid --tree values exit 20 (user/input error), not 30.
+        assert.equal(result('commitmsg', [msg, '--tree', 'not-a-sha'], dir).status, 20);
+        assert.equal(result('commitmsg', [msg, '--tree', headCommit], dir).status, 20);
+
+        // Even on clean with an unreadable message, missing required hooks stop the commit (exit 20).
+        run('init', ['--profile', 'clean'], dir);
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '-m', 'clean'], { cwd: dir });
+        const cleanTree = execFileSync('git', ['write-tree'], { cwd: dir, encoding: 'utf8' }).trim();
+        rmSync(join(dir, '.git', 'hooks', 'reference-transaction'));
+        const missingWithGuardGone = spawnSync(process.execPath, [CLI, 'commitmsg', missingMsg, '--tree', cleanTree], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, AIMHOOMAN_ACTIVE_HOOK: 'commit-msg' },
+        });
+        assert.equal(missingWithGuardGone.status, 20, missingWithGuardGone.stderr);
+        assert.match(missingWithGuardGone.stderr, /reference-transaction is unavailable/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('status reports clone-strict local floor accurately instead of pointing to HEAD policy-review', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-status-local-floor-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, 'README.md'), 'hi\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+        run('init', ['--profile', 'strict'], dir);
+
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        const status = result('status', [], dir);
+        assert.equal(status.status, 0, status.stderr);
+        assert.match(status.stdout, /clone's strict profile holds the hooks at strict/);
+        assert.match(status.stdout, /aimhooman init --profile clean/);
+        assert.doesNotMatch(status.stdout, /HEAD's \.aimhooman\.json/);
+        assert.doesNotMatch(status.stdout, /policy-review/);
+
+        // Running the prescribed command clears the local floor.
+        assert.equal(result('init', ['--profile', 'clean'], dir).status, 0);
+        const after = result('status', [], dir);
+        assert.doesNotMatch(after.stdout, /holds the hooks at strict/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('doctor verifies the managed .gitignore block when init --gitignore is enabled', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-doctor-gitignore-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, 'README.md'), 'hi\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+        run('init', ['--gitignore'], dir);
+
+        const healthy = result('doctor', [], dir);
+        assert.equal(healthy.status, 0, healthy.stdout + healthy.stderr);
+        assert.match(healthy.stdout, /ok managed \.gitignore excludes are current/);
+
+        // Removing the managed block from .gitignore makes doctor report it and exit 20.
+        writeFileSync(join(dir, '.gitignore'), 'node_modules/\n');
+        const missing = result('doctor', [], dir);
+        assert.equal(missing.status, 20, missing.stdout);
+        assert.match(missing.stdout, /x managed \.gitignore excludes missing or out of date/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('precommit ignored-artifact notice creates stateDir when missing and deduplicates', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-notice-nostatedir-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, 'README.md'), 'hi\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+        run('init', [], dir);
+        // Simulate a repo guarded via init --global where excludes exist but stateDir does not.
+        rmSync(join(dir, '.git', 'aimhooman'), { recursive: true, force: true });
+        writeFileSync(join(dir, '.claude.json'), '{"session":1}\n');
+        writeFileSync(join(dir, 'README.md'), 'updated\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+
+        const first = result('precommit', [], dir);
+        assert.equal(first.status, 0, first.stderr);
+        assert.match(first.stderr, /AI artifact\(s\) present locally are kept out of commits/);
+        assert.equal(existsSync(join(dir, '.git', 'aimhooman', 'ignored-notice.json')), true);
+
+        const second = result('precommit', [], dir);
+        assert.equal(second.status, 0, second.stderr);
+        assert.doesNotMatch(second.stderr, /AI artifact\(s\) present locally/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

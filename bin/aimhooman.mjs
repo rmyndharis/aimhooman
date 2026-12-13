@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_TIMEOUT_MS } from '../src/git-environment.mjs';
@@ -305,6 +305,7 @@ function noticeIgnoredArtifacts(repo) {
         let previous = null;
         try { previous = JSON.parse(readFileSync(statePath, 'utf8')); } catch { /* first run or corrupt state */ }
         if (previous?.version === IGNORED_NOTICE_VERSION && previous.hash === hash) return;
+        mkdirSync(repo.stateDir, { recursive: true });
         writeFileSync(statePath, JSON.stringify({ version: IGNORED_NOTICE_VERSION, hash }));
         const shown = paths.slice(0, 5);
         const more = paths.length - shown.length;
@@ -431,6 +432,7 @@ function cmdCommitmsg(args) {
         maxPositionals: 1,
     });
     const file = positionals[0];
+    const treeOid = options.tree ? normalizeObjectId(options.tree, false) : null;
     const repo = tryRepo();
     if (!repo) { console.error('aimhooman: not a git repository'); return 30; }
     // A .aimhooman-bak from an earlier commit went stale the moment that commit
@@ -439,50 +441,61 @@ function cmdCommitmsg(args) {
     try { rmSync(`${file}.aimhooman-bak`, { force: true }); } catch { /* best effort */ }
     // Frictionless profiles (clean/compliance) never cancel a commit merely
     // because the message file cannot be read; only strict fails closed.
-    let hookProfile = 'clean';
-    const againstWouldBeTree = (fn) => options.tree
-        ? withIndexFromTree(repo, options.tree, fn)
+    const againstWouldBeTree = (fn) => treeOid
+        ? withIndexFromTree(repo, treeOid, fn)
         : fn();
-    try {
-        hookProfile = againstWouldBeTree(() => resolvePolicy(repo, {
-            target: options.tree ? 'staged' : 'worktree',
-        }).profile);
-    } catch (error) {
-        if (options.tree) {
-            console.error(`aimhooman: cannot inspect would-be commit policy: ${error.message}`);
-            return expectedErrorCode(error);
-        }
-    }
     let messageBytes;
-    try { messageBytes = readFileSync(file); } catch (e) {
-        if (hookProfile === 'strict') {
-            console.error(`aimhooman: cannot read message file: ${e.message}`);
-            return 30;
-        }
-        console.error(`aimhooman: could not read message file: ${e.message}; skipping commit-msg guard`);
-        return 0;
-    }
-    const cut = scissorsOffset(repo, messageBytes);
-    const text = messageBytes.subarray(0, cut).toString('utf8');
-    const validUtf8 = Buffer.from(text, 'utf8').equals(messageBytes.subarray(0, cut));
-    const limits = scanLimits();
+    let cut;
+    let validUtf8;
     let scan;
     let treeScan = null;
     try {
-        const checked = againstWouldBeTree(() => ({
-            message: scanMessage(repo, text, { target: 'staged' }),
+        const outcome = againstWouldBeTree(() => {
+            let bytes;
+            try {
+                bytes = readFileSync(file);
+            } catch (readError) {
+                let hookProfile = 'strict';
+                try {
+                    hookProfile = resolveStagedPolicy(repo).policy.profile;
+                } catch (policyError) {
+                    if (treeOid) return { stage: 'policy', error: policyError };
+                    // Without --tree, an unreadable policy still cannot prove a
+                    // frictionless profile; fail closed below.
+                }
+                return { stage: 'read', error: readError, hookProfile };
+            }
+            const scissors = scissorsOffset(repo, bytes);
+            const text = bytes.subarray(0, scissors).toString('utf8');
+            const utf8 = Buffer.from(text, 'utf8').equals(bytes.subarray(0, scissors));
+            const limits = scanLimits();
+            const message = scanMessage(repo, text, { target: 'staged' });
             // Marker dedup: if pre-commit already scanned this exact tree
-            // clean (matching sha + profile + complete), skip the duplicate
-            // ~170ms tree scan. The marker is self-invalidating (any index
-            // mutation changes the tree sha), and a missing/stale/mismatched
-            // marker falls back to the full scan, so this is safe.
-            tree: options.tree && precommitCleanMatches(repo, options.tree, hookProfile)
+            // clean (matching sha + effective profile + complete), skip the
+            // duplicate ~170ms tree scan. The marker is self-invalidating
+            // (any index mutation changes the tree sha), and a missing, stale,
+            // or mismatched marker falls back to the full scan.
+            const tree = treeOid && precommitCleanMatches(repo, treeOid, message.profile)
                 ? null
-                : (options.tree ? scanGitTarget(repo, { kind: 'staged', limits }) : null),
-        }));
-        scan = checked.message;
-        treeScan = checked.tree;
+                : (treeOid ? scanGitTarget(repo, { kind: 'staged', limits }) : null);
+            return { stage: 'ok', messageBytes: bytes, cut: scissors, validUtf8: utf8, message, tree };
+        });
+        if (outcome.stage === 'policy') {
+            console.error(`aimhooman: cannot inspect would-be commit policy: ${outcome.error.message}`);
+            return expectedErrorCode(outcome.error);
+        }
+        if (outcome.stage === 'read') {
+            if (outcome.hookProfile === 'strict') {
+                console.error(`aimhooman: cannot read message file: ${outcome.error.message}`);
+                return 30;
+            }
+            if (dispatchHooksChanged(repo, outcome.hookProfile)) return 20;
+            console.error(`aimhooman: could not read message file: ${outcome.error.message}; skipping commit-msg guard`);
+            return 0;
+        }
+        ({ messageBytes, cut, validUtf8, message: scan, tree: treeScan } = outcome);
     } catch (e) {
+        if (e instanceof ArgumentError) throw e;
         console.error(`aimhooman: cannot inspect commit message: ${e.message}`);
         return expectedErrorCode(e);
     }
@@ -498,8 +511,8 @@ function cmdCommitmsg(args) {
         }
         // exitCode passes an incomplete tree scan on frictionless profiles; the
         // skip still names itself so the commit does not sail through silently.
-        // pre-commit already printed this exact gap for this tree — warn once.
-        if (!treeScan.complete) warnIncompleteOnce(repo, options.tree, treeScan);
+        // pre-commit already printed this exact gap for this tree; warn once.
+        if (!treeScan.complete) warnIncompleteOnce(repo, treeOid, treeScan);
     }
     if (dispatchHooksChanged(repo, profile)) return 20;
     // Strict must fail closed on an incomplete scan: a block still wins (10),
@@ -509,7 +522,7 @@ function cmdCommitmsg(args) {
         process.stderr.write(incompleteMessage(scan));
         return findings.some((finding) => finding.decision === 'block') ? 10 : 31;
     }
-    if (!scan.complete) warnIncompleteOnce(repo, options.tree, scan);
+    if (!scan.complete) warnIncompleteOnce(repo, treeOid, scan);
     if (!findings.length) return 0;
     const blocks = findings.filter((finding) => finding.decision === 'block');
     if (profile === 'strict') {
@@ -540,7 +553,7 @@ function cmdCommitmsg(args) {
     const remaining = findings.filter((finding) => !removedLines.has(finding.line));
     if (remaining.length) {
         process.stderr.write(human(remaining, tone()));
-        if (options.tree) recordReviewsShown(repo, options.tree);
+        if (treeOid) recordReviewsShown(repo, treeOid);
     }
     return remaining.some((finding) => finding.decision === 'block') ? 10 : 0;
 }
@@ -1226,7 +1239,12 @@ function cmdStatus(args) {
     if (policy.profile !== staged.rawPolicy.profile || policy.policy_object_id !== staged.rawPolicy.policy_object_id) {
         console.log(`warning:  worktree .aimhooman.json is not staged, so the hooks enforce ${enforced}; stage it with \`git add .aimhooman.json\``);
     }
-    if (staged.floor) {
+    if (staged.localFloor) {
+        console.log(
+            `warning:  this clone's strict profile holds the hooks at strict against the staged ${staged.rawPolicy.profile} .aimhooman.json; `
+            + `unstage .aimhooman.json to keep strict, or run \`aimhooman init --profile ${staged.rawPolicy.profile}\` to adopt it`,
+        );
+    } else if (staged.floor) {
         console.log("warning:  HEAD's .aimhooman.json holds the hooks at strict until `aimhooman policy-review` records the staged change");
     }
     console.log(`hooks:    ${hooksComplete ? installed.join(', ') : installed.length ? `${installed.join(', ')} (incomplete; run: aimhooman init)` : 'not installed (run: aimhooman init)'}`);
@@ -1739,11 +1757,31 @@ function cmdDoctor(args) {
             console.log(`x local rule pack: ${error.message}`);
             ok = false;
         }
-        const excludes = inspectExclude(repo.excludeFile, patternsForRules(engine.rules));
+        const patterns = patternsForRules(engine.rules);
+        const excludes = inspectExclude(repo.excludeFile, patterns);
         if (excludes.current) console.log('ok managed excludes are current');
         else {
             console.log('x managed excludes missing or out of date (run: aimhooman init)');
             ok = false;
+        }
+        let gitignoreRecord;
+        try {
+            gitignoreRecord = loadConfig(repo.stateDir).gitignore;
+        } catch {
+            gitignoreRecord = undefined;
+        }
+        if (gitignoreRecord?.enabled) {
+            try {
+                const gitignoreExcludes = inspectExclude(join(repo.root, '.gitignore'), patterns);
+                if (gitignoreExcludes.current) console.log('ok managed .gitignore excludes are current');
+                else {
+                    console.log('x managed .gitignore excludes missing or out of date (run: aimhooman init --gitignore)');
+                    ok = false;
+                }
+            } catch (e) {
+                console.log(`x managed .gitignore excludes: ${e.message}`);
+                ok = false;
+            }
         }
     } catch (e) {
         console.log(`x rule pack: ${e.message}`);
