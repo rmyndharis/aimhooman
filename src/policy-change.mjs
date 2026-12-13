@@ -9,8 +9,8 @@
 // change to a tracked file, a new file, an ignored one, none), and each add or
 // commit takes some of those: add -u and commit -a take only tracked changes,
 // add -A and a pathspec take new files too, and only add -f takes an ignored one.
-import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
+import { canonicalPath } from './git-path.mjs';
 import { gitBuf, openRepo } from './gitx.mjs';
 import { resolveStagedPolicy } from './scan-target.mjs';
 import { inspectCommitOptions, lineUnits, shellWords } from './shell-parse.mjs';
@@ -30,20 +30,7 @@ const resolved = new Map();
 function physical(path) {
     const key = resolve(path);
     if (resolved.has(key)) return resolved.get(key);
-    const tail = [];
-    let current = key;
-    let found = key;
-    for (;;) {
-        try {
-            found = join(realpathSync.native(current), ...tail);
-            break;
-        } catch {
-            const parent = dirname(current);
-            if (parent === current) break;
-            tail.unshift(basename(current));
-            current = parent;
-        }
-    }
+    const found = canonicalPath(key, { bestEffort: true });
     resolved.set(key, found);
     return found;
 }

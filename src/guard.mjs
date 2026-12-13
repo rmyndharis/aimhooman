@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
 import {
     introducedCommits,
     stagedPaths,
@@ -32,7 +32,7 @@ import {
     tone,
 } from './report.mjs';
 
-export const REQUIRED_GIT_HOOKS = ['pre-commit', 'pre-merge-commit', 'commit-msg', 'reference-transaction'];
+export const REQUIRED_GIT_HOOKS = ['pre-commit', 'pre-merge-commit', 'commit-msg', 'reference-transaction', 'pre-push'];
 
 export function dispatchHooksChanged(repo, profile) {
     if (!process.env.AIMHOOMAN_ACTIVE_HOOK) return false;
@@ -72,6 +72,7 @@ export function warnIncompleteOnce(repo, treeSha, scan) {
             if (previous?.version === INCOMPLETE_NOTICE_VERSION
                 && previous.tree === treeSha
                 && previous.signature === signature) return;
+            mkdirSync(repo.stateDir, { recursive: true });
             writeFileSync(statePath, JSON.stringify({ version: INCOMPLETE_NOTICE_VERSION, tree: treeSha, signature }));
         } catch { /* fall through to printing */ }
     }
@@ -160,6 +161,7 @@ function refusedCommits(repo) {
 }
 function recordRefusedCommit(repo, revision) {
     try {
+        if (refusedCommits(repo).has(revision)) return;
         mkdirSync(repo.stateDir, { recursive: true });
         appendFileSync(join(repo.stateDir, 'refused-commits'), `${revision}\n`);
     } catch {
@@ -405,7 +407,9 @@ function commitTree(repo, revision) {
     try {
         return execFileSync('git', ['rev-parse', `${revision}^{tree}`], {
             cwd: repo.root,
+            env: gitEnvironment(),
             encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
             timeout: GIT_TIMEOUT_MS,
         }).trim();
     } catch {
