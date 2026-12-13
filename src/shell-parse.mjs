@@ -705,6 +705,15 @@ function parseGitLine(command, initialCwd, posix = true) {
                     if (admin) commands.push({ verb: 'aimhooman', ...admin, cwd: unwrapped.cwd });
                 });
                 for (const command of wrappedCommands(shellExecutable(g0), args)) texts.push(command.map(quoteShellWord).join(' '));
+                const winPayload = windowsShellPayload(shellExecutable(g0), args);
+                if (winPayload) {
+                    const ran = parseGit(winPayload, unwrapped.cwd, { posix: false });
+                    mergeGitRun({
+                        ...ran,
+                        unreadable: false,
+                        commands: ran.commands.filter((candidate) => (skipsGitHooks(candidate) || NOTE_VERBS.has(candidate.verb)) && !candidate.dynamic),
+                    }, unwrapped.cwd);
+                }
                 const program = interpreterCode(toks);
                 if (program && (program.shell || SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) || CODE_RUNS_COMMANDS.test(program.code))) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
@@ -1966,12 +1975,20 @@ export function commandMayTouchHooks(tokens, source, cwd = '') {
 }
 
 // Options whose value is a pattern to match, not a path to touch:
-// find -name .git, grep --exclude-dir=.git.
-const PATTERN_VALUE_OPTIONS = new Set([
+// find -name .git, grep --exclude-dir=.git, rsync --exclude=.git.
+// Single-dash predicates like -path belong to find only so PowerShell
+// parameters (`Remove-Item -path .git`) are never mistaken for patterns.
+const FIND_PATTERN_OPTIONS = new Set([
     '-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex',
+]);
+const PATTERN_LONG_OPTIONS = new Set([
     '--exclude', '--exclude-dir', '--exclude-from', '--include', '--ignore',
 ]);
-const PATH_DESTROYERS = new Set(['mv', 'rm', 'rmdir', 'shred', 'unlink']);
+const PATH_DESTROYERS = new Set([
+    'mv', 'rm', 'rmdir', 'shred', 'unlink',
+    'del', 'erase', 'move', 'rd', 'ren', 'rename',
+    'remove-item', 'move-item', 'rename-item', 'ri', 'mi', 'rni',
+]);
 
 // Whether a command writes to the hooks or the config in a spelling the literal
 // check misses: a glob that matches them (.git/[h]ooks, .git/*), the .git
@@ -1997,6 +2014,10 @@ function writesProtectedPath(tokens, source, cwd = '') {
     const targetDirs = [];
     if (!reader) {
         let afterDoubleDash = false;
+        const isPatternOption = (flag) => (
+            (executable === 'find' && FIND_PATTERN_OPTIONS.has(flag))
+            || (!PATH_DESTROYERS.has(executable) && PATTERN_LONG_OPTIONS.has(flag))
+        );
         for (let i = 1; i < tokens.length; i += 1) {
             const word = tokens[i];
             if (afterDoubleDash) {
@@ -2007,7 +2028,7 @@ function writesProtectedPath(tokens, source, cwd = '') {
                 afterDoubleDash = true;
                 continue;
             }
-            if (PATTERN_VALUE_OPTIONS.has(word)) {
+            if (isPatternOption(word)) {
                 i += 1;
             } else if (hasTargetDirFlag && (word === '-t' || word === '--target-directory')
                 && typeof tokens[i + 1] === 'string') {
@@ -2018,7 +2039,7 @@ function writesProtectedPath(tokens, source, cwd = '') {
                 const eq = word.indexOf('=');
                 const flag = word.slice(0, eq);
                 const value = word.slice(eq + 1);
-                if (PATTERN_VALUE_OPTIONS.has(flag)) continue;
+                if (isPatternOption(flag)) continue;
                 if (hasTargetDirFlag && flag === '--target-directory') targetDirs.push(value);
                 else optionValues.push(value);
             } else if (hasTargetDirFlag && word.startsWith('-') && !word.startsWith('--') && word.length > 2) {
@@ -2035,6 +2056,9 @@ function writesProtectedPath(tokens, source, cwd = '') {
                         break;
                     }
                 }
+            } else if (!hasTargetDirFlag && word.startsWith('-') && !word.startsWith('--')) {
+                const attached = /^(-[A-Za-z][A-Za-z0-9_-]*)[:=](.+)$/.exec(word);
+                if (attached && !isPatternOption(attached[1])) optionValues.push(attached[2]);
             } else if (!word.startsWith('-')) {
                 written.push(word);
                 if (!targetDirCopy) {
@@ -3582,8 +3606,14 @@ const BUN_BOOLEAN_OPTIONS = new Set([
     '--smol', '--watch', '--hot', '--silent', '--no-install',
     '--prefer-offline', '--prefer-latest', '--no-clear-screen',
     '--expose-gc', '--no-macros', '--no-deprecation', '--zero-fill-buffers',
-    '--inspect', '--inspect-brk', '--inspect-wait',
+    '--inspect', '--inspect-brk', '--inspect-wait', '--frozen-lockfile',
 ]);
+const BUN_VALUE_OPTIONS = new Set([
+    '--config', '--cwd', '--env-file', '--preload', '--require',
+    '--import', '--loader', '--define', '--port', '--conditions',
+    '--main-fields', '--extension-order', '--tsconfig-override',
+]);
+const BUN_OPAQUE_SUBCOMMANDS = new Set(['eval', 'repl', 'x', 'exec', 'run']);
 const RUBY_BOOLEAN_LONG_OPTIONS = new Set([
     '--debug', '--verbose', '--version', '--help', '--copyright',
     '--jit', '--yjit', '--rjit', '--mjit', '--prism',
@@ -3608,6 +3638,8 @@ const SWIFT_BOOLEAN_OPTIONS = new Set([
     '-v', '--version', '-h', '--help', '-g', '-O', '-Onone', '-Osize',
     '-suppress-warnings', '-warnings-as-errors',
 ]);
+const NPM_OPTIONAL_BOOL_VALUES = new Set(['true', 'false', 'null', 'always']);
+const BOOL_LITERAL_VALUES = new Set(['true', 'false']);
 const NPX_WRAPPER_SPEC = {
     rejectFlags: new Set(['-c', '--call']),
     boolFlags: new Set([
@@ -3620,24 +3652,89 @@ const NPX_WRAPPER_SPEC = {
         '-p', '--package', '--cache', '--userconfig', '--prefix',
         '--registry', '--workspace', '-w', '--cwd',
     ]),
+    optionalBoolValues: NPM_OPTIONAL_BOOL_VALUES,
 };
-const RUNNER_GLOBAL_SPEC = {
-    boolFlags: new Set([
-        '-q', '--quiet', '-v', '--verbose', '-s', '--silent', '--offline',
-        '--frozen', '--locked', '--no-ansi', '--ansi',
-    ]),
-    boolShortChars: 'qvs',
-    valueFlags: new Set([
-        '-C', '--directory', '--project', '--color', '-p', '--python',
-        '--prefix', '-n', '--name', '--gemfile', '--cwd',
-    ]),
+const RUNNER_SPECS = {
+    poetry: {
+        global: {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '-n', '--no-interaction',
+                '--no-ansi', '--ansi', '--no-cache', '--no-plugins',
+            ]),
+            boolShortChars: 'qvn',
+            valueFlags: new Set(['-C', '--directory', '-P', '--project']),
+        },
+        run: {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '-n', '--no-interaction',
+                '--no-ansi', '--ansi', '--no-cache', '--no-plugins',
+            ]),
+            boolShortChars: 'qvn',
+            valueFlags: new Set(['-C', '--directory', '-P', '--project']),
+        },
+    },
+    pdm: {
+        global: {
+            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '-I', '--ignore-python']),
+            boolShortChars: 'qvI',
+            valueFlags: new Set(['-p', '--project', '-c', '--config']),
+        },
+        run: {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '-l', '--list', '--site-packages',
+            ]),
+            boolShortChars: 'qvl',
+            valueFlags: new Set(['-p', '--project', '-c', '--config']),
+        },
+    },
+    rye: {
+        global: { boolFlags: new Set(), boolShortChars: '', valueFlags: new Set() },
+        run: {
+            boolFlags: new Set(['-l', '--list']),
+            boolShortChars: 'l',
+            valueFlags: new Set(['--pyproject']),
+        },
+    },
+    pipx: {
+        global: {
+            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '--global']),
+            boolShortChars: 'qv',
+            valueFlags: new Set(),
+        },
+        run: {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '--no-cache',
+                '--system-site-packages', '--fetch-missing-python',
+            ]),
+            boolShortChars: 'qv',
+            valueFlags: new Set(['--spec', '--index-url', '--python']),
+        },
+    },
+    conda: {
+        global: {
+            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '--offline', '--json', '--no-plugins']),
+            boolShortChars: 'qv',
+            valueFlags: new Set(),
+        },
+        run: {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '--live-stream',
+                '--no-capture-output', '--debug-wrapper-scripts',
+            ]),
+            boolShortChars: 'qv',
+            valueFlags: new Set(['-n', '--name', '-p', '--prefix', '--cwd']),
+        },
+    },
 };
+RUNNER_SPECS.mamba = RUNNER_SPECS.conda;
 
 function scanWrapperArgs(args, spec = {}) {
     const rejectFlags = spec.rejectFlags || new Set();
     const boolFlags = spec.boolFlags || new Set();
     const boolShortChars = spec.boolShortChars || '';
     const valueFlags = spec.valueFlags || new Set();
+    const optionalBoolValues = spec.optionalBoolValues || null;
+    const shellModeReject = spec.shellModeReject === true;
     const allowNoPrefix = spec.allowNoPrefix === true;
     const allowShortValueAttach = spec.allowShortValueAttach === true;
     const allowLongPrefix = spec.allowLongPrefix === true;
@@ -3661,6 +3758,9 @@ function scanWrapperArgs(args, spec = {}) {
         const rawFlag = eq >= 0 ? arg.slice(0, eq) : arg;
         const flag = resolveLongFlag(rawFlag);
         if (rejectFlags.has(flag)) {
+            if (shellModeReject) {
+                return { opaque: true, eval: { code: args.slice(i + 1).join(' '), rest: [], shell: true }, rest: [], seenFlags };
+            }
             const code = eq >= 0 ? arg.slice(eq + 1) : (args[i + 1] ?? '');
             const rest = eq >= 0 ? args.slice(i + 1) : args.slice(i + 2);
             return { opaque: true, eval: { code, rest, shell: true }, rest: [], seenFlags };
@@ -3672,10 +3772,20 @@ function scanWrapperArgs(args, spec = {}) {
                 if (rejectFlags.has(`-${ch}`)) {
                     const attached = k < chars.length - 1;
                     const tail = attached ? chars.slice(k + 1) : '';
+                    const cleaned = attached && tail.startsWith('=') ? tail.slice(1) : tail;
+                    if (shellModeReject) {
+                        const pieces = attached ? [cleaned, ...args.slice(i + 1)] : args.slice(i + 1);
+                        return {
+                            opaque: true,
+                            eval: { code: pieces.filter(Boolean).join(' '), rest: [], shell: true },
+                            rest: [],
+                            seenFlags,
+                        };
+                    }
                     return {
                         opaque: true,
                         eval: {
-                            code: attached ? (tail.startsWith('=') ? tail.slice(1) : tail) : (args[i + 1] ?? ''),
+                            code: attached ? cleaned : (args[i + 1] ?? ''),
                             rest: attached ? args.slice(i + 1) : args.slice(i + 2),
                             shell: true,
                         },
@@ -3717,18 +3827,26 @@ function scanWrapperArgs(args, spec = {}) {
             seenFlags.push(flag);
             continue;
         }
-        if (boolFlags.has(flag) || (allowNoPrefix && /^--no-[a-z0-9-]+$/.test(arg))) {
-            seenFlags.push(flag);
-            continue;
-        }
         if (valueFlags.has(flag)) {
             seenFlags.push(flag);
             i += 1;
             continue;
         }
+        if (boolFlags.has(flag) || (allowNoPrefix && /^--no-[a-z0-9-]+$/.test(arg))) {
+            seenFlags.push(flag);
+            if (optionalBoolValues && typeof args[i + 1] === 'string'
+                && optionalBoolValues.has(args[i + 1].toLowerCase())) {
+                i += 1;
+            }
+            continue;
+        }
         if (!arg.startsWith('--') && arg.length > 2 && boolShortChars
             && [...arg.slice(1)].every((ch) => boolShortChars.includes(ch))) {
             seenFlags.push(arg);
+            if (optionalBoolValues && typeof args[i + 1] === 'string'
+                && optionalBoolValues.has(args[i + 1].toLowerCase())) {
+                i += 1;
+            }
             continue;
         }
         return { opaque: true, eval: null, rest: [], seenFlags };
@@ -4076,10 +4194,13 @@ function inspectRuntimeInvocation(words, executable) {
                         rejectFlags: new Set(['-e', '--eval', '-p', '--print']),
                         boolFlags: new Set([
                             '-b', '--bun', '--watch', '--hot', '--silent', '--smol',
-                            '--elide-lines', '--if-present', '--workspaces',
+                            '--if-present', '--workspaces',
                         ]),
                         boolShortChars: 'b',
-                        valueFlags: new Set(['-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload']),
+                        valueFlags: new Set([
+                            '-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload',
+                            '--elide-lines',
+                        ]),
                     });
                     if (scanned.opaque || !scanned.rest.length) {
                         const preloadEval = scanned.eval || bunPreloadDataEval(runArgs);
@@ -4136,14 +4257,26 @@ function inspectRuntimeInvocation(words, executable) {
                         break;
                     }
                     if (!'bvh'.includes(ch)) {
-                        if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                        const next = words[i + 1];
+                        if (j === word.length - 1 && next && !next.startsWith('-')
+                            && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
+                            && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
+                            i += 1;
+                        }
                         break;
                     }
                 }
                 continue;
             }
             if (word.includes('=') || BUN_BOOLEAN_OPTIONS.has(word)) continue;
-            if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+            const next = words[i + 1];
+            if (BUN_VALUE_OPTIONS.has(word)) {
+                if (next) i += 1;
+            } else if (next && !next.startsWith('-')
+                && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
+                && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
+                i += 1;
+            }
         }
         return { opaque: false, eval: null, delegated: null };
     }
@@ -4167,7 +4300,10 @@ function inspectRuntimeInvocation(words, executable) {
             if (word.startsWith('--')) {
                 if (word.includes('=') || RUBY_BOOLEAN_LONG_OPTIONS.has(word)
                     || /^--(?:enable|disable)-/.test(word)) continue;
-                if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                if (words[i + 1] && !words[i + 1].startsWith('-')
+                    && !(pathLookup && shouldDelegateRuntimeTarget(words.slice(i + 1)))) {
+                    i += 1;
+                }
                 continue;
             }
             for (let j = 1; j < word.length; j += 1) {
@@ -4206,7 +4342,10 @@ function inspectRuntimeInvocation(words, executable) {
                     continue;
                 }
                 if (!'acdhlnsSpUvwy'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
+                        && !(pathLookup && shouldDelegateRuntimeTarget(words.slice(i + 1)))) {
+                        i += 1;
+                    }
                     break;
                 }
             }
@@ -4264,7 +4403,7 @@ function inspectRuntimeInvocation(words, executable) {
                     continue;
                 }
                 if (word.includes('=') || PHP_BOOLEAN_LONG_OPTIONS.has(word)) continue;
-                if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                if (words[i + 1] && !words[i + 1].startsWith('-') && !isPhpStdinFile(words[i + 1])) i += 1;
                 continue;
             }
             for (let j = 1; j < word.length; j += 1) {
@@ -4299,7 +4438,10 @@ function inspectRuntimeInvocation(words, executable) {
                     break;
                 }
                 if (!'nehilmHsvwqC'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
+                        && !isPhpStdinFile(words[i + 1])) {
+                        i += 1;
+                    }
                     break;
                 }
             }
@@ -4547,9 +4689,21 @@ function inspectRuntimeInvocation(words, executable) {
     if (executable === 'npm') {
         const global = scanWrapperArgs(words.slice(1), {
             rejectFlags: new Set(['-c', '--call']),
-            boolFlags: new Set(['-s', '--silent', '-q', '--quiet', '--workspaces', '--include-workspace-root']),
-            boolShortChars: 'sq',
-            valueFlags: new Set(['--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry', '--userconfig', '--cache']),
+            boolFlags: new Set([
+                '-s', '--silent', '-q', '--quiet', '-d', '-dd', '-ddd', '--verbose',
+                '--workspaces', '--ws', '--include-workspace-root', '--if-present',
+                '--ignore-scripts', '--prefer-offline', '--prefer-online', '--offline',
+                '--json', '--long', '--parseable', '--dry-run', '--legacy-peer-deps',
+                '--force', '--global', '-g', '--production', '--prod', '--fund',
+                '--audit', '--progress', '--color', '--unicode', '--timing',
+                '--foreground-scripts', '--engine-strict', '--yes', '-y',
+            ]),
+            boolShortChars: 'sqdyg',
+            valueFlags: new Set([
+                '--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry',
+                '--userconfig', '--cache', '--omit', '--include', '--location', '--tag',
+            ]),
+            optionalBoolValues: NPM_OPTIONAL_BOOL_VALUES,
             allowNoPrefix: true,
         });
         if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
@@ -4566,22 +4720,35 @@ function inspectRuntimeInvocation(words, executable) {
     }
     if (executable === 'pnpm') {
         const global = scanWrapperArgs(words.slice(1), {
+            rejectFlags: new Set(['-c', '--shell-mode']),
+            shellModeReject: true,
             boolFlags: new Set([
-                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent',
-                '--stream', '--parallel', '--aggregate-output',
+                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent', '--verbose',
+                '--stream', '--parallel', '--aggregate-output', '--frozen-lockfile',
+                '--ignore-scripts', '--offline', '--prefer-offline', '--if-present',
+                '--color', '--json', '--long', '--parseable', '--prod', '-P', '--dev', '-D',
+                '--optional', '--force', '--lockfile-only', '--fix-lockfile',
+                '--shamefully-hoist', '--strict-peer-dependencies', '--use-stderr',
+                '--report-summary',
             ]),
-            boolShortChars: 'rws',
-            valueFlags: new Set(['-C', '--dir', '-F', '--filter']),
+            boolShortChars: 'rwsPD',
+            valueFlags: new Set([
+                '-C', '--dir', '-F', '--filter', '--filter-prod',
+                '--workspace-concurrency', '--reporter', '--loglevel',
+            ]),
+            optionalBoolValues: BOOL_LITERAL_VALUES,
             allowNoPrefix: true,
         });
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
+        if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
         const sub = global.rest[0];
         if (sub === 'exec' || sub === 'dlx') {
             const scanned = scanWrapperArgs(global.rest.slice(1), {
                 rejectFlags: new Set(['-c', '--shell-mode']),
+                shellModeReject: true,
                 boolFlags: new Set(['-r', '--recursive', '--parallel', '-s', '--silent', '--report-summary']),
                 boolShortChars: 'rs',
                 valueFlags: new Set(['-p', '--package', '-F', '--filter', '-C', '--dir']),
+                optionalBoolValues: BOOL_LITERAL_VALUES,
             });
             if (scanned.opaque || !scanned.rest.length) {
                 return { opaque: true, eval: scanned.eval, delegated: null };
@@ -4598,9 +4765,21 @@ function inspectRuntimeInvocation(words, executable) {
     }
     if (executable === 'yarn') {
         const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set(['-s', '--silent', '--verbose']),
+            boolFlags: new Set([
+                '-s', '--silent', '--verbose', '--frozen-lockfile', '--immutable',
+                '--immutable-cache', '--check-cache', '--offline', '--prefer-offline',
+                '--non-interactive', '--ignore-scripts', '--ignore-engines',
+                '--ignore-platform', '--ignore-optional', '--check-files', '--flat',
+                '--force', '--har', '--json', '--production', '--prod',
+                '--pure-lockfile', '--emoji', '--enable-pnp', '--disable-pnp',
+                '--inline-builds',
+            ]),
             boolShortChars: 's',
-            valueFlags: new Set(['--cwd']),
+            valueFlags: new Set([
+                '--cwd', '--mode', '--modules-folder', '--cache-folder',
+                '--network-timeout', '--network-concurrency', '--registry',
+            ]),
+            optionalBoolValues: BOOL_LITERAL_VALUES,
             allowNoPrefix: true,
         });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
@@ -4618,7 +4797,20 @@ function inspectRuntimeInvocation(words, executable) {
         return { opaque: false, eval: null, delegated: null };
     }
     if (executable === 'uv') {
-        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        const global = scanWrapperArgs(words.slice(1), {
+            boolFlags: new Set([
+                '-q', '--quiet', '-v', '--verbose', '-n', '--no-cache',
+                '--offline', '--no-offline', '--preview', '--no-preview',
+                '--isolated', '--native-tls', '--system-certs',
+                '--managed-python', '--no-managed-python', '--no-python-downloads',
+                '--no-progress', '--no-config',
+            ]),
+            boolShortChars: 'qvn',
+            valueFlags: new Set([
+                '--directory', '--project', '--color', '--cache-dir',
+                '--config-file', '--allow-insecure-host', '--python-preference',
+            ]),
+        });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
         const sub = global.rest[0];
         const runArgs = sub === 'run'
@@ -4629,16 +4821,32 @@ function inspectRuntimeInvocation(words, executable) {
         if (runArgs) {
             const scanned = scanWrapperArgs(runArgs, {
                 boolFlags: new Set([
-                    '-q', '--quiet', '-v', '--verbose', '--all-extras', '--all-groups',
-                    '--no-dev', '--no-sync', '--no-project', '--isolated', '--frozen',
-                    '--locked', '--offline', '-s', '--script', '-m', '--module',
+                    '-q', '--quiet', '-v', '--verbose', '-n', '--no-cache',
+                    '--all-extras', '--all-groups', '--all-packages',
+                    '--no-dev', '--only-dev', '--no-default-groups', '--no-editable',
+                    '--exact', '--no-env-file', '--no-sync', '--no-project',
+                    '--isolated', '--active', '--frozen', '--locked', '--offline',
+                    '--no-offline', '--no-index', '--no-sources', '--no-build-isolation',
+                    '--no-build', '--no-binary', '--no-require-build-hashes',
+                    '--refresh', '--preview', '--no-preview', '--native-tls',
+                    '--system-certs', '--managed-python', '--no-managed-python',
+                    '--no-python-downloads', '--no-progress', '--no-config',
+                    '-s', '--script', '--gui-script', '-m', '--module', '--lfs',
                 ]),
-                boolShortChars: 'qvsm',
+                boolShortChars: 'qvnsm',
                 valueFlags: new Set([
-                    '-w', '--with', '--with-requirements', '-p', '--python', '--directory',
-                    '--project', '--group', '--extra', '--env-file', '--from',
+                    '-w', '--with', '--with-editable', '--with-requirements',
+                    '-p', '--python', '--python-preference', '--python-platform',
+                    '--directory', '--project', '--package', '--group', '--only-group',
+                    '--extra', '--no-group', '--no-extra', '--no-editable-package',
+                    '--no-sources-package', '--no-build-isolation-package',
+                    '--no-build-package', '--no-binary-package', '--env-file', '--from',
+                    '--index', '--default-index', '-i', '--index-url', '--extra-index-url',
+                    '-f', '--find-links', '-c', '--constraints', '-b', '--build-constraints',
+                    '--overrides', '--cache-dir', '--config-file', '--allow-insecure-host',
+                    '--color', '--link-mode', '--index-strategy', '--keyring-provider',
+                    '--torch-backend',
                 ]),
-                allowNoPrefix: true,
             });
             if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
             const moduleMode = scanned.seenFlags.some((flag) => flag === '-m' || flag === '--module'
@@ -4651,29 +4859,23 @@ function inspectRuntimeInvocation(words, executable) {
         }
         return { opaque: false, eval: null, delegated: null };
     }
-    if (['poetry', 'pdm', 'rye', 'pipx', 'conda', 'mamba'].includes(executable)) {
-        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+    if (Object.hasOwn(RUNNER_SPECS, executable)) {
+        const spec = RUNNER_SPECS[executable];
+        const global = scanWrapperArgs(words.slice(1), spec.global);
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
         if (global.rest[0] === 'run') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), {
-                boolFlags: new Set([
-                    '-q', '--quiet', '-v', '--verbose', '--live-stream',
-                    '--no-capture-output', '--no-ansi', '--ansi',
-                ]),
-                boolShortChars: 'qv',
-                valueFlags: new Set([
-                    '-n', '--name', '-p', '--prefix', '--cwd', '--python',
-                    '--spec', '--index-url', '--directory', '--project',
-                ]),
-                allowNoPrefix: true,
-            });
+            const scanned = scanWrapperArgs(global.rest.slice(1), spec.run);
             if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
             return { opaque: false, eval: null, delegated: scanned.rest };
         }
         return { opaque: false, eval: null, delegated: null };
     }
     if (executable === 'bundle') {
-        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        const global = scanWrapperArgs(words.slice(1), {
+            boolFlags: new Set(['-V', '--verbose', '--no-color']),
+            boolShortChars: 'V',
+            valueFlags: new Set(),
+        });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
         if (global.rest[0] === 'exec') {
             const scanned = scanWrapperArgs(global.rest.slice(1), {
@@ -5618,6 +5820,36 @@ function wrappedCommands(program, args) {
         if (at < args.length) commands.push(args.slice(at));
     }
     return commands.filter((command) => command.length);
+}
+
+// Command text run by Windows cmd (/c, /k) or PowerShell (-c, -Command, or any
+// prefix of -Command). Returned verbatim when passed as one string, or joined
+// when split across unquoted words (cmd /c rd /s /q .git).
+function windowsShellPayload(program, args) {
+    if (program === 'cmd') {
+        const at = args.findIndex((arg) => /^\/[ck]$/i.test(arg));
+        if (at >= 0) {
+            if (at + 1 >= args.length) return null;
+            if (at + 2 === args.length) return args[at + 1];
+            return args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
+        }
+        const attached = args.find((arg) => /^\/[ck](?!\/).+\s/i.test(arg));
+        return attached ? attached.slice(2).trimStart() : null;
+    }
+    if (program === 'powershell' || program === 'pwsh') {
+        for (let at = 0; at < args.length; at += 1) {
+            const match = /^-(?:c|co|com|comm|comma|comman|command)(?::(.*))?$/i.exec(args[at]);
+            if (!match) continue;
+            if (match[1] !== undefined) {
+                const rest = args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word));
+                return [match[1], ...rest].filter(Boolean).join(' ') || null;
+            }
+            if (at + 1 >= args.length) return null;
+            if (at + 2 === args.length) return args[at + 1];
+            return args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
+        }
+    }
+    return null;
 }
 
 // The Git and aimhooman commands a program's code spells: the words after each
