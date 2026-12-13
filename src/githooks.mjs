@@ -9,12 +9,12 @@ import {
     mkdirSync,
     readdirSync,
     readFileSync,
-    realpathSync,
     statSync,
     unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { canonicalPath } from './git-path.mjs';
 import { gitConfig } from './gitx.mjs';
 import { atomicWrite, withLock } from './atomic-write.mjs';
 
@@ -28,17 +28,16 @@ const MANAGED = {
     'reference-transaction': 'refcheck "$1"',
     'pre-push': 'pushcheck',
 };
-// Every dispatcher an install writes. Distinct from REQUIRED_GIT_HOOKS in
-// bin/aimhooman.mjs, which is the smaller set the guard requires to be active:
-// a rollback has to undo what was written, not what is required.
+// Every dispatcher an install writes, shared by install, rollback, and
+// required-hook integrity checks.
 export const MANAGED_HOOKS = Object.freeze(Object.keys(MANAGED));
 // Literal anchors shared by every built-in message-kind rule. The commit-msg
 // dispatcher greps the message for this ERE before paying a Node spawn: a
 // message with no anchor cannot match any attribution rule, so skipping the
 // spawn cannot let attribution through. Pinned by a test that walks
-// rules/attribution.json — a new message rule must carry one of these anchors
+// rules/attribution.json; a new message rule must carry one of these anchors
 // or the fast path would silently bypass it.
-export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|\\[bot\\]|bot@users';
+export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|\\[bot\\]|bot@users';
 const LEGACY_MANAGED = {
     'pre-commit': 'precommit',
     'commit-msg': 'commitmsg "$1"',
@@ -150,38 +149,6 @@ function gitIgnored(repo, path) {
         // Non-zero exit means "not ignored" (exit 1) or "git failed". Either way,
         // treat as not-ignored so the worktree-content guard stays on.
         return false;
-    }
-}
-
-// realpathSync.native, not realpathSync: Git canonicalises through the OS
-// (GetFinalPathNameByHandleW on Windows, realpath(3) elsewhere), so it lengthens
-// 8.3 names and corrects case, while the JS walker only follows symlinks and
-// echoes whatever spelling it was handed. Comparing a Git-supplied path against
-// a Node-supplied one then fails for two spellings of one directory, and every
-// global dispatcher is diagnosed as belonging to another repository. Fall back
-// to the JS walker when the native call cannot answer.
-function nativeRealpath(path) {
-    try {
-        return realpathSync.native(path);
-    } catch (error) {
-        if (error?.code === 'ENOENT') throw error;
-        return realpathSync(path);
-    }
-}
-
-function canonicalPath(path) {
-    let current = resolve(path);
-    const tail = [];
-    for (; ;) {
-        try {
-            return resolve(nativeRealpath(current), ...tail);
-        } catch (error) {
-            if (error?.code !== 'ENOENT') throw error;
-            const parent = dirname(current);
-            if (parent === current) return resolve(path);
-            tail.unshift(basename(current));
-            current = parent;
-        }
     }
 }
 
@@ -923,9 +890,25 @@ function hookScript(name, cmd, cliPath, chainedPath) {
     //   grep exit 1 means "only deletions" — not an error; anything worse
     //   aborts the push rather than skipping the guard. The local oid is read
     //   third from the end: Git passes the local ref as typed, spaces included.
+    const guardList = MANAGED_HOOKS.join(' ');
+    const guardHelper = (name === 'commit-msg' || name === 'pre-commit' || name === 'pre-push' || name === 'reference-transaction')
+        ? `aimhooman_guard_ok() {
+  [ ! -L "$1" ] && [ -f "$1" ] || return 1
+  AIMHOOMAN_H1=
+  AIMHOOMAN_H2=
+  { IFS= read -r AIMHOOMAN_H1 && IFS= read -r AIMHOOMAN_H2; } < "$1" 2>/dev/null || return 1
+  [ "$AIMHOOMAN_H2" = "${MARKER} ($2)" ]
+}
+`
+        : '';
     const preAimFilter = name === 'commit-msg'
-        ? `AIMHOOMAN_COMMON=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-common-dir 2>/dev/null) || AIMHOOMAN_COMMON=
-if [ ! -x "$(PATH="$AIMHOOMAN_PATH" dirname "$0")/pre-commit" ]; then
+        ? `AIMHOOMAN_HOOKS=$(PATH="$AIMHOOMAN_PATH" dirname "$0")
+AIMHOOMAN_GUARDS_OK=1
+for AIMHOOMAN_GUARD in ${guardList}; do
+  [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
+done
+AIMHOOMAN_COMMON=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-common-dir 2>/dev/null) || AIMHOOMAN_COMMON=
+if [ -z "$AIMHOOMAN_GUARDS_OK" ]; then
   :
 elif [ -n "$AIMHOOMAN_COMMON" ] && PATH="$AIMHOOMAN_PATH" ls "$AIMHOOMAN_COMMON/aimhooman/rules/"*.json >/dev/null 2>&1; then
   :
@@ -937,16 +920,32 @@ else
 fi
 `
         : name === 'pre-commit'
-            ? `PATH="$AIMHOOMAN_PATH" git diff --cached --quiet
-case $? in
-  0) exit 0 ;;
-esac
+            ? `AIMHOOMAN_HOOKS=$(PATH="$AIMHOOMAN_PATH" dirname "$0")
+AIMHOOMAN_GUARDS_OK=1
+for AIMHOOMAN_GUARD in ${guardList}; do
+  [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
+done
+if [ -n "$AIMHOOMAN_GUARDS_OK" ]; then
+  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet
+  case $? in
+    0) exit 0 ;;
+  esac
+fi
 `
             : name === 'pre-push'
                 ? `AIMHOOMAN_PUSH_UPDATES=$(
   printf '%s\\n' "$AIMHOOMAN_REF_UPDATES" | PATH="$AIMHOOMAN_PATH" grep -v ' 00* [^ ]* [^ ]*$' || [ $? -eq 1 ]
 ) || exit $?
-[ -n "$AIMHOOMAN_PUSH_UPDATES" ] || exit 0
+if [ -z "$AIMHOOMAN_PUSH_UPDATES" ]; then
+  AIMHOOMAN_HOOKS=$(PATH="$AIMHOOMAN_PATH" dirname "$0")
+  for AIMHOOMAN_GUARD in ${guardList}; do
+    [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || {
+      echo "aimhooman: required Git guards changed while pre-push was running; $AIMHOOMAN_GUARD is unavailable. The operation was stopped; run 'aimhooman init' and retry." >&2
+      exit 20
+    }
+  done
+  exit 0
+fi
 `
                 : '';
     const captureTransaction = name === 'reference-transaction' || name === 'pre-push'
@@ -973,11 +972,16 @@ esac
         `'#!'*/${shell}`, `'#!'*/${shell}[[:space:]]*`, `'#!'*[[:space:]]${shell}`, `'#!'*[[:space:]]${shell}[[:space:]]*`,
     ]).join('|');
     const chainedInvocation = `  AIMHOOMAN_SHEBANG=
-  IFS= read -r AIMHOOMAN_SHEBANG < "$CHAINED" || :
+  IFS= read -r AIMHOOMAN_SHEBANG < "$CHAINED" 2>/dev/null || :
   case "$AIMHOOMAN_SHEBANG" in
     ${shShebangs}) AIMHOOMAN_SOURCE=1 ;;
     '#!'*) AIMHOOMAN_SOURCE= ;;
-    *) AIMHOOMAN_SOURCE=1 ;;
+    *)
+      case $( (PATH="$AIMHOOMAN_PATH" LC_ALL=C dd bs=4096 count=1 < "$CHAINED" 2>/dev/null || printf '\\000') | PATH="$AIMHOOMAN_PATH" LC_ALL=C tr -cd '\\000' | PATH="$AIMHOOMAN_PATH" wc -c) in
+        *[1-9]*) AIMHOOMAN_SOURCE= ;;
+        *0*) AIMHOOMAN_SOURCE=1 ;;
+        *) AIMHOOMAN_SOURCE= ;;
+      esac ;;
   esac
   if [ -z "$AIMHOOMAN_SOURCE" ]; then
     ${feed}"$CHAINED" "$@" || exit $?
@@ -1004,16 +1008,15 @@ esac
     // moves neither a branch nor HEAD to a commit (ORIG_HEAD, tags,
     // remote-tracking refs, the symbolic HEAD a branch switch writes) carries
     // nothing refcheck scans. Neither spawns at all, but only after proving the
-    // guard is still there to skip. A hook manager that wipes the dispatchers
-    // during a branch-free operation (tag, fetch, stash) would otherwise go
-    // unnoticed, because after a full wipe no later hook exists to raise the
-    // alarm. Presence is exactly what a deletion removes; content integrity
-    // keeps running on every branch transaction via refcheck. A HEAD that names
-    // a ref outside refs/heads sends every prepared phase to refcheck: a commit
-    // there moves only that ref. All of this sits after the chained-hook call,
-    // so a chained hook still sees every phase. The lines are split with IFS
-    // and a for loop, not read from a here-document, which may need a
-    // temporary file the shell cannot always write.
+    // guard is still there to skip. A hook manager that wipes or overwrites the
+    // dispatchers during a branch-free operation (tag, fetch, stash) would
+    // otherwise go unnoticed, because after a wipe no later hook exists to raise
+    // the alarm. Full fingerprint verification keeps running on every branch
+    // transaction via refcheck. A HEAD that names a ref outside refs/heads sends
+    // every prepared phase to refcheck: a commit there moves only that ref. All
+    // of this sits after the chained-hook call, so a chained hook still sees
+    // every phase. The lines are split with IFS and a for loop, not read from a
+    // here-document, which may need a temporary file the shell cannot always write.
     const phaseShortCircuit = name === 'reference-transaction'
         ? `case "$1" in committed|aborted) exit 0 ;; esac
 AIMHOOMAN_SCAN=1
@@ -1042,8 +1045,8 @@ case "$1" in
 esac
 if [ -z "$AIMHOOMAN_SCAN" ]; then
   AIMHOOMAN_HOOKS=$(PATH="$AIMHOOMAN_PATH" dirname "$0")
-  for AIMHOOMAN_GUARD in pre-commit pre-merge-commit commit-msg reference-transaction pre-push; do
-    [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] || {
+  for AIMHOOMAN_GUARD in ${guardList}; do
+    [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || {
       echo "aimhooman: final Git guards changed while reference-transaction was running; $AIMHOOMAN_GUARD is unavailable. The operation was stopped; run 'aimhooman init' and retry." >&2
       exit 20
     }
@@ -1052,6 +1055,62 @@ if [ -z "$AIMHOOMAN_SCAN" ]; then
 fi
 `
         : '';
+    const strictTransactionSpecs = name === 'pre-push'
+        ? `  AIMHOOMAN_IFS=$IFS
+  IFS='
+'
+  set -f
+  for AIMHOOMAN_LINE in $AIMHOOMAN_PUSH_UPDATES; do
+    AIMHOOMAN_REST=\${AIMHOOMAN_LINE% * *}
+    AIMHOOMAN_LOCAL_OID=\${AIMHOOMAN_REST##* }
+    AIMHOOMAN_REMOTE_OID=\${AIMHOOMAN_LINE##* }
+    for AIMHOOMAN_OID in "$AIMHOOMAN_LOCAL_OID" "$AIMHOOMAN_REMOTE_OID"; do
+      case "$AIMHOOMAN_OID" in
+        *[!0]*) aimhooman_policy_strict "$AIMHOOMAN_OID:.aimhooman.json" && { set +f; IFS=$AIMHOOMAN_IFS; return 0; } ;;
+      esac
+    done
+  done
+  set +f
+  IFS=$AIMHOOMAN_IFS
+`
+        : name === 'reference-transaction'
+            ? `  AIMHOOMAN_IFS=$IFS
+  IFS='
+'
+  set -f
+  for AIMHOOMAN_LINE in $AIMHOOMAN_REF_UPDATES; do
+    AIMHOOMAN_OLD_OID=\${AIMHOOMAN_LINE%% *}
+    AIMHOOMAN_REST=\${AIMHOOMAN_LINE#* }
+    AIMHOOMAN_NEW_OID=\${AIMHOOMAN_REST%% *}
+    AIMHOOMAN_REF=\${AIMHOOMAN_REST#* }
+    for AIMHOOMAN_OID in "$AIMHOOMAN_OLD_OID" "$AIMHOOMAN_NEW_OID"; do
+      case "$AIMHOOMAN_OID" in
+        ref:*) ;;
+        *[!0]*) aimhooman_policy_strict "$AIMHOOMAN_OID:.aimhooman.json" && { set +f; IFS=$AIMHOOMAN_IFS; return 0; } ;;
+      esac
+    done
+    case "$AIMHOOMAN_OLD_OID" in
+      ref:*) AIMHOOMAN_CHECK_REF=1 ;;
+      ''|*[!0]*) AIMHOOMAN_CHECK_REF= ;;
+      *) AIMHOOMAN_CHECK_REF=1 ;;
+    esac
+    if [ -n "$AIMHOOMAN_CHECK_REF" ]; then
+      case "$AIMHOOMAN_NEW_OID" in
+        ref:*) ;;
+        *)
+          if [ -n "$AIMHOOMAN_REF" ] && [ "$AIMHOOMAN_REF" != "$AIMHOOMAN_REST" ] && [ "$AIMHOOMAN_REF" != "HEAD" ]; then
+            AIMHOOMAN_REF_OID=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git rev-parse --verify -q "$AIMHOOMAN_REF" 2>/dev/null) || AIMHOOMAN_REF_OID=
+            if [ -n "$AIMHOOMAN_REF_OID" ]; then
+              aimhooman_policy_strict "$AIMHOOMAN_REF_OID:.aimhooman.json" && { set +f; IFS=$AIMHOOMAN_IFS; return 0; }
+            fi
+          fi ;;
+      esac
+    fi
+  done
+  set +f
+  IFS=$AIMHOOMAN_IFS
+`
+            : '';
     const template = `#!/bin/sh -p
 ${MARKER} (${name})
 # aimhooman-hook-version: ${HOOK_FORMAT_VERSION}
@@ -1064,9 +1123,26 @@ AIMHOOMAN_CLI=${shq(resolvedCliPath)}
 AIMHOOMAN_NODE=${shq(nodePath)}
 AIMHOOMAN_PATH=${shq(shellPathValue)}
 AIMHOOMAN_COMPILE_CACHE=${shq(compileCacheDir)}
-${captureTree}${captureTransaction}aimhooman_strict() {
+${captureTree}${captureTransaction}${guardHelper}aimhooman_policy_strict() {
+  AIMHOOMAN_POLICY=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "$1" 2>/dev/null) || return 1
+  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' && return 0
+  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' || return 0
+  return 1
+}
+aimhooman_strict() {
+  if [ "$(PATH="$AIMHOOMAN_PATH" git rev-parse --is-bare-repository 2>/dev/null)" = "true" ]; then
+    AIMHOOMAN_ABS_GIT=$(PATH="$AIMHOOMAN_PATH" git rev-parse --absolute-git-dir 2>/dev/null) || return 1
+    [ "$(PATH="$AIMHOOMAN_PATH" basename "$AIMHOOMAN_ABS_GIT" 2>/dev/null)" = ".git" ] || return 1
+  fi
   AIMHOOMAN_COMMON_DIR=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-common-dir 2>/dev/null) || return 1
-  PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null
+  if [ -e "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" ] || [ -L "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" ]; then
+    PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null && return 0
+    PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null || return 0
+  fi
+  for AIMHOOMAN_SPEC in \${AIMHOOMAN_COMMIT_TREE:+\$AIMHOOMAN_COMMIT_TREE:.aimhooman.json} ":.aimhooman.json" "HEAD:.aimhooman.json"; do
+    aimhooman_policy_strict "$AIMHOOMAN_SPEC" && return 0
+  done
+${strictTransactionSpecs}  return 1
 }
 run_aimhooman() {
   if [ ! -f "$AIMHOOMAN_CLI" ]; then

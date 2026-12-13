@@ -150,7 +150,7 @@ export function expectedErrorCode(error) {
     if (/^(?:ProjectPolicy|LocalConfig|LocalOverrides|PolicyProfile|PolicyTarget|PolicyRules|RulePack)/.test(error?.name || '')) {
         return 20;
     }
-    if (error?.name === 'GitRevisionError' || error instanceof TypeError) return 20;
+    if (error?.name === 'GitRevisionError') return 20;
     return 30;
 }
 

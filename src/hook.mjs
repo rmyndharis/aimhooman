@@ -22,6 +22,7 @@ import {
     commandMayTouchHooks,
     configuredGitRisk,
     gitCommandMayBypassRefGuard,
+    gitConfigHookRisk,
     gitConfigMayMutate,
     gitIndexMutationRisk,
     gitReadOnlyRefCommand,
@@ -265,7 +266,21 @@ function hookPreToolUse(input) {
         policyVerdict ??= { reason: policyChangeReason(parsed, executorCommand, { posix: !nonPosixExecutor(executor.name) }) };
         return policyVerdict.reason;
     };
-    const allowed = () => (policyChange() ? emitDecision('deny', policyChange()) : 0);
+    const hookTamperReason = () => {
+        if (parsed.commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
+            return 'aimhooman enforces policy through Git hooks and Git config; a command may read them, not remove or redirect them. Ask the user to make that change.';
+        }
+        const tamperScript = scriptThatTampersHooks(parsed.commands);
+        if (tamperScript) {
+            return `aimhooman cannot let ${tamperScript} run: it removes or redirects the managed Git hooks. Run what you need from it directly.`;
+        }
+        return null;
+    };
+    const allowed = () => {
+        const tamper = hookTamperReason();
+        if (tamper) return emitDecision('deny', tamper);
+        return policyChange() ? emitDecision('deny', policyChange()) : 0;
+    };
     if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell) return allowed();
     // The loop below visits what moves refs and passes over a listing such as
     // git branch, so only those leave nothing hidden unvisited.
@@ -757,6 +772,8 @@ function hookPreToolUse(input) {
     const guarded = repo && !bypassed && installedHooks(repo).includes('pre-commit');
     const advisory = advisoryReason(blocks, guarded, bypassed ? bypassContext : '');
     const notes = [diagnosticWarning, hygieneWarning].filter(Boolean).join('; ');
+    const tamper = hookTamperReason();
+    if (tamper) return emitDecision('deny', tamper);
     if (policyChange()) return emitDecision('deny', policyChange());
     return emitAdvisory(notes ? `${advisory} Warning: ${notes}.` : advisory);
 }
@@ -878,6 +895,17 @@ function scriptThatBypasses(commands) {
                 || candidate.verb === 'aimhooman-state'
                 || (candidate.verb === 'aimhooman' && adminRefusal(candidate, true))
             ))) return script.label;
+        }
+    }
+    return null;
+}
+
+function scriptThatTampersHooks(commands) {
+    for (const script of commands.filter((candidate) => candidate.verb === 'script')) {
+        for (const text of scriptTexts(script)) {
+            if (parseGit(text, script.cwd).commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
+                return script.label;
+            }
         }
     }
     return null;
@@ -1019,8 +1047,22 @@ function resolveGitAliases(parsed) {
             || effective.indexMutationRisk
             || gitIndexMutationRisk(effective.verb, effective.args);
         aliasPrefixRisk ||= effective.verb === 'unknown' || effective.prefixMutationRisk;
-        aliasHooksRisk ||= Boolean(effective.prefixMutationRisk)
-            && commandMayTouchHooks(effective.args || [], effective.aliasExpansion || '');
+        const configRisk = effective.verb === 'config' && effective.prefixMutationRisk
+            ? gitConfigHookRisk(
+                effective.args || [],
+                ['git', 'config', ...(effective.args || [])],
+                effective.aliasExpansion || '',
+                effective.cwd,
+            )
+            : null;
+        const touchesHooks = Boolean(configRisk?.touches)
+            || Boolean(effective.tampersHooks)
+            || (Boolean(effective.prefixMutationRisk)
+                && commandMayTouchHooks(effective.args || [], effective.aliasExpansion || '', effective.cwd));
+        aliasHooksRisk ||= touchesHooks;
+        if (configRisk?.tampers || effective.tampersHooks) {
+            commands.push({ verb: 'aimhooman-hooks', cwd: effective.cwd });
+        }
     }
     const commitCommands = commands.filter((candidate) => (
         candidate.verb === 'commit' || candidate.verb === 'unknown'
@@ -1080,6 +1122,7 @@ function resolveAliasCandidate(candidate) {
                 pathDialectUncertain: candidate.pathDialectUncertain
                     || shellCommits.some((command) => command.pathDialectUncertain),
                 prefixRisk: true,
+                tampersHooks: shellParsed.commands.some((command) => command.verb === 'aimhooman-hooks'),
                 policyTransitionRisk: shellCommits.some((command) => (
                     command.policyTransitionRisk
                 )),

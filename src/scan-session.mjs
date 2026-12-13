@@ -19,6 +19,9 @@ export const FATAL_SKIP_REASONS = new Set([
     'local-input-limit', 'local-pack-error',
 ]);
 
+const PROBE_CAP = 16 * 1024 * 1024;
+const PROBE_BYTES = 8000;
+
 export function scanEntries(repo, engine, entries, options = {}) {
     const limits = { ...DEFAULT_SCAN_LIMITS, ...options };
     const stats = {
@@ -72,7 +75,7 @@ export function scanEntries(repo, engine, entries, options = {}) {
     // Cap probing at 16 MiB: cat-file --batch reads the full blob into memory,
     // so probing a 500 MB file just to check for NULs is wasteful. Files above
     // the cap are classified as size-limit without probing.
-    const PROBE_CAP = 16 * 1024 * 1024;
+    const probeBatchBytes = options.probeBatchBytes || PROBE_CAP;
     const probeable = oversized.filter((entry) => entry.size <= PROBE_CAP);
     const tooBig = oversized.filter((entry) => entry.size > PROBE_CAP);
     for (const entry of tooBig) {
@@ -81,7 +84,7 @@ export function scanEntries(repo, engine, entries, options = {}) {
     }
     if (probeable.length) {
         const probeOids = [...new Set(probeable.map((entry) => entry.oid))];
-        const probes = probeObjects(repo, probeOids, probeable);
+        const probes = probeObjects(repo, probeOids, probeable, probeBatchBytes);
         for (const entry of probeable) {
             const header = probes.get(entry.oid);
             if (header && decodeUtf16(header) === null && isBinary(header)) {
@@ -125,9 +128,13 @@ export function scanEntries(repo, engine, entries, options = {}) {
         stats.files_scanned += 1;
         // Git numbers lines by 0x0A bytes, which UTF-16 also uses inside other
         // characters, so its hunks cannot narrow the decoded text: read it whole.
-        const ranges = utf16 === null ? lineRanges.get(entry.path) : null;
-        const matched = engine.checkContent(entry.path, utf16 ?? blob.toString('utf8'),
-            ranges && ranges.length ? { lineRanges: ranges } : {});
+        // An empty array means the diff proved there are no added or modified
+        // lines (pure deletion), so content rules have nothing new to inspect.
+        const ranges = utf16 === null ? lineRanges.get(entry.path) : undefined;
+        const matched = ranges && ranges.length === 0
+            ? []
+            : engine.checkContent(entry.path, utf16 ?? blob.toString('utf8'),
+                ranges ? { lineRanges: ranges } : {});
         stats.findings_total += matched.length;
         for (const finding of matched) {
             if (findings.length >= limits.maxFindings) continue;
@@ -182,7 +189,7 @@ function readObjects(repo, objectIds, expectedBytes = 0) {
             failures.push({ oid: requested, reason: 'missing-object' });
             continue;
         }
-        if (fields.length !== 3 || fields[1] !== 'blob' || !/^\d+$/.test(fields[2])) {
+        if (fields.length !== 3 || !/^\d+$/.test(fields[2])) {
             failures.push({ oid: requested, reason: 'unexpected-object' });
             continue;
         }
@@ -191,6 +198,11 @@ function readObjects(repo, objectIds, expectedBytes = 0) {
         if (end > output.length || output[end] !== 0x0a) {
             throw new Error('unexpected object framing from git cat-file --batch');
         }
+        if (fields[1] !== 'blob') {
+            failures.push({ oid: requested, reason: 'unexpected-object' });
+            offset = end + 1;
+            continue;
+        }
         objects.set(requested, output.subarray(offset, end));
         offset = end + 1;
     }
@@ -198,34 +210,50 @@ function readObjects(repo, objectIds, expectedBytes = 0) {
 }
 
 // probeObjects reads the first 8000 bytes of each blob to decide whether it is
-// binary (contains a NUL); only the leading bytes are inspected, though the
-// batch itself still carries the full blobs (see catFileBatch).
-function probeObjects(repo, objectIds, entries) {
+// binary (contains a NUL); only the leading bytes are kept, and batches are
+// bounded by batchLimit (default PROBE_CAP) so many large assets cannot blow up
+// memory in a single cat-file --batch buffer.
+function probeObjects(repo, objectIds, entries, batchLimit = PROBE_CAP) {
     const unique = [...new Set(objectIds.filter(Boolean))];
     if (!unique.length) return new Map();
-    const PROBE_BYTES = 8000;
-    // Sum the actual sizes so the buffer can hold the full output.
     const sizeByOid = new Map();
     for (const entry of entries) {
         if (entry.oid && entry.size > 0) sizeByOid.set(entry.oid, Math.max(sizeByOid.get(entry.oid) || 0, entry.size));
     }
-    const totalExpected = unique.reduce((sum, oid) => sum + (sizeByOid.get(oid) || 0), 0);
-    const output = catFileBatch(repo, unique, totalExpected);
     const probes = new Map();
-    let offset = 0;
-    for (const requested of unique) {
-        const newline = output.indexOf(0x0a, offset);
-        if (newline < 0) break;
-        const header = output.subarray(offset, newline).toString('utf8');
-        offset = newline + 1;
-        const fields = header.split(' ');
-        if (fields[1] === 'missing' || fields.length !== 3 || fields[1] !== 'blob') continue;
-        const size = Number(fields[2]);
-        const end = offset + size;
-        if (end > output.length || output[end] !== 0x0a) break;
-        probes.set(requested, output.subarray(offset, offset + Math.min(size, PROBE_BYTES)));
-        offset = end + 1;
+    let batch = [];
+    let batchBytes = 0;
+    const flush = () => {
+        if (!batch.length) return;
+        const output = catFileBatch(repo, batch, batchBytes);
+        let offset = 0;
+        for (const requested of batch) {
+            const newline = output.indexOf(0x0a, offset);
+            if (newline < 0) break;
+            const header = output.subarray(offset, newline).toString('utf8');
+            offset = newline + 1;
+            const fields = header.split(' ');
+            if (fields[1] === 'missing') continue;
+            if (fields.length !== 3 || !/^\d+$/.test(fields[2])) break;
+            const size = Number(fields[2]);
+            const end = offset + size;
+            if (end > output.length || output[end] !== 0x0a) break;
+            if (fields[1] === 'blob') {
+                // Copy the probe slice so the full batch buffer can be reclaimed.
+                probes.set(requested, Buffer.from(output.subarray(offset, offset + Math.min(size, PROBE_BYTES))));
+            }
+            offset = end + 1;
+        }
+        batch = [];
+        batchBytes = 0;
+    };
+    for (const oid of unique) {
+        const size = sizeByOid.get(oid) || 0;
+        if (batch.length && batchBytes + size > batchLimit) flush();
+        batch.push(oid);
+        batchBytes += size;
     }
+    flush();
     return probes;
 }
 
@@ -283,10 +311,16 @@ function collectLineRanges(repo, entries) {
         const parent = entry.parents?.[0];
         if (!entry.commit || !parent) continue; // root commit or no parent: whole-blob
         const key = `${entry.commit}\0${parent}`;
-        if (!groups.has(key)) groups.set(key, { commit: entry.commit, parent });
+        let group = groups.get(key);
+        if (!group) {
+            group = { commit: entry.commit, parent, paths: new Set() };
+            groups.set(key, group);
+        }
+        group.paths.add(entry.path);
     }
     const byPath = new Map();
-    for (const { commit, parent } of groups.values()) {
+    const failedPaths = new Set();
+    for (const { commit, parent, paths } of groups.values()) {
         let output;
         try {
             // --no-renames: a rename would hand over only its edited lines, so
@@ -314,7 +348,8 @@ function collectLineRanges(repo, entries) {
                 stdio: ['pipe', 'pipe', 'pipe'],
             });
         } catch {
-            continue; // diff failed → those paths stay absent → whole-blob scan
+            for (const path of paths) failedPaths.add(path);
+            continue; // diff failed: those paths fall back to whole-blob scan
         }
         // Parse the multi-file diff: track the current file from the `+++ path`
         // line, and attribute each `@@` hunk header to it. core.quotePath=false
@@ -357,14 +392,14 @@ function collectLineRanges(repo, entries) {
             // its body to the header branches above.
             pending = removed + count;
             if (!currentPath) continue;
+            if (!byPath.has(currentPath)) byPath.set(currentPath, []);
             const start = Number(match[2]);
             if (start === 0 || count === 0) continue; // pure deletion, no new content
             const range = { start, end: start + count - 1 };
-            const existing = byPath.get(currentPath);
-            if (existing) existing.push(range);
-            else byPath.set(currentPath, [range]);
+            byPath.get(currentPath).push(range);
         }
     }
+    for (const path of failedPaths) byPath.delete(path);
     // Ranges are kept per path, and a merge can add a path against one parent
     // while it modifies it against another. Only modified files are narrowed,
     // so a path any entry did not modify is scanned whole.

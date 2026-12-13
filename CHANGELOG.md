@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- When the aimhooman CLI is missing, managed Git hooks now detect strict and unreadable policies from `.aimhooman.json` across the staged index, `HEAD`, `commit-msg` tree snapshots, and transaction or push targets rather than checking local `config.json` alone.
+- Fast paths in `commit-msg`, `pre-commit`, `pre-push`, and `reference-transaction` now verify that every managed hook is a regular executable file carrying the managed header before skipping a Node spawn, and `pre-push` is included in the required-hooks check.
+- Standalone commands and Git aliases or scripts that delete, overwrite, or redirect `.git/hooks`, `.git/config`, or global Git config (including `git config core.hooksPath`, `git config --edit`, and protected section removals) are refused by `PreToolUse` on every profile.
+- Strict-profile pipeline filtering no longer treats inline runtime eval flags, stdin execution, delegation wrappers (`npx`, `npm exec`, `pnpm`, `yarn`, `bun`, `uv run`, `bundle exec`, Python `cProfile`/`profile`/`trace`/`pdb`/`runpy`), or code-executing runtime environment variables as benign sources.
+- `action.yml` now runs the bundled zero-dependency CLI by default instead of installing `@latest` from npm, and explicit `version` installs pass `--ignore-scripts`.
+
+### Added
+
+- Added `attribution.cursor-coauthor`, Gemini support in `attribution.generated-with` and the `commit-msg` anchor pattern, `cursoragent@cursor.com` in `attribution.ai-noreply`, `gemini` and `cursor` in `marker.ai-authored`, and root case-folding for `.github/copilot-instructions.md`.
+
+### Fixed
+
+- Pure-deletion diffs no longer trigger a whole-blob content scan of untouched lines, oversized binary probing batches objects within a 16 MiB cap, and non-blob `cat-file --batch` records advance framing cleanly.
+- `commitmsg` now enforces the strict floor on unreadable message files and clean-marker deduplication, checks hook integrity before skipping unreadable messages, validates `--tree` before scanning, and avoids building the temporary tree index twice.
+- Chained compiled binary hooks without a `#!` line execute directly instead of being sourced by `/bin/sh`.
+- `status` reports the clone-local strict floor with the right `init --profile` remediation, `doctor` verifies the managed `.gitignore` block when `init --gitignore` is enabled, and local rule packs with a leading UTF-8 BOM load cleanly.
+- `warnIncompleteOnce` and ignored-artifact notices create the state directory when missing, `refused-commits` deduplicates entries, `commitTree` uses the sanitized Git environment without leaking stderr, and unexpected `TypeError`s exit 30 instead of 20.
+
 ## [0.7.1] - 2026-11-09
 
 ### Security

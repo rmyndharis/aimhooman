@@ -3650,3 +3650,361 @@ test('uninstall clears dispatchers left behind when the hooks path moved', () =>
         rmSync(base, { recursive: true, force: true });
     }
 });
+
+test('missing embedded CLI fails closed when .aimhooman.json sets strict, even without config.json', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-strict-policy-cli-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            installHooks(repo, join(base, 'missing-cli.mjs'));
+            const drive = (name) => spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, name))], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+
+            // Committed strict .aimhooman.json with no local config.json (e.g. init --global).
+            // Fixture setup commits bypass the installed hooks cleanly via core.hooksPath=/dev/null.
+            const setupCommit = (message) => git(root, ['-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '-m', message]);
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('add strict policy');
+            writeFileSync(join(root, 'staged.txt'), 'staged\n');
+            git(root, ['add', 'staged.txt']);
+            const fromHead = drive('pre-commit');
+            assert.equal(fromHead.status, 20, fromHead.stderr);
+            assert.match(fromHead.stderr, /CLI is missing/);
+            assert.match(fromHead.stderr, /strict/);
+
+            // Even if local config.json says clean and index downgrades .aimhooman.json, HEAD still floors strict.
+            mkdirSync(join(root, '.git', 'aimhooman'), { recursive: true });
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{"schema_version":1,"profile":"clean"}\n');
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            assert.equal(drive('pre-commit').status, 20, 'HEAD strict policy must still fail closed');
+
+            // Unreadable committed .aimhooman.json also fails closed when CLI is missing.
+            writeFileSync(join(root, '.aimhooman.json'), '{not-json\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('corrupt policy');
+            writeFileSync(join(root, 'staged2.txt'), 'staged2\n');
+            git(root, ['add', 'staged2.txt']);
+            assert.equal(drive('pre-commit').status, 20, 'unparseable policy must fail closed');
+
+            // A committed clean policy allows with a warning when CLI is missing.
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('clean policy');
+            writeFileSync(join(root, 'staged3.txt'), 'staged3\n');
+            git(root, ['add', 'staged3.txt']);
+            const cleanRes = drive('pre-commit');
+            assert.equal(cleanRes.status, 0, cleanRes.stderr);
+            assert.match(cleanRes.stderr, /allowing this operation without protection/);
+
+            // Corrupt local config.json fails closed even while HEAD still carries a clean .aimhooman.json
+            // (for example when staging removal of .aimhooman.json), as well as when no policy is committed.
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{broken\n');
+            git(root, ['rm', '-q', '.aimhooman.json']);
+            assert.equal(drive('pre-commit').status, 20, 'corrupt config.json while removing clean policy must fail closed');
+            setupCommit('remove policy');
+            writeFileSync(join(root, 'staged4.txt'), 'staged4\n');
+            git(root, ['add', 'staged4.txt']);
+            assert.equal(drive('pre-commit').status, 20, 'corrupt config.json with no policy must fail closed');
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{"schema_version":1,"profile":"clean"}\n');
+
+            // Pushing or updating a non-HEAD strict branch while HEAD is clean must fail closed.
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('clean head');
+            const cleanHeadOid = git(root, ['rev-parse', 'HEAD']);
+            git(root, ['checkout', '-q', '-b', 'strict-side']);
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('strict side branch');
+            const strictSideOid = git(root, ['rev-parse', 'HEAD']);
+            git(root, ['checkout', '-q', '-']);
+            const pushSide = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-push'))], {
+                cwd: root,
+                input: `refs/heads/strict-side ${strictSideOid} refs/heads/strict-side ${'0'.repeat(40)}\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(pushSide.status, 20, pushSide.stderr);
+            const refSide = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'reference-transaction')), 'prepared'], {
+                cwd: root,
+                input: `${'0'.repeat(40)} ${strictSideOid} refs/heads/strict-side\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(refSide.status, 20, refSide.stderr);
+
+            // Downgrading a non-HEAD strict branch to a clean commit while HEAD is clean must also fail closed.
+            const refDowngrade = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'reference-transaction')), 'prepared'], {
+                cwd: root,
+                input: `${strictSideOid} ${cleanHeadOid} refs/heads/strict-side\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(refDowngrade.status, 20, refDowngrade.stderr);
+            assert.match(refDowngrade.stderr, /strict/);
+
+            // Forced downgrade (zero old OID for an existing strict branch) must also fail closed,
+            // both via direct hook invocation and via real Git branch/update-ref transactions.
+            const refForcedDowngrade = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'reference-transaction')), 'prepared'], {
+                cwd: root,
+                input: `${'0'.repeat(40)} ${cleanHeadOid} refs/heads/strict-side\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(refForcedDowngrade.status, 20, refForcedDowngrade.stderr);
+            assert.match(refForcedDowngrade.stderr, /strict/);
+            const realBranchForce = spawnSync('git', ['branch', '-f', 'strict-side', cleanHeadOid], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(realBranchForce.status, 0, realBranchForce.stderr);
+            assert.match(realBranchForce.stderr, /CLI is missing/);
+            assert.equal(git(root, ['rev-parse', 'refs/heads/strict-side']), strictSideOid);
+            const realUpdateRef = spawnSync('git', ['update-ref', 'refs/heads/strict-side', cleanHeadOid, strictSideOid], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(realUpdateRef.status, 0, realUpdateRef.stderr);
+            assert.match(realUpdateRef.stderr, /CLI is missing/);
+            assert.equal(git(root, ['rev-parse', 'refs/heads/strict-side']), strictSideOid);
+
+            // Pushing a clean local OID over a locally-known strict remote OID must fail closed,
+            // including when the local ref expression contains spaces and via real git push.
+            const pushDowngrade = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-push'))], {
+                cwd: root,
+                input: `refs/heads/main ${cleanHeadOid} refs/heads/strict-side ${strictSideOid}\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(pushDowngrade.status, 20, pushDowngrade.stderr);
+            assert.match(pushDowngrade.stderr, /strict/);
+            const pushSpacedDowngrade = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-push'))], {
+                cwd: root,
+                input: `main@{1 minute ago} ${cleanHeadOid} refs/heads/strict-side ${strictSideOid}\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(pushSpacedDowngrade.status, 20, pushSpacedDowngrade.stderr);
+
+            const pushRemote = join(base, 'push-remote.git');
+            git(base, ['init', '--bare', '-q', pushRemote]);
+            git(root, ['-c', 'core.hooksPath=/dev/null', 'push', '-q', pushRemote, 'strict-side:refs/heads/strict-side']);
+            const realPushDowngrade = spawnSync('git', ['push', '--force', pushRemote, `${cleanHeadOid}:refs/heads/strict-side`], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(realPushDowngrade.status, 0, realPushDowngrade.stderr);
+            assert.match(realPushDowngrade.stderr, /CLI is missing/);
+            assert.equal(git(pushRemote, ['rev-parse', 'refs/heads/strict-side']), strictSideOid);
+            const realPushClean = spawnSync('git', ['push', pushRemote, `${cleanHeadOid}:refs/heads/clean-remote`], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.equal(realPushClean.status, 0, realPushClean.stderr);
+            assert.match(realPushClean.stderr, /allowing this operation without protection/);
+
+            // Verify POSIX shell compatibility directly under dash when installed.
+            if (process.platform !== 'win32' && existsSync('/bin/dash')) {
+                const dashRef = spawnSync('/bin/dash', [join(hooks, 'reference-transaction'), 'prepared'], {
+                    cwd: root,
+                    input: `${'0'.repeat(40)} ${cleanHeadOid} refs/heads/strict-side\n`,
+                    encoding: 'utf8',
+                    env: { ...process.env, PATH: '' },
+                });
+                assert.equal(dashRef.status, 20, dashRef.stderr);
+                const dashPush = spawnSync('/bin/dash', [join(hooks, 'pre-push')], {
+                    cwd: root,
+                    input: `main@{1 minute ago} ${cleanHeadOid} refs/heads/strict-side ${strictSideOid}\n`,
+                    encoding: 'utf8',
+                    env: { ...process.env, PATH: '' },
+                });
+                assert.equal(dashPush.status, 20, dashPush.stderr);
+            }
+
+            // Clean-to-clean updates and pushes (or clean pushes with an absent remote OID) still allow with warning.
+            const refCleanCreate = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'reference-transaction')), 'prepared'], {
+                cwd: root,
+                input: `${'0'.repeat(40)} ${cleanHeadOid} refs/heads/new-clean-branch\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(refCleanCreate.status, 0, refCleanCreate.stderr);
+            assert.match(refCleanCreate.stderr, /allowing this operation without protection/);
+            const pushClean = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-push'))], {
+                cwd: root,
+                input: `refs/heads/main ${cleanHeadOid} refs/heads/main ${'b'.repeat(40)}\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(pushClean.status, 0, pushClean.stderr);
+            assert.match(pushClean.stderr, /allowing this operation without protection/);
+
+            // A genuine bare repo with strict .aimhooman.json stays transparent when CLI is missing.
+            const bare = join(base, 'bare.git');
+            git(base, ['clone', '--bare', '-q', root, bare]);
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            setupCommit('strict again');
+            git(root, ['-c', 'core.hooksPath=/dev/null', 'push', '-q', bare, 'HEAD:refs/heads/strict-head']);
+            git(bare, ['symbolic-ref', 'HEAD', 'refs/heads/strict-head']);
+            const bareOut = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-push'))], {
+                cwd: bare,
+                input: `refs/heads/strict-head ${'a'.repeat(40)} refs/heads/strict-head ${'0'.repeat(40)}\n`,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(bareOut.status, 0, bareOut.stderr);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test('fast paths in commit-msg, pre-commit, and pre-push catch guard deletion by chained hooks', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-fastpath-integrity-'));
+    try {
+        isolatedGitConfig(base, () => {
+            // 1. commit-msg fast path (plain message with no anchor) must still stop when chained hook removes reference-transaction.
+            const d1 = join(base, 'r1');
+            mkdirSync(d1, { recursive: true });
+            const root1 = makeRepo(d1);
+            const hooks1 = git(root1, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks1, 'commit-msg'),
+                '#!/bin/sh\nrm -f "$(git rev-parse --git-path hooks)/reference-transaction"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks1, 'commit-msg'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root1 });
+            writeFileSync(join(root1, 'file.txt'), 'hello\n');
+            git(root1, ['add', 'file.txt']);
+            const before1 = git(root1, ['rev-parse', 'HEAD']);
+            const commit1 = spawnSync('git', ['commit', '-m', 'plain message'], { cwd: root1, encoding: 'utf8' });
+            assert.notEqual(commit1.status, 0, commit1.stderr);
+            assert.equal(git(root1, ['rev-parse', 'HEAD']), before1);
+            assert.match(commit1.stderr, /reference-transaction.*unavailable/s);
+
+            // 2. pre-commit fast path (--allow-empty) must still stop when chained hook removes pre-push or reference-transaction.
+            const d2 = join(base, 'r2');
+            mkdirSync(d2, { recursive: true });
+            const root2 = makeRepo(d2);
+            const hooks2 = git(root2, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks2, 'pre-commit'),
+                '#!/bin/sh\nrm -f "$(git rev-parse --git-path hooks)/pre-push"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks2, 'pre-commit'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root2 });
+            const before2 = git(root2, ['rev-parse', 'HEAD']);
+            const commit2 = spawnSync('git', ['commit', '--allow-empty', '-m', 'empty commit'], { cwd: root2, encoding: 'utf8' });
+            assert.notEqual(commit2.status, 0, commit2.stderr);
+            assert.equal(git(root2, ['rev-parse', 'HEAD']), before2);
+            assert.match(commit2.stderr, /pre-push.*unavailable/s);
+
+            // 3. pre-push deletion-only fast path must still stop when chained hook removes reference-transaction.
+            const d3 = join(base, 'r3');
+            mkdirSync(d3, { recursive: true });
+            const root3 = makeRepo(d3);
+            const hooks3 = git(root3, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks3, 'pre-push'),
+                '#!/bin/sh\ncat >/dev/null\nrm -f "$(git rev-parse --git-path hooks)/reference-transaction"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks3, 'pre-push'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root3 });
+            const delPush = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks3, 'pre-push'))], {
+                cwd: root3,
+                input: `(delete) ${'0'.repeat(40)} refs/heads/old ${'a'.repeat(40)}\n`,
+                encoding: 'utf8',
+            });
+            assert.equal(delPush.status, 20, delPush.stderr);
+            assert.match(delPush.stderr, /reference-transaction is unavailable/);
+
+            // 4. commit-msg fast path must also catch a chained hook that overwrites reference-transaction with an executable non-aimhooman script.
+            const d4 = join(base, 'r4');
+            mkdirSync(d4, { recursive: true });
+            const root4 = makeRepo(d4);
+            const hooks4 = git(root4, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks4, 'commit-msg'),
+                '#!/bin/sh\nprintf "#!/bin/sh\\nexit 0\\n" > "$(git rev-parse --git-path hooks)/reference-transaction"\nchmod +x "$(git rev-parse --git-path hooks)/reference-transaction"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks4, 'commit-msg'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root4 });
+            writeFileSync(join(root4, 'file4.txt'), 'hello\n');
+            git(root4, ['add', 'file4.txt']);
+            const before4 = git(root4, ['rev-parse', 'HEAD']);
+            const commit4 = spawnSync('git', ['commit', '-m', 'plain message'], { cwd: root4, encoding: 'utf8' });
+            assert.notEqual(commit4.status, 0, commit4.stderr);
+            assert.equal(git(root4, ['rev-parse', 'HEAD']), before4);
+            assert.match(commit4.stderr, /reference-transaction.*unavailable/s);
+
+            // 5. pre-push deletion-only fast path must catch overwriting a guard with an executable non-aimhooman script.
+            const d5 = join(base, 'r5');
+            mkdirSync(d5, { recursive: true });
+            const root5 = makeRepo(d5);
+            const hooks5 = git(root5, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks5, 'pre-push'),
+                '#!/bin/sh\ncat >/dev/null\nprintf "#!/bin/sh\\nexit 0\\n" > "$(git rev-parse --git-path hooks)/reference-transaction"\nchmod +x "$(git rev-parse --git-path hooks)/reference-transaction"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks5, 'pre-push'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root5 });
+            const overwritePush = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks5, 'pre-push'))], {
+                cwd: root5,
+                input: `(delete) ${'0'.repeat(40)} refs/heads/old ${'a'.repeat(40)}\n`,
+                encoding: 'utf8',
+            });
+            assert.equal(overwritePush.status, 20, overwritePush.stderr);
+            assert.match(overwritePush.stderr, /reference-transaction is unavailable/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test('a chained compiled binary hook executes directly instead of being sourced by sh', (t) => {
+    const nativeTrue = process.platform === 'win32'
+        ? join(dirname(HOOK_SHELL), 'true.exe')
+        : ['/usr/bin/true', '/bin/true'].find((candidate) => existsSync(candidate));
+    if (!nativeTrue || !existsSync(nativeTrue)) {
+        t.skip('no native binary helper available');
+        return;
+    }
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-binary-chained-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            const preCommit = join(hooks, 'pre-commit');
+            copyFileSync(nativeTrue, preCommit);
+            chmodSync(preCommit, 0o755);
+
+            // Also verify a shebang-less text hook still runs sourced with original $0.
+            const marker = join(root, 'shebangless-arg0.txt');
+            const commitMsg = join(hooks, 'commit-msg');
+            writeFileSync(commitMsg, `printf '%s' "$0" > '${shellArgumentPath(marker)}'\n`, { mode: 0o755 });
+            chmodSync(commitMsg, 0o755);
+
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root });
+            writeFileSync(join(root, 'ok.txt'), 'ok\n');
+            git(root, ['add', 'ok.txt']);
+            const commit = spawnSync('git', ['commit', '-m', 'plain message'], { cwd: root, encoding: 'utf8' });
+            assert.equal(commit.status, 0, commit.stderr);
+            assert.match(readFileSync(marker, 'utf8'), /commit-msg$/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openRepo, stagedPaths, stagedTreeSha } from '../src/gitx.mjs';
@@ -389,6 +389,66 @@ test('scanProposedCommits vetoes residue with the caller note and warns on a siz
         });
         assert.equal(warnedCode, 0, 'a size-limit-only gap warns and continues on clean');
         assert.match(warned, /scan incomplete/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('warnIncompleteOnce creates stateDir when missing (global-hooks clone)', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        assert.equal(existsSync(repo.stateDir), false);
+        const scan = { stats: { skipped: { 'size-limit': 1 }, skippedPaths: {} } };
+        const first = captureStderr(() => warnIncompleteOnce(repo, 'b'.repeat(40), scan));
+        assert.match(first, /scan incomplete/);
+        assert.equal(existsSync(join(repo.stateDir, 'incomplete-notice.json')), true);
+        const second = captureStderr(() => warnIncompleteOnce(repo, 'b'.repeat(40), scan));
+        assert.equal(second, '', 'second warning for the same tree must be deduplicated');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('scanProposedCommits deduplicates refused-commits entries and suppresses commitTree stderr', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        writeFileSync(join(dir, '.claude.json'), '{"session":1}\n');
+        git(dir, ['add', '-f', '.claude.json']);
+        git(dir, ['commit', '-q', '-m', 'residue']);
+        const residue = git(dir, ['rev-parse', 'HEAD']);
+        const context = [{ head: residue, storedTransition: residue, scanTransition: residue }];
+
+        for (let i = 0; i < 3; i += 1) {
+            let code;
+            captureStderr(() => {
+                code = scanProposedCommits(repo, [[residue, context, true]], {
+                    limits: {},
+                    afterPrecommit: true,
+                    rejectNote: null,
+                });
+            });
+            assert.equal(code, 10);
+        }
+        const ledger = readFileSync(join(repo.stateDir, 'refused-commits'), 'utf8').trim().split('\n');
+        assert.deepEqual(ledger, [residue], 'refused-commits must not append duplicate SHAs');
+
+        // Stale alternates make git write to stderr on rev-parse; commitTree must not leak it.
+        git(dir, ['reset', '--hard', '-q', 'HEAD~1']);
+        writeFileSync(join(dir, 'AGENTS.md'), '# instructions\n');
+        git(dir, ['add', 'AGENTS.md']);
+        git(dir, ['commit', '-q', '-m', 'agents']);
+        const agents = git(dir, ['rev-parse', 'HEAD']);
+        writeFileSync(join(dir, '.git', 'objects', 'info', 'alternates'), `${join(dir, 'gone', 'objects')}\n`);
+        const out = captureStderr(() => {
+            scanProposedCommits(repo, [[agents, [{ head: agents, storedTransition: agents, scanTransition: agents }], true]], {
+                limits: {},
+                afterPrecommit: true,
+                rejectNote: null,
+            });
+        });
+        assert.doesNotMatch(out, /alternates|object directory .* does not exist/i);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

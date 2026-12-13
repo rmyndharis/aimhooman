@@ -234,7 +234,7 @@
     },
     {
         "id": "generic.agent-instructions",
-        "version": 3,
+        "version": 4,
         "provider": "generic",
         "category": "ambiguous-instructions",
         "confidence": "medium",
@@ -247,7 +247,7 @@
                 "**/CLAUDE.md",
                 "[Gg][Ee][Mm][Ii][Nn][Ii].[Mm][Dd]",
                 "**/GEMINI.md",
-                ".github/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss].[Mm][Dd]",
+                ".[Gg][Ii][Tt][Hh][Uu][Bb]/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss].[Mm][Dd]",
                 "**/.github/copilot-instructions.md"
             ]
         },

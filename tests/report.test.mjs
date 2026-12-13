@@ -4,8 +4,9 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { human, incompleteMessage, jsonReport, exitCode } from '../src/report.mjs';
-import { openRepo } from '../src/gitx.mjs';
+import { expectedErrorCode, human, incompleteMessage, jsonReport, exitCode } from '../src/report.mjs';
+import { ArgumentError } from '../src/args.mjs';
+import { GitRevisionError, openRepo } from '../src/gitx.mjs';
 import { scanMessage } from '../src/scan-target.mjs';
 
 const secretFinding = {
@@ -401,4 +402,11 @@ test('JSON report validates real scanMessage output (incl. autofix) against the 
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('expectedErrorCode maps user/policy errors to 20 and internal TypeErrors to 30', () => {
+    assert.equal(expectedErrorCode(new ArgumentError('bad flag')), 20);
+    assert.equal(expectedErrorCode(new GitRevisionError('bad', 'unknown')), 20);
+    assert.equal(expectedErrorCode(new TypeError('Cannot read properties of undefined')), 30);
+    assert.equal(expectedErrorCode(new Error('unexpected failure')), 30);
 });

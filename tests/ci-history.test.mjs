@@ -100,7 +100,8 @@ test('the action step picks a scan base for each push shape', (t) => {
     const action = readFileSync(join(root, 'action.yml'), 'utf8').replace(/\r\n/g, '\n');
     const block = action.split('- name: Check the introduced commits\n')[1].split('\n      shell: bash')[0];
     const step = block.split('\n').slice(1).map((line) => line.replace(/^ {8}/, '')).join('\n')
-        .replace('aimhooman check --range', 'echo RANGE');
+        .replace(/node "\$GITHUB_ACTION_PATH\/bin\/aimhooman\.mjs" check --range/, 'echo RANGE')
+        .replace(/aimhooman check --range/, 'echo RANGE');
     const dir = repository();
     try {
         const script = join(dir, '.git', 'step.sh');
@@ -126,9 +127,36 @@ test('the action step picks a scan base for each push shape', (t) => {
         const missing = run(zero, '2'.repeat(40), 'feature');
         assert.equal(missing.status, 20);
         assert.match(missing.stderr, /^aimhooman: Git revision/);
+
+        // Running the unmodified step with no version input executes the
+        // bundled CLI directly against the selected commit range.
+        const realScript = join(dir, '.git', 'step-real.sh');
+        writeFileSync(realScript, block.split('\n').slice(1).map((line) => line.replace(/^ {8}/, '')).join('\n'));
+        const bundled = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', realScript], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, GITHUB_ACTION_PATH: root, BASE: zero, HEAD: feature, PROFILE: 'strict', REF_NAME: 'feature', DEFAULT_BRANCH: 'main' },
+        });
+        assert.equal(bundled.status, 0, bundled.stderr);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('action.yml defaults to the bundled CLI and pins npm install with --ignore-scripts', () => {
+    const root = join(import.meta.dirname, '..');
+    const action = readFileSync(join(root, 'action.yml'), 'utf8').replace(/\r\n/g, '\n');
+    const testsWorkflow = readFileSync(join(root, '.github/workflows/test.yml'), 'utf8');
+    const releaseWorkflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+
+    assert.match(action, /version:\n[\s\S]*?default:\s*''/);
+    assert.match(action, /if:\s*\$\{\{\s*inputs\.version != ''\s*\}\}/);
+    assert.match(action, /npm install -g --ignore-scripts @rmyndharis\/aimhooman@"\$AIMHOOMAN_VERSION"/);
+    assert.match(action, /node "\$GITHUB_ACTION_PATH\/bin\/aimhooman\.mjs" check --range/);
+    const setupNodePin = /actions\/setup-node@([0-9a-f]{40})/.exec(releaseWorkflow)?.[1];
+    assert.ok(setupNodePin);
+    assert.equal(/actions\/setup-node@([0-9a-f]{40})/.exec(testsWorkflow)?.[1], setupNodePin);
+    assert.equal(/actions\/setup-node@([0-9a-f]{40})/.exec(action)?.[1], setupNodePin);
 });
 
 test('push workflow scans history; release workflow cuts a tag into a direct npm publish', () => {

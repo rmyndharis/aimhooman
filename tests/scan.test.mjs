@@ -381,3 +381,14 @@ test('fixMessage reports but does not remove review-only local message findings'
         assert.deepEqual(fixed.removed, []);
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('local rule pack with a leading UTF-8 BOM loads cleanly', () => {
+    const dir = localRulesDir();
+    writeFileSync(join(dir, 'rules/bom.json'), `\uFEFF${JSON.stringify([pathRule('local.bom-rule', 'bom-secret/**')])}`);
+    try {
+        const { engine, errors } = newEngineWithDiagnostics('strict', dir);
+        assert.deepEqual(errors, []);
+        const findings = engine.checkPaths(['bom-secret/data.txt']);
+        assert.equal(findings[0]?.ruleId, 'local.bom-rule');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
