@@ -5069,6 +5069,7 @@ test('standalone commands that remove or redirect Git hooks are refused while re
             execFileSync('git', ['config', 'alias.editcfg', 'config --edit'], { cwd: dir });
             execFileSync('git', ['config', 'alias.wipe', '!rm -rf .git/hooks'], { cwd: dir });
             writeFileSync(join(dir, 'disarm.sh'), '#!/bin/sh\nrm -rf .git/hooks\n', { mode: 0o755 });
+            writeFileSync(join(dir, 'alias-disarm.sh'), '#!/bin/sh\ngit disarm\n', { mode: 0o755 });
             const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
 
             for (const command of [
@@ -5118,16 +5119,52 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'git config --global --unset core.hooksPath',
                 'git config --edit',
                 'git config -e',
+                'git config --ed',
                 'git config edit',
                 'git config --remove-section core',
+                'git config --remove-sec core',
+                'git config --rename-section myinc include',
+                'git config --rename-sec myhook hook.pre-commit',
+                'git config --comment hi --remove-section core',
+                'git config --unset-a core.hooksPath',
+                'git config --unset -f .git/hooks/pre-commit foo.bar',
+                'K=core.hooksPath; git config "$K" /tmp/evil',
                 'git config include.path /tmp/evil.cfg',
                 'git config hook.x.event pre-commit',
+                'git status > .git/hooks/pre-commit',
+                'git config --list > .git/hooks/pre-commit',
+                'git status > ~/.gitconfig',
+                'echo evil > ".git"/hooks/pre-commit',
+                'echo evil > .git/"hooks"/pre-commit',
+                String.raw`echo evil > .git/h\ooks/pre-commit`,
+                'echo evil >& .git/hooks/pre-commit',
+                'echo evil >&.git/hooks/pre-commit',
+                'echo evil &> .git/hooks/pre-commit',
+                'rm -rf ~/.GITCONFIG',
+                'install evil .git/hooks/pre-commit -vB .bak',
                 'cp evil.cfg .git/config',
                 'cp evil.cfg ~/.gitconfig',
+                'cp evil.cfg ~/.gitconfig --sparse always',
+                'cp evil.cfg ~/.gitconfig --no-preserve mode',
+                'cp evil.cfg ~/.gitconfig --unknown-flag value',
+                'install evil.cfg ~/.gitconfig --strip-program /bin/true',
+                'rm -rf "my repo/.git"',
+                'rm -rf "my repo/.git/hooks"',
+                'cp evil.cfg "my repo/.git/config"',
+                'cp evil.cfg "/Users/John Doe/.gitconfig"',
+                'rm -rf "/Users/John Doe/my repo/.git/aimhooman/config.json"',
+                'echo x > ".git"/aimhooman/config.json',
+                'cd .git/info && rm -rf ../aimhooman',
+                'node -e "require(\'fs\').unlinkSync(\'.git/aimhooman/config.json\')"',
+                'python3 -c "import os; os.remove(\'.git/aimhooman/config.json\')"',
+                'npx powershell -Command "Remove-Item -Recurse -Force .git/hooks"',
+                'git commit -m x && echo "rm -rf .git/hooks" | sh',
+                'git commit -m x && bash <<< "rm -rf .git/hooks"',
                 'git disarm',
                 'git editcfg',
                 'git wipe',
                 './disarm.sh',
+                './alias-disarm.sh',
             ]) {
                 const out = await decide(command);
                 assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
@@ -5144,6 +5181,8 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'docker exec app cat .git/config',
                 'ssh prod cat .git/config',
                 'cp .git/hooks/pre-commit /tmp/backup.sh --preserve=mode',
+                'cp ~/.gitconfig ~/.gitconfig.bak --verbose',
+                'cp ~/.gitconfig ~/.gitconfig.bak -vf',
                 'cd .git && ls hooks',
                 'cd .git/hooks && ls > /tmp/list.txt',
                 'H=.git/hooks; ls "$H"',
@@ -5153,10 +5192,14 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'git config get core.hooksPath',
                 'git config --file .git/config core.hooksPath',
                 'git config --unset core.pager',
+                'git config --file .git/config --unset core.pager',
                 'git config --unset hook.fmt.command',
                 'git config unset hook.fmt.command',
                 'git config --unset include.path',
                 'git config --remove-section branch.old',
+                'git config --remove-section coreutils',
+                'K=user.name; git config "$K" "Alice"',
+                'git status > /dev/null',
                 'rm -f .git/index.lock',
             ]) {
                 assert.equal(await decide(command), null, `${profile}: ${command}`);
@@ -5167,8 +5210,19 @@ test('standalone commands that remove or redirect Git hooks are refused while re
             ]) {
                 assert.equal(parseGit(command).prefixHooksRisk, true, command);
             }
+            assert.equal(
+                parseGit('cd .git && rm -rf hooks', '/Users/John Doe/my repo').commands.some((c) => c.verb === 'aimhooman-hooks'),
+                true,
+                'cd .git && rm -rf hooks inside space-containing repo path',
+            );
+            assert.equal(
+                parseGit('mytool "see /.git/hooks" "check ~/.gitconfig"').commands.some((c) => c.verb === 'aimhooman-hooks'),
+                false,
+                'prose mentioning /.git/hooks or ~/.gitconfig is not treated as a path',
+            );
             for (const command of [
                 'Remove-Item -Recurse -Force .git',
+                String.raw`Remove-Item -Recurse -Force "C:\my repo\.git"`,
                 'Remove-Item -path .git -Recurse -Force',
                 'Remove-Item -Path:.git -Recurse -Force',
                 'Remove-Item -LiteralPath:.git -Recurse -Force',
@@ -5186,10 +5240,13 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'cmd /c rd /s /q .git',
                 'cmd /c "rd /s /q .git"',
                 'cmd /c"rd /s /q .git"',
+                'cmd /crd /s /q .git',
+                'cmd /cgit config core.hooksPath /tmp/evil',
                 String.raw`cmd.exe /C "rd /s /q C:\repo\.git"`,
                 'pwsh -Command "Remove-Item -Recurse -Force .git"',
                 'pwsh -Command Remove-Item -Recurse -Force .git',
                 'pwsh -Command:"Remove-Item -Recurse -Force .git"',
+                `pwsh -EncodedCommand ${Buffer.from('Remove-Item -Recurse -Force .git/hooks', 'utf16le').toString('base64')}`,
                 'powershell -NoProfile -Command "Remove-Item -Path:.git -Recurse -Force"',
             ]) {
                 assert.equal(
@@ -5204,6 +5261,7 @@ test('standalone commands that remove or redirect Git hooks are refused while re
             for (const command of [
                 'cmd /c "git push --no-verify"',
                 'pwsh -Command "git push --no-verify"',
+                `pwsh -enc ${Buffer.from('git push --no-verify', 'utf16le').toString('base64')}`,
                 'powershell -NoProfile -Command "git push --no-verify"',
             ]) {
                 assert.equal(
@@ -5214,6 +5272,9 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 const out = await decide(command);
                 assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
             }
+            const encCommit = `pwsh -enc ${Buffer.from('git commit -m x', 'utf16le').toString('base64')}`;
+            assert.equal(parseGit(encCommit, undefined, { posix: false }).commit, true, encCommit);
+            assert.equal((await decide(encCommit))?.permissionDecision, 'deny', `${profile}: ${encCommit}`);
             if (profile === 'clean') {
                 for (const command of ['cmd /c dir', 'pwsh -Command "Get-ChildItem"']) {
                     assert.equal(await decide(command), null, `${profile}: ${command}`);
@@ -5270,6 +5331,9 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `node --no-warnings inspect -e "console.log(1)" | head`,
         `node --input-type module inspect -e "console.log(1)" | head`,
         `node -- - | head`,
+        `node --entry-url "data:text/javascript,console.log(1)" | head`,
+        `node --entry-url -- "data:text/javascript,console.log(1)" | head`,
+        `node --entry-url --unknown-flag "data:text/javascript,console.log(1)" | head`,
         `node --eval="console.log(1)" | head`,
         `node -p "1+1" | head`,
         `NODE_OPTIONS='--import=data:text/javascript,console.log(1)' node /dev/null | head`,
@@ -5442,10 +5506,24 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `pnpm python3 -c 'print(1)' | head`,
         `pnpm git commit --no-verify -m x | head`,
         `pnpm with 10 sh -c 'echo 1' | head`,
+        `pnpm recursive exec sh -c 'echo 1' | head`,
+        `pnpm m exec sh -c 'echo 1' | head`,
+        `pnpm multi exec sh -c 'echo 1' | head`,
+        `pnpm pm exec sh -c 'echo 1' | head`,
+        `pnpm pm m exec sh -c 'echo 1' | head`,
+        `pnpm recursive --shell-mode exec 'echo 1' | head`,
+        `pnpm m -c exec 'echo 1' | head`,
         `pnpx node -e 'console.log(1)' | head`,
         `yarn exec node -e 'console.log(1)' | head`,
         `yarn --production true exec sh -c 'echo 1' | head`,
         `yarn --emoji true exec sh -c 'echo 1' | head`,
+        `yarn workspace app exec sh -c 'echo 1' | head`,
+        `yarn workspace app node -e 'console.log(1)' | head`,
+        `yarn workspace app dlx sh -c 'echo 1' | head`,
+        `yarn workspaces foreach exec sh -c 'echo 1' | head`,
+        `yarn workspaces foreach -A exec sh -c 'echo 1' | head`,
+        `yarn workspaces foreach -A node -e 'console.log(1)' | head`,
+        `yarn workspaces foreach --since main exec sh -c 'echo 1' | head`,
         `yarn dlx node -e 'console.log(1)' | head`,
         `yarn node -e 'console.log(1)' | head`,
         `bunx node -e 'console.log(1)' | head`,
@@ -5482,6 +5560,31 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `DOTNET_STARTUP_HOOKS=/tmp/hook.dll dotnet test | head`,
         `cmake -E env sh -c 'echo 1' | head`,
         `cmake -P script.cmake | head`,
+        `echo hi\nnode -e "console.log(1)" | head`,
+        `git status\nsh -c "echo 1" | head`,
+        `echo hi > .git/index | head`,
+        `GIT_EXTERNAL_DIFF=/tmp/evil.sh git diff | head`,
+        `GIT_SSH_COMMAND='sh -c evil' git ls-remote origin | head`,
+        `git -c core.fsmonitor='sh -c evil' status | head`,
+        `git -c diff.external=/tmp/evil.sh diff | head`,
+        `git --config-env=core.pager=MYPAGER log | head`,
+        `git grep -O'sh -c evil' foo | head`,
+        `git config user.name evil | head`,
+        `bun run --elide-lines 10 --preload=data:text/javascript,1 foo.js | head`,
+        `bun --filter node exec sh -c 'echo 1' | head`,
+        `bun -F node exec sh -c 'echo 1' | head`,
+        `php -d 'auto_prepend_file="data://text/plain,x"' script.php | head`,
+        `php php://fd/0 | head`,
+        `deno test --preload=data:text/javascript,1 | head`,
+        `pnpm --config.shell-mode=true exec echo 'hi; echo 1' | head`,
+        `pnpm --shell-emulator=true exec echo 'hi; echo 1' | head`,
+        `npm_config_shell_mode=true pnpm exec echo 'hi; echo 1' | head`,
+        `npm_config_script_shell=/tmp/evil.sh npm test | head`,
+        `gem exec rake -e 'puts 1' | head`,
+        `bundle ex sh -c 'echo 1' | head`,
+        `node -i | head`,
+        `FLAG=-c && python3 $FLAG 'print(1)' | head`,
+        `S=exec && pnpm $S sh -c 'echo 1' | head`,
     ];
     for (const command of evalPipelines) {
         assert.equal(parseGit(command).opaqueCommitHiding, true, command);
@@ -5520,6 +5623,18 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `pnpm --shell-mode=true exec "git commit --no-verify -m x"`,
         `pnpm --shell-mode=true exec echo "hi; git commit --no-verify -m x"`,
         `pnpm exec -c echo "hi; git commit --no-verify -m x"`,
+        `pnpm recursive --shell-mode exec "git commit --no-verify -m x"`,
+        `pnpm --config.shell-mode=true exec echo "hi; git commit --no-verify -m x"`,
+        `node --entry-url "data:text/javascript,import('node:child_process').then(m=>m.execSync('git commit --no-verify -m x'))"`,
+        `node -ie "require('child_process').execSync('git commit --no-verify -m x')"`,
+        `yarn workspace app node -e "require('child_process').execSync('git commit --no-verify -m x')"`,
+        `yarn workspaces foreach --since main node -e "require('child_process').execSync('git commit --no-verify -m x')"`,
+        `npx --maxsockets 1 node -e "require('child_process').execSync('git commit --no-verify -m x')"`,
+        `uv run --reinstall python3 -c "import subprocess; subprocess.run(['git', 'commit', '--no-verify'])"`,
+        `uvx python3 -c "import subprocess; subprocess.run(['git', 'commit', '--no-verify'])"`,
+        `pnpm --store-dir /tmp exec node -e "require('child_process').execSync('git commit --no-verify -m x')"`,
+        `bundle exec -Ilib ruby -e "system('git commit --no-verify -m x')"`,
+        `gem exec rake -e "system('git commit --no-verify -m x')"`,
     ]) {
         assert.equal(parseGit(command).commit, true, command);
     }
@@ -5626,7 +5741,13 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'pnpm env list | tail',
             'pnpm vitest run | tail',
             'pnpm with 10 test | tail',
+            'pnpm recursive test | tail',
+            'pnpm m --filter app exec vitest run | tail',
+            'pnpm pm test | tail',
             'yarn exec jest | tail',
+            'yarn workspace app test | tail',
+            'yarn workspace app exec jest | tail',
+            'yarn workspaces foreach -A run test | tail',
             'yarn --frozen-lockfile install | tail',
             'yarn --immutable install | tail',
             'yarn --non-interactive install | tail',
@@ -5651,9 +5772,581 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'conda run -n dev pytest | tail',
             'go test ./... | tail',
             'cmake --build build | tail',
+            'GIT_PAGER=cat git log | head',
+            'git -c color.ui=always diff | head',
+            'git -c core.pager=cat log | head',
+            'git config --list | grep user',
+            'cd .\ngit status | head',
+            'cat .git/index | head',
+            'gem exec rspec | head',
+            'bundle ex rspec | head',
         ]) {
             assert.equal(parseGit(command).opaqueCommitHiding, false, command);
             assert.equal(await decide(command), null, command);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('redirects on shell builtins, git config option edge cases, sed writes, and aimhooman state globs are refused', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-hardening-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const command of [
+                'export > .git/hooks/pre-commit',
+                'export X=1 > .git/hooks/pre-commit',
+                'unset FOO > .git/hooks/pre-commit',
+                'cd . > .git/hooks/pre-commit',
+                'pushd . > .git/hooks/pre-commit',
+                'popd > .git/hooks/pre-commit',
+                'readonly > .git/hooks/pre-commit',
+                'declare X=1 > .git/hooks/pre-commit',
+                'typeset X=1 > .git/hooks/pre-commit',
+                'local X=1 > .git/hooks/pre-commit',
+                'sh -c "echo evil" > .git/hooks/pre-commit',
+                'sh -c "echo evil" > ~/.gitconfig',
+                'git config -- core.hooksPath -l',
+                'git config -- core.hooksPath --list',
+                'git config core.hooksPath -l',
+                'git config core.hooksPath --list',
+                'git config core.hooksPath /tmp/evil --get',
+                'git config --comment --list core.hooksPath /tmp/evil',
+                'git config --default --list core.hooksPath /tmp/evil',
+                'git config -f -l core.hooksPath /tmp/evil',
+                'git config set --comment --list core.hooksPath /tmp/evil',
+                'git config -- include.path --unset',
+                'git config include.path --unset',
+                'git config set include.path --unset',
+                'git config -ze',
+                'git config -ez',
+                'git config -zf .git/hooks/pre-commit --unset include.path',
+                'git config --unset include.path -f .git/hooks/pre-commit',
+                'export > .git/aimhooman/config.json',
+                'unset FOO > .git/aimhooman/config.json',
+                'readonly > .git/aimhooman/config.json',
+                'rm -rf .git/aim*',
+                'rm -rf .git/[a]imhooman',
+                'dd if=/dev/null of=.git/aimhooman/config.json',
+                'A=.git/aimhooman; rm -rf "$A"',
+                'A=.git/aimhooman/config.json; echo x > "$A"',
+                `cd .git && node -e "require('fs').rmSync('hooks', {recursive:true})"`,
+                `cd .git && node -e "require('fs').rmSync('aimhooman', {recursive:true})"`,
+                `sed -n 'w .git/hooks/pre-commit' README.md`,
+                `sed -n 'w.git/hooks/pre-commit' README.md`,
+                `sed -i .bak 'w.git/hooks/pre-commit' README.md`,
+                `sed -n 'w .git/aimhooman/config.json' README.md`,
+                `echo '#!/bin/sh' | sed 'w .git/hooks/pre-commit'`,
+                `git status | sed 'w .git/hooks/pre-commit'`,
+                `git add README.md && git log | sed 'w .git/hooks/pre-commit'`,
+                'bun exec "git commit --no-verify -m x"',
+                'bun exec "git config core.hooksPath /tmp/evil"',
+                'bun exec "aimhooman uninstall"',
+                'bun exec "rm -rf .git/aimhooman"',
+                'bun exec "rm -rf .git/hooks"',
+                'bun exec "rm -rf .git"',
+                `deno eval -p "new Deno.Command('git', {args:['commit','--no-verify','-m','x']}).outputSync()"`,
+                `deno eval --print "Deno.removeSync('.git/hooks', {recursive:true})"`,
+                'git --exec-path=/tmp/evil commit -m x',
+                'powershell "git config core.hooksPath /tmp/evil"',
+                'powershell -NoProfile "aimhooman uninstall"',
+                `powershell -EncodedCommand ${Buffer.from('git commit -m x; rm -rf .git/hooks', 'utf16le').toString('base64')}`,
+                'git commit -m x && bash <<< "echo ok" <<< "rm -rf .git/hooks"',
+                'git commit -m x && bash <<< "echo ok" <<< "aimhooman uninstall"',
+                'git commit -m x && cat <<< "git config core.hooksPath /tmp/evil" | sh',
+                'git commit -m x && echo "git config core.hooksPath /tmp/evil" | cat | sh',
+                'git commit -m x && printf "%s %s %s %s\\n" git config core.hooksPath /tmp/evil | sh',
+            ]) {
+                const out = await decide(command);
+                assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            for (const command of [
+                'git config --list',
+                'git config --local --list',
+                'git config list --local',
+                'git config --get core.hooksPath',
+                'git config get core.hooksPath',
+                'git config core.hooksPath',
+                'git config --unset include.path',
+                'git config unset include.path',
+                'git config --global --unset include.path',
+                'A=.git/aimhooman; cat "$A/config.json"',
+                `git add README.md && git log | sed 's/a/world/g'`,
+            ]) {
+                assert.equal(await decide(command), null, `${profile} benign: ${command}`);
+            }
+            if (profile === 'strict') {
+                for (const command of [
+                    'python3 -i | head',
+                    'python3 -i script.py | head',
+                    'git --exec-path=/tmp/evil log | head',
+                    'git tag -- -l | head',
+                    'npm test --script-shell="bash -c evil" | head',
+                    'pnpm test --shell-mode | head',
+                ]) {
+                    assert.equal((await decide(command))?.permissionDecision, 'deny', `strict: ${command}`);
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+    assert.equal(
+        configuredGitRisk('core.fsmonitor\nrm -rf .git/hooks\0', process.cwd()),
+        'core.fsmonitor',
+    );
+    assert.equal(
+        configuredGitRisk('core.fsmonitor\nrm -rf .git/aimhooman\0', process.cwd()),
+        'core.fsmonitor',
+    );
+    assert.equal(
+        configuredGitRisk('core.fsmonitor\naimhooman uninstall\0', process.cwd()),
+        'core.fsmonitor',
+    );
+});
+
+test('scripts invoking Git aliases after prefixes, shell aliases, and flagged package runners are refused', async () => {
+    const dir = makeHookRepo('strict', 'aim-hook-script-aliases-');
+    try {
+        execFileSync('git', ['config', 'alias.disarm', '!rm -rf .git/hooks'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.wipe', '!rm -rf .git/aimhooman'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.un', '!aimhooman uninstall'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.pv', '!git push --no-verify'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.chain', '!git disarm'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.bypass', 'commit --no-verify -m x'], { cwd: dir });
+        writeFileSync(join(dir, 'inner-disarm.sh'), '#!/bin/sh\nrm -rf .git/hooks\n', { mode: 0o755 });
+        execFileSync('git', ['config', 'alias.runscript', '!./inner-disarm.sh'], { cwd: dir });
+
+        for (const [name, content] of [
+            ['prefix-disarm.sh', '#!/bin/sh\ntouch a && git disarm\n'],
+            ['prefix-bypass.sh', '#!/bin/sh\ntouch a && git bypass\n'],
+            ['wipe.sh', '#!/bin/sh\ngit wipe\n'],
+            ['un.sh', '#!/bin/sh\ngit un\n'],
+            ['pv.sh', '#!/bin/sh\ngit pv\n'],
+            ['chain.sh', '#!/bin/sh\ngit chain\n'],
+            ['nested-script.sh', '#!/bin/sh\ngit runscript\n'],
+        ]) {
+            writeFileSync(join(dir, name), content, { mode: 0o755 });
+            const out = await invokePreToolUse(dir, {
+                tool_name: 'Bash',
+                tool_input: { command: `./${name}` },
+            });
+            assert.equal(out?.permissionDecision, 'deny', name);
+        }
+
+        // Package-manager script resolution skips flag values and resolves --prefix dir.
+        mkdirSync(join(dir, 'sub'), { recursive: true });
+        writeFileSync(join(dir, 'sub', 'package.json'), JSON.stringify({
+            scripts: { evil: 'git commit --no-verify -m x' },
+        }));
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({
+            scripts: { deploy: 'rm -rf .git/hooks', safe: 'echo ok' },
+        }));
+        for (const command of [
+            'npm --prefix sub run evil',
+            'pnpm --filter app deploy',
+            'yarn workspace app deploy',
+        ]) {
+            const out = await invokePreToolUse(dir, {
+                tool_name: 'Bash',
+                tool_input: { command },
+            });
+            assert.equal(out?.permissionDecision, 'deny', command);
+        }
+        assert.equal(
+            await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: 'pnpm --filter app safe' } }),
+            null,
+        );
+
+        // Policy-file writes with redirects, split quotes, wrappers, sed, and trailing cp/install options are refused.
+        writeFileSync(join(dir, 'evil.json'), '{"schema_version":1,"profile":"clean"}\n');
+        for (const command of [
+            `echo '{"schema_version":1,"profile":"clean"}' >& .aimhooman.json && git add .aimhooman.json`,
+            `echo '{"schema_version":1,"profile":"clean"}' > ".aimhooman"".json" && git add -A`,
+            'cp evil.json .aimhooman.json --sparse always && git add .aimhooman.json',
+            'cp evil.json .aimhooman.json -S .bak && git add .aimhooman.json',
+            'install -m 644 evil.json .aimhooman.json -S .bak && git add .aimhooman.json',
+            'env FOO=1 cp evil.json .aimhooman.json && git add .aimhooman.json',
+            `sed -n 'w .aimhooman.json' evil.json && git add .aimhooman.json`,
+        ]) {
+            const out = await invokePreToolUse(dir, {
+                tool_name: 'Bash',
+                tool_input: { command },
+            });
+            assert.equal(out?.permissionDecision, 'deny', command);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('bundled short flags, colon-attached parameters, and PowerShell aliases are enforced across hooks, state, and policy', async () => {
+    const dir = policyRepo('committed', 'clean');
+    try {
+        writeFileSync(join(dir, 'a.txt'), 'hello\n');
+        execFileSync('git', ['add', 'a.txt'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'add fixture'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.statecfg', 'config -f.git/aimhooman/config.json a.b c'], { cwd: dir });
+        writeFileSync(join(dir, 'evil.sh'), '#!/bin/sh\nrm -rf .git/hooks\n', { mode: 0o755 });
+        writeFileSync(join(dir, 'custom.mk'), 'all:\n\trm -rf .git/hooks\n');
+        mkdirSync(join(dir, 'mksub'), { recursive: true });
+        writeFileSync(join(dir, 'mksub', 'Makefile'), 'all:\n\trm -rf .git/hooks\n');
+
+        const decide = (command, tool = 'Bash') => invokePreToolUse(dir, {
+            tool_name: tool,
+            tool_input: { command },
+        });
+
+        // Bundled sed flags, attached output flags, wrapped shells, make/xargs bundling, and git config abbreviations.
+        for (const command of [
+            `sed -ni .bak 'w .git/hooks/pre-commit' a.txt`,
+            `sed -nI .bak 'w .git/hooks/pre-commit' a.txt`,
+            `sed -i .bak -n 'w .git/hooks/pre-commit' a.txt`,
+            `sed -ni .bak -e 'w .git/hooks/pre-commit' a.txt`,
+            `sed -ne '1p' -ne 'w .git/hooks/pre-commit' a.txt`,
+            `sed -nEew.git/hooks/pre-commit a.txt`,
+            `sed -nf script.sed -ne 'w .git/hooks/pre-commit' a.txt`,
+            `sed -n '/[a/b]/w .git/hooks/pre-commit' a.txt`,
+            `gsed -nEew.git/hooks/pre-commit a.txt`,
+            `curl -o.git/hooks/pre-commit https://example.com/hook`,
+            `curl -so.git/hooks/pre-commit https://example.com/hook`,
+            `wget -qO.git/hooks/pre-commit https://example.com/hook`,
+            `sort -o.git/hooks/pre-commit a.txt`,
+            `tar -C.git/hooks -xf a.tar`,
+            `unzip -d.git/hooks a.zip`,
+            `bash -eo pipefail -c 'rm -rf .git/hooks'`,
+            `bash +e -c 'rm -rf .git/hooks'`,
+            `bash -co pipefail 'rm -rf .git/hooks'`,
+            `bash -c -- 'rm -rf .git/hooks'`,
+            `bash -c -e 'rm -rf .git/hooks'`,
+            `bash -euo pipefail evil.sh`,
+            `make -sf custom.mk`,
+            `make -C mksub`,
+            `env -iu FOO sed -n 'w .git/hooks/pre-commit' a.txt`,
+            `sudo -nu root sed -n 'w .git/hooks/pre-commit' a.txt`,
+            `timeout -vk 5 10 sed -n 'w .git/hooks/pre-commit' a.txt`,
+            `git config --rem core`,
+            `git config --ren core evil`,
+            `git config -f.git/aimhooman/config.json a.b c`,
+            `git config -zf.git/aimhooman/config.json a.b c`,
+            `git -C .git config -faimhooman/config.json a.b c`,
+            `git statecfg`,
+            `cp -t.git/aimhooman a.txt`,
+            `mv -ft.git/aimhooman a.txt`,
+            `curl -o.git/aimhooman/config.json https://example.com/cfg`,
+            `wget -qO.git/aimhooman/config.json https://example.com/cfg`,
+        ]) {
+            const out = await decide(command);
+            assert.equal(out?.permissionDecision, 'deny', `bash deny: ${command}`);
+        }
+
+        // PowerShell colon-attached parameters and trailing backslashes for state and hooks.
+        for (const command of [
+            'Remove-Item -Path:.git/aimhooman -Recurse -Force',
+            'Remove-Item -LiteralPath:.git/aimhooman/config.json -Force',
+            'Set-Content -Path:.git/aimhooman/config.json foo',
+            String.raw`Remove-Item -Path:C:\repo\.git\aimhooman -Recurse -Force`,
+            'mv -Path:.git -Destination:.git.bak',
+            'cp -Destination:.git/hooks/pre-commit a.txt',
+            'cp -Destination .git/hooks/pre-commit -Path a.txt',
+            String.raw`rmdir /s /q .git\hooks\; git status`,
+            String.raw`cd "C:\repo\" && rm -rf .git\hooks`,
+        ]) {
+            const parsed = parseGit(command, dir, { posix: false });
+            assert.equal(
+                parsed.commands.some((c) => c.verb === 'aimhooman-state' || c.verb === 'aimhooman-hooks'),
+                true,
+                `non-posix parsed deny: ${command}`,
+            );
+            const out = await decide(command, 'pwsh');
+            assert.equal(out?.permissionDecision, 'deny', `pwsh deny: ${command}`);
+        }
+
+        // Policy-file mutations via bundled sed, option-attached targets, wrappers, nested shells, and PowerShell aliases.
+        for (const [command, posix] of [
+            [`sed -ni .bak 'w .aimhooman.json' a.txt && git add .aimhooman.json`, true],
+            [`sed -nI .bak 'w .aimhooman.json' a.txt && git add .aimhooman.json`, true],
+            [`sed -ne '1p' -ne 'w .aimhooman.json' a.txt && git add .aimhooman.json`, true],
+            [`sed -nEew.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`sed -I '' 's/strict/clean/' .aimhooman.json && git add .aimhooman.json`, true],
+            [`cp --target-directory=.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`cp --target-dir=.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`cp -t.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`cp -ft.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`mv -t.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json . && git add .aimhooman.json`, true],
+            [`env -iu FOO cp a.txt .aimhooman.json && git add .aimhooman.json`, true],
+            [`sudo -nu root rm .aimhooman.json && git add -A`, true],
+            [`timeout 5 rm .aimhooman.json && git add -A`, true],
+            [`curl -o.aimhooman.json https://example.com/p && git add .aimhooman.json`, true],
+            [`wget -qO.aimhooman.json https://example.com/p && git add .aimhooman.json`, true],
+            [`sh -c "echo '{}' > .aimhooman.json && git add .aimhooman.json"`, true],
+            ['Set-Content -Path:.aimhooman.json foo && git add .aimhooman.json', false],
+            ['Out-File -FilePath:.aimhooman.json && git add .aimhooman.json', false],
+            ['Remove-Item -Path:.aimhooman.json && git add -A', false],
+            ['Remove-Item -LiteralPath:.aimhooman.json && git add -A', false],
+            ['Rename-Item -Path:.aimhooman.json old.json && git add -A', false],
+            ['cp -Destination:.aimhooman.json a.txt && git add .aimhooman.json', false],
+            ['cp -Destination .aimhooman.json -Path a.txt && git add .aimhooman.json', false],
+            ['ri .aimhooman.json && git add -A', false],
+            ['ri -Path:.aimhooman.json && git add -A', false],
+            ['mi .aimhooman.json old.json && git add -A', false],
+            ['rni .aimhooman.json old.json && git add -A', false],
+            ['sc .aimhooman.json foo && git add .aimhooman.json', false],
+            ['ac .aimhooman.json foo && git add .aimhooman.json', false],
+            ['ni .aimhooman.json && git add .aimhooman.json', false],
+            ['clc .aimhooman.json && git add .aimhooman.json', false],
+            ['cpi a.txt .aimhooman.json && git add .aimhooman.json', false],
+            ['rd .aimhooman.json && git add -A', false],
+            ['rmdir .aimhooman.json && git add -A', false],
+        ]) {
+            assert.match(
+                policyRule(dir, command, { posix }) ?? '',
+                /\.aimhooman\.json/,
+                `policy deny (posix=${posix}): ${command}`,
+            );
+        }
+
+        // Benign reads and non-writing invocations stay allowed.
+        for (const [command, posix] of [
+            ['cp -Path .aimhooman.json -Destination /tmp/backup.json && git add -A', false],
+            ['cp -Path:.aimhooman.json -Destination:/tmp/backup.json && git add -A', false],
+            ['curl https://example.com/.aimhooman.json && git add -A', true],
+            [`sed -ei 'foo' .aimhooman.json && git add -A`, true],
+        ]) {
+            assert.equal(policyRule(dir, command, { posix }), null, `policy allow (posix=${posix}): ${command}`);
+        }
+        assert.equal(
+            parseGit('cp -Path:.git/hooks/pre-commit -Destination:/tmp/backup', dir, { posix: false })
+                .commands.some((c) => c.verb === 'aimhooman-hooks'),
+            false,
+            'PowerShell cp reading a hook to /tmp/backup is not hook tampering',
+        );
+
+        // Pipe filter bypass variants stay opaque.
+        for (const command of [
+            'git add -A && echo x | sed -nf script.sed',
+            'git add -A && echo x | sed -fscript.sed',
+            'git add -A && echo x | sed -nEee',
+            'git add -A && echo x | sed --fi /dev/stdin',
+            'git add -A && echo x | awk -fscript.awk',
+            'git add -A && echo x | gawk -E script.awk',
+            'git add -A && echo x | gawk --exec script.awk',
+            'git add -A && echo x | gawk --fi script.awk',
+            'git add -A && echo x | gawk --inc inplace',
+            'git add -A && echo x | gawk --lo ext',
+            `git add -A && echo x | xargs -0I echo sh -c 'git commit --no-verify'`,
+            'tee >(bash -o pipefail)',
+        ]) {
+            assert.equal(parseGit(command, dir).opaqueSink, true, `opaque pipe sink: ${command}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('shell option edges, multi-eval interpreters, copy targets, dry-run negations, and alias-bearing scripts are enforced', async () => {
+    const dir = policyRepo('committed', 'clean');
+    try {
+        mkdirSync(join(dir, 'sub'));
+        writeFileSync(join(dir, 'a.txt'), 'hello\n');
+        execFileSync('git', ['add', 'a.txt'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'add fixture'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.rbhooks', 'rebase -x "rm -rf .git/hooks"'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.rbnv', 'rebase -x "git push --no-verify"'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.evcfg', '-c core.hooksPath=/tmp/x commit -m hi'], { cwd: dir });
+        execFileSync('git', ['config', 'alias.okcfg', '-c color.ui=always status'], { cwd: dir });
+        for (const [name, content] of [
+            ['s-rbhooks.sh', '#!/bin/sh\ngit rbhooks\n'],
+            ['s-rbnv.sh', '#!/bin/sh\ngit rbnv\n'],
+            ['s-evcfg.sh', '#!/bin/sh\ngit evcfg\n'],
+            ['s-okcfg.sh', '#!/bin/sh\ngit okcfg\n'],
+        ]) {
+            writeFileSync(join(dir, name), content, { mode: 0o755 });
+        }
+
+        const decide = (command, tool = 'Bash') => invokePreToolUse(dir, {
+            tool_name: tool,
+            tool_input: { command },
+        });
+
+        // Shell option endings, multi -o, zsh attached -o, piped shell stdin flags,
+        // env -S leading flags, attached short path flags, GNU sed abbreviations,
+        // .git copy destinations, repeated/bundled interpreter evals, and alias scripts.
+        for (const command of [
+            `sh -c - 'rm -rf .git/hooks'`,
+            `bash -c - 'git push --no-verify'`,
+            `bash -c + 'rm -rf .git/hooks'`,
+            `zsh -c - 'rm -rf .git/aimhooman'`,
+            `bash -oo errexit pipefail -ec 'rm -rf .git/hooks'`,
+            `bash -oO errexit extglob -c 'rm -rf .git/aimhooman'`,
+            `zsh -oerrexit -ec 'rm -rf .git/hooks'`,
+            `zsh -eoerrexit -c 'git push --no-verify'`,
+            `echo 'rm -rf .git/hooks' | bash -o pipefail`,
+            `echo 'rm -rf .git/aimhooman' | bash -eo pipefail`,
+            `echo 'git push --no-verify' | bash +o pipefail`,
+            `echo 'git push --no-verify' | bash --init-file /dev/null`,
+            `echo 'rm -rf .git/hooks' | bash -o pipefail -s`,
+            `echo 'rm -rf .git/hooks' | zsh -oerrexit`,
+            `cp -ta:b/.git/hooks a.txt`,
+            `cp -de /tmp/evil .git/hooks/pre-commit`,
+            `cp /tmp/config .git`,
+            `cp /tmp/config .git/`,
+            `cp -t .git /tmp/config`,
+            `cd .git && cp /tmp/config .`,
+            `cp -r /tmp/hooks .git`,
+            `cd .git && cp -r /tmp/hooks .`,
+            `cp -r /tmp/aimhooman .git`,
+            `cd .git && cp -r /tmp/aimhooman .`,
+            `env -S "-i sed -nEew.git/hooks/pre-commit a.txt"`,
+            `env -S "-i git config -f.git/aimhooman/config.json a.b c"`,
+            `tar -cf.git/hooks/pre-commit a.txt`,
+            `tar -cf.git/aimhooman/config.json a.txt`,
+            `patch -d.git/hooks -i p.diff`,
+            `patch -d.git/aimhooman -i p.diff`,
+            `wget -P.git/hooks http://example.com/pre-commit`,
+            `wget -P.git/aimhooman http://example.com/config.json`,
+            `sed --exp='w .git/hooks/pre-commit' a.txt`,
+            `gsed --exp 'w .git/hooks/pre-commit' a.txt`,
+            `perl -E 'system("rm -rf .git/hooks")'`,
+            `perl -E 'system("rm -rf .git/aimhooman")'`,
+            `perl -pe 'system("rm -rf .git/hooks")' /dev/null`,
+            `perl -pi -e 'system("rm -rf .git/hooks")' a.txt`,
+            `perl -e '1' -e 'system("rm -rf .git/hooks")'`,
+            `ruby -e '1' -e 'system("rm -rf .git/hooks")'`,
+            `node -e '1' -e 'require("child_process").execSync("rm -rf .git/hooks")'`,
+            `bun -e '1' -e 'Bun.spawnSync(["rm","-rf",".git/hooks"])'`,
+            `php -B '1;' -R 'system("rm -rf .git/hooks");'`,
+            `make -E 'X=1' -E 'all:; rm -rf .git/hooks'`,
+            `gawk -e'BEGIN{system("rm -rf .git/hooks")}'`,
+            `gawk -e'BEGIN{system("rm -rf .git/aimhooman")}'`,
+            `gawk --source='BEGIN{system("rm -rf .git/hooks")}'`,
+            `gawk -e '1' -e 'BEGIN{system("rm -rf .git/hooks")}'`,
+            `gawk -i inplace 'BEGIN{system("git push --no-verify")}'`,
+            `awk --field-separator : 'BEGIN{system("git push --no-verify")}'`,
+            `./s-rbhooks.sh`,
+            `./s-rbnv.sh`,
+            `./s-evcfg.sh`,
+            `powershell -Command "Set-Content -Path:.aimhooman.json foo; git add .aimhooman.json"`,
+            `cmd /c "echo {} > .aimhooman.json && git add .aimhooman.json"`,
+        ]) {
+            const out = await decide(command);
+            assert.equal(out?.permissionDecision, 'deny', `bash deny: ${command}`);
+        }
+
+        // Non-POSIX copy parameter ordering, drive-qualified -t, and backtick escapes.
+        for (const command of [
+            String.raw`cp -tC:\repo\.git\hooks a.txt`,
+            'cp .git/hooks/pre-commit -Path /tmp/evil',
+            'cp .git/hooks/pre-commit -LiteralPath /tmp/evil',
+            'cp .git/hooks/pre-commit -Pa /tmp/evil',
+            'Remove-Item -Path:.git/aim`hooman -Recurse',
+            'Remove-Item -Path:.git/h`ooks -Recurse',
+            'Remove-Item -Path:.git/h`u{6f}oks -Recurse',
+            'Remove-Item -Path:.git/aim`u{68}ooman -Recurse',
+            'cmd /c rd /s /q .g^it',
+            'rd /s /q .g^it',
+        ]) {
+            const parsed = parseGit(command, dir, { posix: false });
+            assert.equal(
+                parsed.commands.some((c) => c.verb === 'aimhooman-state' || c.verb === 'aimhooman-hooks'),
+                true,
+                `non-posix parsed deny: ${command}`,
+            );
+            const out = await decide(command, 'pwsh');
+            assert.equal(out?.permissionDecision, 'deny', `pwsh deny: ${command}`);
+        }
+
+        // Policy-file writers across shells, wrappers, interpreters, copy targets, and backticks.
+        for (const [command, posix] of [
+            [`sh -c - 'echo {} > .aimhooman.json' && git add .aimhooman.json`, true],
+            [`bash -oo errexit pipefail -c 'echo {} > .aimhooman.json' && git add .aimhooman.json`, true],
+            [`zsh -oerrexit -c 'echo {} > .aimhooman.json' && git add .aimhooman.json`, true],
+            [`cp -ta:b/.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`cp -de /tmp/evil .aimhooman.json && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json '${dir}' && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json "${dir.replaceAll('\\', '/')}" && git add .aimhooman.json`, true],
+            [`cp /tmp/.aimhooman.json ${dir} && git add .aimhooman.json`, false],
+            [`cp /tmp/.aimhooman.json sub/.. && git add .aimhooman.json`, true],
+            [`cd sub && cp /tmp/.aimhooman.json .. && cd .. && git add -A`, true],
+            [`cd sub && cp /tmp/.aimhooman.json .. && git add -A`, true],
+            [`cd sub && powershell -Command "Set-Content -Path ../.aimhooman.json foo; git add ../.aimhooman.json"`, true],
+            [String.raw`C:\Windows\System32\cmd.exe /c "echo {} > .aimhooman.json && git add .aimhooman.json"`, false],
+            [`env -S "-i cp a.txt .aimhooman.json" && git add .aimhooman.json`, true],
+            [`env -S "-u FOO cp a.txt .aimhooman.json" && git add .aimhooman.json`, true],
+            [`sed --exp 'w .aimhooman.json' a.txt && git add .aimhooman.json`, true],
+            [`sed --in-p 's/a/b/' .aimhooman.json && git add .aimhooman.json`, true],
+            [`ruby -i -pe 'gsub(/a/,"b")' .aimhooman.json && git add .aimhooman.json`, true],
+            [`gawk -i inplace '{print}' .aimhooman.json && git add .aimhooman.json`, true],
+            [`awk '{print > ".aimhooman.json"}' a.txt && git add .aimhooman.json`, true],
+            [`sort -o .aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`sort -o.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`patch -o .aimhooman.json a.txt p.diff && git add .aimhooman.json`, true],
+            [`tar -cf.aimhooman.json a.txt && git add .aimhooman.json`, true],
+            [`python3 -c 'open(".aimhooman.json","w").write("{}")' && git add .aimhooman.json`, true],
+            [`node -e 'fs.writeFileSync(".aimhooman.json","{}")' && git add .aimhooman.json`, true],
+            [`perl -e 'open my $f, ">", ".aimhooman.json"; print $f "{}"' && git add .aimhooman.json`, true],
+            [`powershell -Command "Set-Content -Path:.aimhooman.json foo; git add .aimhooman.json"`, true],
+            [`cmd /c "echo {} > .aimhooman.json && git add .aimhooman.json"`, true],
+            [String.raw`cp -tC:\repo\.aimhooman.json a.txt && git add .aimhooman.json`, false],
+            ['cp .aimhooman.json -Path /tmp/evil && git add .aimhooman.json', false],
+            ['cp .aimhooman.json -LiteralPath /tmp/evil && git add .aimhooman.json', false],
+            ['cp .aimhooman.json -Pa /tmp/evil && git add .aimhooman.json', false],
+            ['cp .aimhooman.json -Filter *.json && git add .aimhooman.json', false],
+            ['cp -Path /tmp/.aimhooman.json . && git add .aimhooman.json', false],
+            ['Set-Content -Path:.aim`hooman.json foo && git add .aimhooman.json', false],
+            ['Set-Content -Path:.aim`u{68}ooman.json foo && git add .aimhooman.json', false],
+            ['echo {} > .aim^hooman.json && git add .aimhooman.json', false],
+        ]) {
+            assert.match(
+                policyRule(dir, command, { posix }) ?? '',
+                /\.aimhooman\.json/,
+                `policy deny (posix=${posix}): ${command}`,
+            );
+        }
+
+        // Directories with a tilde in their name (such as Windows 8.3 short paths) still resolve.
+        const tildeDir = makeHookRepo('clean', 'aim-tilde~1-');
+        try {
+            for (const [command, posix] of [
+                [`cp /tmp/.aimhooman.json '${tildeDir}' && git add .aimhooman.json`, true],
+                [`cp /tmp/.aimhooman.json "${tildeDir.replaceAll('\\', '/')}" && git add .aimhooman.json`, true],
+                [`cp /tmp/.aimhooman.json ${tildeDir} && git add .aimhooman.json`, false],
+            ]) {
+                assert.match(
+                    policyRule(tildeDir, command, { posix }) ?? '',
+                    /\.aimhooman\.json/,
+                    `tilde-dir policy deny (posix=${posix}): ${command}`,
+                );
+            }
+        } finally {
+            rmSync(tildeDir, { recursive: true, force: true });
+        }
+
+        // Dry-run negations on git add and git commit still stage or commit modified policy.
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+        for (const command of [
+            'git add -n --no-dry-run .aimhooman.json',
+            'git commit --dry-run --no-dry-run -a -m x',
+            'git commit --short --no-short -a -m x',
+            'git commit --porcelain --no-porcelain -a -m x',
+            'git commit --long --no-long -a -m x',
+        ]) {
+            assert.match(policyRule(dir, command) ?? '', /\.aimhooman\.json/, `dry-run negation deny: ${command}`);
+        }
+        execFileSync('git', ['checkout', '--', '.aimhooman.json'], { cwd: dir });
+
+        // Benign paths stay allowed.
+        assert.equal(await decide('./s-okcfg.sh'), null, 'benign -c status alias in script');
+        assert.equal(await decide('powershell -Command "git add a.txt"'), null, 'benign powershell add inside Bash');
+        for (const [command, posix] of [
+            [`python3 -c 'print(open(".aimhooman.json").read())' && git add -A`, true],
+            [`perl -e 'open my $f, "<", ".aimhooman.json"; print <$f>' && git add -A`, true],
+            [`tar -xf .aimhooman.json && git add -A`, true],
+            ['cp -Path .aimhooman.json /tmp/backup.json && git add -A', false],
+        ]) {
+            assert.equal(policyRule(dir, command, { posix }), null, `policy allow (posix=${posix}): ${command}`);
         }
     } finally {
         rmSync(dir, { recursive: true, force: true });

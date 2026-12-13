@@ -630,7 +630,10 @@ function cmdPushcheck(args) {
         if (/^0+$/.test(localOid)) continue;
         updates.push({ oldObjectId: remoteOid, newObjectId: localOid, ref: remoteRef, source: localRef });
     }
-    if (!updates.length) return 0;
+    if (!updates.length) {
+        const repo = tryRepo();
+        return repo && dispatchHooksChanged(repo, 'clean') ? 20 : 0;
+    }
     const repo = tryRepo();
     if (!repo) {
         // Same bare carve-out as refcheck: a global dispatcher must stay

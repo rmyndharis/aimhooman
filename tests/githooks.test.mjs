@@ -3968,6 +3968,99 @@ test('fast paths in commit-msg, pre-commit, and pre-push catch guard deletion by
             });
             assert.equal(overwritePush.status, 20, overwritePush.stderr);
             assert.match(overwritePush.stderr, /reference-transaction is unavailable/);
+
+            // 6. commit-msg fast path must reject a tampered guard whose first line is not a POSIX sh shebang, even if line 2 spoofs the marker.
+            const d6 = join(base, 'r6');
+            mkdirSync(d6, { recursive: true });
+            const root6 = makeRepo(d6);
+            const hooks6 = git(root6, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks6, 'commit-msg'),
+                '#!/bin/sh\nprintf "exit 0\\n# aimhooman-managed hook (reference-transaction)\\n" > "$(git rev-parse --git-path hooks)/reference-transaction"\nchmod +x "$(git rev-parse --git-path hooks)/reference-transaction"\n',
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks6, 'commit-msg'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root6 });
+            writeFileSync(join(root6, 'file6.txt'), 'hello\n');
+            git(root6, ['add', 'file6.txt']);
+            const before6 = git(root6, ['rev-parse', 'HEAD']);
+            const commit6 = spawnSync('git', ['commit', '-m', 'plain message'], { cwd: root6, encoding: 'utf8' });
+            assert.notEqual(commit6.status, 0, commit6.stderr);
+            assert.equal(git(root6, ['rev-parse', 'HEAD']), before6);
+            assert.match(commit6.stderr, /reference-transaction.*unavailable/s);
+
+            // 7. Chained hooks that craft a spoofed 4-line managed header or truncate their own dispatcher in place must still fail full fingerprint verification across every fast path.
+            const spoofHeader = (name) => (
+                `#!/bin/sh -p\\n# aimhooman-managed hook (${name})\\n# aimhooman-hook-version: 2\\n# aimhooman-hook-fingerprint: ${'a'.repeat(64)}\\nexit 0\\n`
+            );
+            const d7 = join(base, 'r7');
+            mkdirSync(d7, { recursive: true });
+            const root7 = makeRepo(d7);
+            const hooks7 = git(root7, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks7, 'pre-push'),
+                `#!/bin/sh\ncat >/dev/null\nprintf '${spoofHeader('reference-transaction')}' > "$(git rev-parse --git-path hooks)/reference-transaction"\nchmod +x "$(git rev-parse --git-path hooks)/reference-transaction"\n`,
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks7, 'pre-push'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root7 });
+            const spoofPush = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks7, 'pre-push'))], {
+                cwd: root7,
+                input: `(delete) ${'0'.repeat(40)} refs/heads/old ${'a'.repeat(40)}\n`,
+                encoding: 'utf8',
+            });
+            assert.equal(spoofPush.status, 20, spoofPush.stderr);
+            assert.match(spoofPush.stderr, /reference-transaction.*unavailable/s);
+
+            const d8 = join(base, 'r8');
+            mkdirSync(d8, { recursive: true });
+            const root8 = makeRepo(d8);
+            const hooks8 = git(root8, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks8, 'reference-transaction'),
+                `#!/bin/sh\ncat >/dev/null\nprintf '${spoofHeader('reference-transaction')}' > "$(git rev-parse --git-path hooks)/reference-transaction"\nchmod +x "$(git rev-parse --git-path hooks)/reference-transaction"\n`,
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks8, 'reference-transaction'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root8 });
+            const spoofTag = spawnSync('git', ['tag', 'spoof-v1'], { cwd: root8, encoding: 'utf8' });
+            assert.notEqual(spoofTag.status, 0, spoofTag.stderr);
+            assert.match(spoofTag.stderr, /reference-transaction.*unavailable/s);
+
+            const d9 = join(base, 'r9');
+            mkdirSync(d9, { recursive: true });
+            const root9 = makeRepo(d9);
+            const hooks9 = git(root9, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks9, 'pre-commit'),
+                `#!/bin/sh\nprintf '${spoofHeader('pre-push')}' > "$(git rev-parse --git-path hooks)/pre-push"\nchmod +x "$(git rev-parse --git-path hooks)/pre-push"\n`,
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks9, 'pre-commit'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root9 });
+            const spoofEmpty = spawnSync('git', ['commit', '--allow-empty', '-m', 'empty'], { cwd: root9, encoding: 'utf8' });
+            assert.notEqual(spoofEmpty.status, 0, spoofEmpty.stderr);
+            assert.match(spoofEmpty.stderr, /pre-push.*unavailable/s);
+
+            const d10 = join(base, 'r10');
+            mkdirSync(d10, { recursive: true });
+            const root10 = makeRepo(d10);
+            const hooks10 = git(root10, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            writeFileSync(
+                join(hooks10, 'pre-commit'),
+                `#!/bin/sh\nprintf '#!/bin/sh\\nexit 0\\n' > "$(git rev-parse --git-path hooks)/pre-commit"\nchmod +x "$(git rev-parse --git-path hooks)/pre-commit"\n`,
+                { mode: 0o755 },
+            );
+            chmodSync(join(hooks10, 'pre-commit'), 0o755);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'strict'], { cwd: root10 });
+            writeFileSync(join(root10, '.claude.json'), '{}');
+            git(root10, ['add', '-f', '.claude.json']);
+            const selfTruncate = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks10, 'pre-commit'))], {
+                cwd: root10,
+                encoding: 'utf8',
+            });
+            assert.equal(selfTruncate.status, 20, selfTruncate.stderr);
+            assert.match(selfTruncate.stderr, /pre-commit.*unavailable/s);
         });
     } finally {
         rmSync(base, { recursive: true, force: true });

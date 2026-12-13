@@ -24,6 +24,7 @@ import {
     gitCommandMayBypassRefGuard,
     gitConfigHookRisk,
     gitConfigMayMutate,
+    gitConfigStateRisk,
     gitIndexMutationRisk,
     gitReadOnlyRefCommand,
     gitRunPayload,
@@ -267,6 +268,9 @@ function hookPreToolUse(input) {
         return policyVerdict.reason;
     };
     const hookTamperReason = () => {
+        if (parsed.commands.some((candidate) => candidate.verb === 'aimhooman-state')) {
+            return 'aimhooman keeps its profile, overrides and refused commits in .git/aimhooman; a command may read them, not change them. Ask the user to make that change.';
+        }
         if (parsed.commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
             return 'aimhooman enforces policy through Git hooks and Git config; a command may read them, not remove or redirect them. Ask the user to make that change.';
         }
@@ -833,8 +837,8 @@ function classifyExecutor(value) {
 
 function executorTargetSyntaxUncertain(executorName, value, parsed) {
     if (!nonPosixExecutor(executorName)) return false;
-    const directoryCommand = shellUnits(String(value || '')).some((unit) => {
-        let tokens = unwrapShellControl(shellWords(unit.text.trim())).tokens;
+    const directoryCommand = shellUnits(String(value || ''), { escape: false }).some((unit) => {
+        let tokens = unwrapShellControl(shellWords(unit.text.trim(), Infinity, { escape: false })).tokens;
         while (['builtin', 'command'].includes(shellExecutable(tokens[0]))) tokens = tokens.slice(1);
         return ['cd', 'popd', 'pushd', 'set-location', 'pop-location', 'push-location']
             .includes(shellExecutable(tokens[0]));
@@ -887,23 +891,37 @@ function unknownExecutorShape(input, executorName) {
 // hooks, or loosen aimhooman's policy, or null. The file is read here, one
 // level deep: what the script runs in turn is not followed.
 const SCRIPT_BYTES = 256 * 1024;
-function scriptThatBypasses(commands) {
+function scriptThatBypasses(commands, depth = 0) {
     for (const script of commands.filter((candidate) => candidate.verb === 'script')) {
         for (const text of scriptTexts(script)) {
-            if (parseGit(text, script.cwd).commands.some((candidate) => (
+            const parsed = parseGit(text, script.cwd);
+            const effective = parsed.commands.some((candidate) => candidate.verb === 'unknown')
+                ? resolveGitAliases(parsed, { resolvePrefixed: true })
+                : parsed;
+            if (effective.commands.some((candidate) => (
                 candidate.noVerify || candidate.bypassHooks || candidate.hooksPathOverride
                 || candidate.verb === 'aimhooman-state'
                 || (candidate.verb === 'aimhooman' && adminRefusal(candidate, true))
             ))) return script.label;
+            if (depth < 1 && scriptThatBypasses(effective.commands, depth + 1)) {
+                return script.label;
+            }
         }
     }
     return null;
 }
 
-function scriptThatTampersHooks(commands) {
+function scriptThatTampersHooks(commands, depth = 0) {
     for (const script of commands.filter((candidate) => candidate.verb === 'script')) {
         for (const text of scriptTexts(script)) {
-            if (parseGit(text, script.cwd).commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
+            const parsed = parseGit(text, script.cwd);
+            const effective = parsed.commands.some((candidate) => candidate.verb === 'unknown')
+                ? resolveGitAliases(parsed, { resolvePrefixed: true })
+                : parsed;
+            if (effective.commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
+                return script.label;
+            }
+            if (depth < 1 && scriptThatTampersHooks(effective.commands, depth + 1)) {
                 return script.label;
             }
         }
@@ -999,7 +1017,7 @@ function configuredPushReceiver(repo) {
     }
 }
 
-function resolveGitAliases(parsed) {
+function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) {
     const commands = [];
     const aliasAddPaths = [];
     let aliasPolicyTransitionRisk = false;
@@ -1012,17 +1030,22 @@ function resolveGitAliases(parsed) {
     let aliasHooksRisk = false;
     for (const candidate of parsed.commands) {
         let resolved = candidate;
+        let harvested = null;
         if (candidate.verb === 'unknown') {
-            if (
-                candidate.prefixRisk
+            const hasPrefixHazard = candidate.prefixRisk
                 || candidate.policyTransitionRisk
                 || candidate.aliasResolutionRisk
                 || candidate.bypassHooks
-                || candidate.environmentRisk?.length
-            ) {
+                || candidate.environmentRisk?.length;
+            if (resolvePrefixed && !candidate.aliasResolutionRisk && !candidate.inlineAliasRisk) {
+                resolved = resolveAliasCandidate(candidate, depth);
+            } else if (hasPrefixHazard) {
                 resolved = candidate;
+                if (!candidate.aliasResolutionRisk && !candidate.inlineAliasRisk) {
+                    harvested = resolveAliasCandidate(candidate, depth);
+                }
             } else {
-                resolved = resolveAliasCandidate(candidate);
+                resolved = resolveAliasCandidate(candidate, depth);
             }
         }
         if (!resolved) continue;
@@ -1036,6 +1059,9 @@ function resolveGitAliases(parsed) {
             prefixRisk: Boolean(resolved.prefixRisk || aliasPrefixRisk),
         } : resolved;
         commands.push(effective);
+        for (const extra of effective.shellCommands || harvested?.shellCommands || []) {
+            commands.push(extra);
+        }
         if (effective.verb === 'add') aliasAddPaths.push(...effective.addPaths);
         // The same narrowing the parser applies. Without it every commit-like
         // candidate is re-stamped here after parseGit has run, and the veto
@@ -1047,21 +1073,30 @@ function resolveGitAliases(parsed) {
             || effective.indexMutationRisk
             || gitIndexMutationRisk(effective.verb, effective.args);
         aliasPrefixRisk ||= effective.verb === 'unknown' || effective.prefixMutationRisk;
-        const configRisk = effective.verb === 'config' && effective.prefixMutationRisk
+        const configSource = effective.verb === 'config' && effective.prefixMutationRisk
+            ? effective
+            : harvested?.verb === 'config' && harvested.prefixMutationRisk
+                ? harvested
+                : null;
+        const configRisk = configSource
             ? gitConfigHookRisk(
-                effective.args || [],
-                ['git', 'config', ...(effective.args || [])],
-                effective.aliasExpansion || '',
-                effective.cwd,
+                configSource.args || [],
+                ['git', 'config', ...(configSource.args || [])],
+                configSource.aliasExpansion || '',
+                configSource.cwd,
             )
             : null;
+        const tampersHooks = Boolean(effective.tampersHooks || harvested?.tampersHooks);
         const touchesHooks = Boolean(configRisk?.touches)
-            || Boolean(effective.tampersHooks)
+            || tampersHooks
             || (Boolean(effective.prefixMutationRisk)
                 && commandMayTouchHooks(effective.args || [], effective.aliasExpansion || '', effective.cwd));
         aliasHooksRisk ||= touchesHooks;
-        if (configRisk?.tampers || effective.tampersHooks) {
+        if (configRisk?.tampers || tampersHooks) {
             commands.push({ verb: 'aimhooman-hooks', cwd: effective.cwd });
+        }
+        if (configSource && gitConfigStateRisk(configSource.args || [], configSource.cwd)) {
+            commands.push({ verb: 'aimhooman-state', cwd: configSource.cwd });
         }
     }
     const commitCommands = commands.filter((candidate) => (
@@ -1092,10 +1127,35 @@ function resolveGitAliases(parsed) {
     };
 }
 
-function resolveAliasCandidate(candidate) {
+function resolveAliasCandidate(candidate, aliasDepth = 0) {
     let subcommand = candidate.subcommand;
     let args = [...candidate.args];
     const seen = new Set();
+    const quoteWord = (word) => `'${String(word).replace(/'/g, "'\\''")}'`;
+    const harvestExpansion = (text) => {
+        const rawShell = parseGit(text, candidate.cwd);
+        const shellParsed = aliasDepth < 4 && rawShell.commands.some((command) => command.verb === 'unknown')
+            ? resolveGitAliases(rawShell, { resolvePrefixed: true, depth: aliasDepth + 1 })
+            : rawShell;
+        const shellCommits = shellParsed.commands.filter((command) => (
+            command.verb === 'commit' || command.verb === 'unknown'
+        ));
+        return {
+            shellParsed,
+            shellCommits,
+            risks: {
+                noVerify: Boolean(candidate.noVerify || shellParsed.noVerify || shellParsed.commands.some((command) => command.noVerify)),
+                bypassHooks: Boolean(candidate.bypassHooks || shellParsed.bypassHooks || shellParsed.commands.some((command) => command.bypassHooks)),
+                hooksPathOverride: Boolean(candidate.hooksPathOverride || shellParsed.commands.some((command) => command.hooksPathOverride)),
+                tampersHooks: shellParsed.commands.some((command) => command.verb === 'aimhooman-hooks'),
+                shellCommands: shellParsed.commands.filter((command) => (
+                    command.verb === 'aimhooman-state'
+                    || command.verb === 'aimhooman'
+                    || command.verb === 'script'
+                )),
+            },
+        };
+    };
     for (let depth = 0; depth < 8; depth++) {
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(subcommand) || seen.has(subcommand)) {
             return { ...candidate, subcommand, aliasCycle: seen.has(subcommand) };
@@ -1104,25 +1164,20 @@ function resolveAliasCandidate(candidate) {
         const alias = readGitAlias(candidate.cwd, subcommand);
         if (alias === null) return { ...candidate, subcommand };
         if (alias.trimStart().startsWith('!')) {
-            const shellParsed = parseGit(alias.trimStart().slice(1), candidate.cwd);
-            const shellCommits = shellParsed.commands.filter((command) => (
-                command.verb === 'commit' || command.verb === 'unknown'
-            ));
+            const { shellCommits, risks } = harvestExpansion(alias.trimStart().slice(1));
             return {
                 ...candidate,
                 subcommand,
                 alias: candidate.subcommand,
                 aliasExpansion: alias,
                 aliasShell: true,
-                noVerify: shellParsed.noVerify,
-                bypassHooks: shellParsed.bypassHooks,
+                ...risks,
                 futureIndex: shellCommits.some((command) => command.futureIndex),
                 targetUncertain: candidate.targetUncertain
                     || shellCommits.some((command) => command.targetUncertain),
                 pathDialectUncertain: candidate.pathDialectUncertain
                     || shellCommits.some((command) => command.pathDialectUncertain),
                 prefixRisk: true,
-                tampersHooks: shellParsed.commands.some((command) => command.verb === 'aimhooman-hooks'),
                 policyTransitionRisk: shellCommits.some((command) => (
                     command.policyTransitionRisk
                 )),
@@ -1130,8 +1185,12 @@ function resolveAliasCandidate(candidate) {
             };
         }
         const words = shellWords(alias);
-        if (!words.length || words[0].startsWith('-')) {
+        if (!words.length) {
             return { ...candidate, subcommand };
+        }
+        if (words[0].startsWith('-')) {
+            const { risks } = harvestExpansion(['git', ...words, ...args].map(quoteWord).join(' '));
+            return { ...candidate, subcommand, ...risks };
         }
         const verb = words[0];
         args = [...words.slice(1), ...args];
@@ -1161,7 +1220,10 @@ function resolveAliasCandidate(candidate) {
         // Git would run part of the expansion through a shell this check never
         // reads, so it stays unresolved, as an expansion that starts with an
         // option does.
-        if (gitRunPayload(verb, args) !== null) return { ...candidate, subcommand };
+        if (gitRunPayload(verb, args) !== null) {
+            const { risks } = harvestExpansion(['git', verb, ...args].map(quoteWord).join(' '));
+            return { ...candidate, subcommand, ...risks };
+        }
         if (SAFE_NON_COMMIT_GIT.has(verb)) {
             const indexMutationRisk = gitIndexMutationRisk(verb, args);
             const prefixMutationRisk = verb === 'init'
