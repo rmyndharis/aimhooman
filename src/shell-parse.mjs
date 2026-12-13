@@ -1971,7 +1971,11 @@ const PATTERN_VALUE_OPTIONS = new Set([
     '-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex',
     '--exclude', '--exclude-dir', '--exclude-from', '--include', '--ignore',
 ]);
-const PATH_DESTROYERS = new Set(['mv', 'rm', 'rmdir', 'shred', 'unlink']);
+const PATH_DESTROYERS = new Set([
+    'mv', 'rm', 'rmdir', 'shred', 'unlink',
+    'del', 'erase', 'move', 'rd', 'ren', 'rename',
+    'remove-item', 'move-item', 'rename-item', 'ri', 'mi', 'rni',
+]);
 
 // Whether a command writes to the hooks or the config in a spelling the literal
 // check misses: a glob that matches them (.git/[h]ooks, .git/*), the .git
@@ -3582,8 +3586,14 @@ const BUN_BOOLEAN_OPTIONS = new Set([
     '--smol', '--watch', '--hot', '--silent', '--no-install',
     '--prefer-offline', '--prefer-latest', '--no-clear-screen',
     '--expose-gc', '--no-macros', '--no-deprecation', '--zero-fill-buffers',
-    '--inspect', '--inspect-brk', '--inspect-wait',
+    '--inspect', '--inspect-brk', '--inspect-wait', '--frozen-lockfile',
 ]);
+const BUN_VALUE_OPTIONS = new Set([
+    '-c', '--config', '--cwd', '--env-file', '--preload', '--require',
+    '--import', '--loader', '--define', '--port', '--conditions',
+    '--main-fields', '--extension-order', '--tsconfig-override',
+]);
+const BUN_OPAQUE_SUBCOMMANDS = new Set(['eval', 'repl', 'x', 'exec', 'run']);
 const RUBY_BOOLEAN_LONG_OPTIONS = new Set([
     '--debug', '--verbose', '--version', '--help', '--copyright',
     '--jit', '--yjit', '--rjit', '--mjit', '--prism',
@@ -4136,14 +4146,26 @@ function inspectRuntimeInvocation(words, executable) {
                         break;
                     }
                     if (!'bvh'.includes(ch)) {
-                        if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                        const next = words[i + 1];
+                        if (j === word.length - 1 && next && !next.startsWith('-')
+                            && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
+                            && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
+                            i += 1;
+                        }
                         break;
                     }
                 }
                 continue;
             }
             if (word.includes('=') || BUN_BOOLEAN_OPTIONS.has(word)) continue;
-            if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+            const next = words[i + 1];
+            if (BUN_VALUE_OPTIONS.has(word)) {
+                if (next) i += 1;
+            } else if (next && !next.startsWith('-')
+                && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
+                && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
+                i += 1;
+            }
         }
         return { opaque: false, eval: null, delegated: null };
     }
@@ -4264,7 +4286,7 @@ function inspectRuntimeInvocation(words, executable) {
                     continue;
                 }
                 if (word.includes('=') || PHP_BOOLEAN_LONG_OPTIONS.has(word)) continue;
-                if (words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                if (words[i + 1] && !words[i + 1].startsWith('-') && !isPhpStdinFile(words[i + 1])) i += 1;
                 continue;
             }
             for (let j = 1; j < word.length; j += 1) {
@@ -4299,7 +4321,10 @@ function inspectRuntimeInvocation(words, executable) {
                     break;
                 }
                 if (!'nehilmHsvwqC'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
+                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
+                        && !isPhpStdinFile(words[i + 1])) {
+                        i += 1;
+                    }
                     break;
                 }
             }
@@ -4547,9 +4572,20 @@ function inspectRuntimeInvocation(words, executable) {
     if (executable === 'npm') {
         const global = scanWrapperArgs(words.slice(1), {
             rejectFlags: new Set(['-c', '--call']),
-            boolFlags: new Set(['-s', '--silent', '-q', '--quiet', '--workspaces', '--include-workspace-root']),
-            boolShortChars: 'sq',
-            valueFlags: new Set(['--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry', '--userconfig', '--cache']),
+            boolFlags: new Set([
+                '-s', '--silent', '-q', '--quiet', '-d', '-dd', '-ddd', '--verbose',
+                '--workspaces', '--ws', '--include-workspace-root', '--if-present',
+                '--ignore-scripts', '--prefer-offline', '--prefer-online', '--offline',
+                '--json', '--long', '--parseable', '--dry-run', '--legacy-peer-deps',
+                '--force', '--global', '-g', '--production', '--prod', '--fund',
+                '--audit', '--progress', '--color', '--unicode', '--timing',
+                '--foreground-scripts', '--engine-strict', '--yes', '-y',
+            ]),
+            boolShortChars: 'sqdyg',
+            valueFlags: new Set([
+                '--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry',
+                '--userconfig', '--cache', '--omit', '--include', '--location', '--tag',
+            ]),
             allowNoPrefix: true,
         });
         if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
@@ -4567,11 +4603,21 @@ function inspectRuntimeInvocation(words, executable) {
     if (executable === 'pnpm') {
         const global = scanWrapperArgs(words.slice(1), {
             boolFlags: new Set([
-                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent',
-                '--stream', '--parallel', '--aggregate-output',
+                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent', '--verbose',
+                '--stream', '--parallel', '--aggregate-output', '--frozen-lockfile',
+                '--ignore-scripts', '--offline', '--prefer-offline', '--if-present',
+                '--color', '--json', '--long', '--parseable', '--prod', '-P', '--dev', '-D',
+                '--optional', '--force', '--lockfile-only', '--fix-lockfile',
+                '--shamefully-hoist', '--strict-peer-dependencies', '--use-stderr',
+                '--report-summary',
             ]),
-            boolShortChars: 'rws',
-            valueFlags: new Set(['-C', '--dir', '-F', '--filter']),
+            boolShortChars: 'rwsPD',
+            valueFlags: new Set([
+                '-C', '--dir', '-F', '--filter', '--filter-prod',
+                '--workspace-concurrency', '--test-pattern',
+                '--changed-files-ignore-pattern', '--store-dir',
+                '--virtual-store-dir', '--reporter', '--loglevel', '--config',
+            ]),
             allowNoPrefix: true,
         });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
@@ -4598,9 +4644,20 @@ function inspectRuntimeInvocation(words, executable) {
     }
     if (executable === 'yarn') {
         const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set(['-s', '--silent', '--verbose']),
+            boolFlags: new Set([
+                '-s', '--silent', '--verbose', '--frozen-lockfile', '--immutable',
+                '--immutable-cache', '--check-cache', '--offline', '--prefer-offline',
+                '--non-interactive', '--ignore-scripts', '--ignore-engines',
+                '--ignore-platform', '--ignore-optional', '--check-files', '--flat',
+                '--force', '--har', '--json', '--production', '--prod',
+                '--pure-lockfile', '--emoji', '--enable-pnp', '--disable-pnp',
+                '--inline-builds',
+            ]),
             boolShortChars: 's',
-            valueFlags: new Set(['--cwd']),
+            valueFlags: new Set([
+                '--cwd', '--mode', '--modules-folder', '--cache-folder',
+                '--network-timeout', '--network-concurrency', '--registry',
+            ]),
             allowNoPrefix: true,
         });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
@@ -4618,7 +4675,21 @@ function inspectRuntimeInvocation(words, executable) {
         return { opaque: false, eval: null, delegated: null };
     }
     if (executable === 'uv') {
-        const global = scanWrapperArgs(words.slice(1), { ...RUNNER_GLOBAL_SPEC, allowNoPrefix: true });
+        const global = scanWrapperArgs(words.slice(1), {
+            boolFlags: new Set([
+                ...RUNNER_GLOBAL_SPEC.boolFlags,
+                '--preview', '--isolated', '--native-tls', '--managed-python',
+                '--system', '--refresh', '--all-extras', '--all-groups', '--all-packages',
+            ]),
+            boolShortChars: RUNNER_GLOBAL_SPEC.boolShortChars,
+            valueFlags: new Set([
+                ...RUNNER_GLOBAL_SPEC.valueFlags,
+                '--cache-dir', '--config-file', '--allow-insecure-host',
+                '--index-url', '--default-index', '--extra-index-url',
+                '--python-preference', '--link-mode',
+            ]),
+            allowNoPrefix: true,
+        });
         if (global.opaque) return { opaque: true, eval: null, delegated: null };
         const sub = global.rest[0];
         const runArgs = sub === 'run'

@@ -5167,6 +5167,17 @@ test('standalone commands that remove or redirect Git hooks are refused while re
             ]) {
                 assert.equal(parseGit(command).prefixHooksRisk, true, command);
             }
+            for (const command of [
+                'Remove-Item -Recurse -Force .git',
+                'Move-Item .git .git.bak',
+                'Rename-Item .git .git.bak',
+                'rd /s /q .git',
+                'move .git .git.bak',
+                'ren .git .git.bak',
+            ]) {
+                const out = await invokePreToolUse(dir, { tool_name: 'PowerShell', tool_input: { command } });
+                assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -5259,7 +5270,14 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
         `PHPRC=/tmp php script.php | head`,
         `PHP_INI_SCAN_DIR=/tmp php script.php | head`,
         `php -- foo | head`,
+        `php --unknown-flag php://stdin | head`,
         `bun -e 'console.log(1)' | head`,
+        `bun --frozen-lockfile eval 'console.log(1)' | head`,
+        `bun --frozen-lockfile repl | head`,
+        `bun --frozen-lockfile sh -c 'echo 1' | head`,
+        `bun --frozen-lockfile 'data:text/javascript,1' | head`,
+        `bun -q eval 'console.log(1)' | head`,
+        `bun --cwd apps/web sh -c 'echo 1' | head`,
         `bun -c bunfig.toml -e 'console.log(1)' | head`,
         `bun --define FOO=1 -p '1+1' | head`,
         `bun -r 'data:text/javascript,console.log(1)' script.ts | head`,
@@ -5518,7 +5536,14 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'npx jest | tail',
             'npx -y tsc --noEmit | head',
             'npm exec -- jest | tail',
+            'npm --if-present run test | tail',
+            'npm --ignore-scripts ci | tail',
+            'npm --offline test | tail',
+            'npm --ws test | tail',
             'pnpm exec vitest run | tail',
+            'pnpm --frozen-lockfile install | tail',
+            'pnpm --ignore-scripts install | tail',
+            'pnpm --workspace-concurrency 4 -r test | tail',
             'pnpm test | tail',
             'pnpm build | tail',
             'pnpm start | tail',
@@ -5526,7 +5551,13 @@ test('interpreter eval flags in pipelines are treated as opaque commit-hiding un
             'pnpm vitest run | tail',
             'pnpm with 10 test | tail',
             'yarn exec jest | tail',
+            'yarn --frozen-lockfile install | tail',
+            'yarn --immutable install | tail',
+            'yarn --non-interactive install | tail',
             'yarn node --test | tail',
+            'uv --preview run pytest | tail',
+            'uv --isolated run pytest | tail',
+            'uv --native-tls sync | tail',
             'uv run pytest | tail',
             'uv run pytest -m unit | tail',
             'uv run --with requests pytest | tail',
