@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.2] - 2026-12-14
 
 ### Security
 
@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fast paths in `commit-msg`, `pre-commit`, `pre-push`, and `reference-transaction` now verify that every managed hook is a regular executable file carrying the managed header before skipping a Node spawn, and `pre-push` is included in the required-hooks check.
 - Standalone commands and Git aliases or scripts that delete, overwrite, or redirect `.git/hooks`, `.git/config`, or global Git config (including `git config core.hooksPath`, `git config --edit`, and protected section removals) are refused by `PreToolUse` on every profile.
 - Strict-profile pipeline filtering no longer treats inline runtime eval flags, stdin execution, delegation wrappers (`npx`, `npm exec`, `pnpm`, `yarn`, `bun`, `uv run`, `bundle exec`, Python `cProfile`/`profile`/`trace`/`pdb`/`runpy`), or code-executing runtime environment variables as benign sources.
+- Agent-side guards now inspect PowerShell and `cmd` spellings (backtick and caret escapes, `-EncodedCommand`), additional `bun`/`php`/`ruby`/`perl`/`awk`/`make` eval forms, and chained hook self-truncation.
+- Policy-file write checks now cover shell redirects, `sed` and interpreter writers, copy and archive targets, Windows 8.3 tilde paths, and `cd` chains.
 - `action.yml` now runs the bundled zero-dependency CLI by default instead of installing `@latest` from npm, and explicit `version` installs pass `--ignore-scripts`.
 
 ### Added
