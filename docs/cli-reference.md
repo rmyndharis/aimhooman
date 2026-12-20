@@ -123,8 +123,10 @@ it. A ref made with `git update-ref` or left by a push does not count; where Git
 reflog for remote-tracking refs (`core.logAllRefUpdates` off, the reftable format), a ref
 counts as fetched. On `clean` and `compliance` a block inside such a commit is named in a
 note and the operation goes on. `strict` stops it, whether this clone chose it or the
-project policy requires it, pointing at `aimhooman allow <path>` and at the commands that
-end the operation under way. A commit made here, a commit a clone refused earlier, and a
+project policy requires it. A policy or instruction file is acknowledged by the
+`aimhooman review` the refusal prints for that commit, which binds to the file the commit
+holds; any other path is let through with `aimhooman allow <path>`; the refusal also names the
+commands that end the operation under way. A commit made here, a commit a clone refused earlier, and a
 scan with a gap other than an oversized file are stopped as before. A merge answers for
 what it adds beyond the commits it merges, so a path the other side already holds is not
 charged to the merge. `pre-merge-commit` stops a merge only on `strict`; on `clean` and
@@ -132,6 +134,9 @@ charged to the merge. `pre-merge-commit` stops a merge only on `strict`; on `cle
 
 Machine reports use `schema_version: 1` and include target policy identity, completeness,
 scan statistics, commit and object metadata. Schemas are published in [`schemas/`](../schemas/).
+Report-level fields are snake_case (`policy_object_id`, `stats.files_scanned`); `stats.skippedPaths`
+and the fields of each entry in `findings` are camelCase (`ruleId`, `objectId`). Both
+spellings are part of schema version 1.
 
 For an existing repository, start with `aimhooman audit --json`. If a residue path is
 already tracked, remove it from the index with `git rm --cached <path>` and add an

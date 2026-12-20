@@ -29,13 +29,14 @@ rather than claiming that content was checked.
 
 **Can the agent bypass it?** Any local tool can ultimately be bypassed by a user with
 commit access. The agent guard fails closed on what it cannot prove: empty, invalid,
-or non-object hook JSON, missing managed final guards, a push with `--no-verify`,
-and hook or receive-pack indirection around protected ref mutations are denied on
-every profile, and `strict` additionally rejects `--no-verify` on commits, merges
+or non-object hook JSON, missing managed final guards (also for Git written inside
+`$(...)`), a push with `--no-verify`, and hook or receive-pack indirection around
+protected ref mutations are denied on every profile, and `strict` additionally rejects `--no-verify` on commits, merges
 and pulls, unknown executor shapes, and uncertain commit execution. Read-only
-commands run, and so do pipelines of ordinary programs (`ps aux | grep node`,
-`npm test 2>&1 | tee test.log`) and a commit or push followed by an output redirect
-(`git commit -m x 2>&1`); the guard stands between the agent and protected Git
+commands run, and so do pipelines of ordinary programs, alone or in a list joined by `;`,
+`&&` or `||` (`ps aux | grep node`, `npm test 2>&1 | tee test.log`, `cd app; ls | head`),
+a commit or push followed by an output redirect
+(`git commit -m x 2>&1`) and arithmetic over numbers and names (`echo $((a > b))`); the guard stands between the agent and protected Git
 mutations, not between you and reading a repository. On `clean` and `compliance` it
 still refuses what it cannot read: a pipe into a shell, or into `xargs` with anything
 but a program that only reads (`grep`, `wc`, `ls`) or Git deleting branches, tags or
@@ -95,6 +96,13 @@ the guard was installed.
 Bare repositories have no worktree/index boundary and are not supported by local commands.
 A submodule is a separate repository with separate state and hooks; run `aimhooman init`
 inside each submodule that needs local enforcement.
+
+**Which tools does attribution detection cover?** The ones the rule catalog names
+([docs/catalog.md](catalog.md)): `Co-authored-by:` trailers for Claude, Copilot, Codex
+and Cursor, and "generated with" lines (Gemini included), which are blocks, and AI
+service noreply addresses and bot co-authors, which are reviews. A trailer that names a
+tool the catalog does not list is not matched. Add a message rule for it in a local rule
+pack (see [docs/policy.md](policy.md)), or open a pull request to extend the catalog.
 
 **What about secrets?** aimhooman does not scan for secrets since v0.3.0 and never
 did history cleanup. A committed credential is exposed: rotate it, then run a

@@ -9,7 +9,9 @@ complete Git-boundary enforcement requires local or global hook setup.
 ## Goals
 
 - **Zero-activation for Claude Code:** the plugin is active every session
-  (SessionStart), no `init`.
+  (SessionStart), no `init` for prevention. The agent guard refuses a protected
+  commit, push or ref update until `aimhooman init` has installed the managed hooks
+  it relies on, and says so.
 - **No `.gitignore` burden by default:** known AI artifacts are auto-excluded via
   `.git/info/exclude` (local, never committed). `init --gitignore` is the opt-in
   variant that writes the same managed block to the worktree `.gitignore`, so a

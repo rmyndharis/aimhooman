@@ -78,7 +78,7 @@ flowchart TD
     class BLOCK stop
 ```
 
-- **Prevent:** known AI artifacts go into `.git/info/exclude` on session start, so they never show in `git status`.
+- **Prevent:** known AI artifacts go into `.git/info/exclude` on session start, and `PreToolUse` refreshes the same block in the repository of a command that can stage, commit or move a ref, so they never show in `git status`.
 - **Catch:** `pre-commit` unstages what slips through; `commit-msg` removes exact high-confidence attribution lines.
 - **Advise:** the plugin's `PreToolUse` reports paths early and denies protected commit/ref operations it cannot prove safe.
 - **Block:** `strict` cancels instead of repairing; on every profile the final ref guard stops an unscannable commit and a blocked commit made here, and on `clean` and `compliance` it names a block inside history that came in from elsewhere instead.
