@@ -202,6 +202,22 @@ test('human report renders every remediation entry, not just the first', () => {
     assert.equal(fixLines.length, 3, `expected 3 fix lines, got ${fixLines.length}`);
 });
 
+// Advice that points at the commit in brackets has nothing to point at on a staged path.
+test('human report leaves out the advice for a commit when the finding names none', () => {
+    const remediation = [
+        'aimhooman review <path> --head HEAD --reason "x"',
+        'to keep the commit in brackets above as it is: aimhooman review <path> --head HEAD --commit <commit> --reason "x"',
+        'or unstage it',
+    ];
+    const staged = human([{ ...secretFinding, remediation }], 'professional');
+    assert.equal(staged.includes('<commit>'), false);
+    assert.equal(staged.split('\n').filter((line) => line.startsWith('       fix:')).length, 2);
+    const named = human([{ ...secretFinding, commit: 'a'.repeat(40), remediation }], 'professional');
+    assert.match(named, /\[commit a{12}\]/);
+    assert.match(named, /fix: to keep the commit in brackets above as it is: aimhooman review <path> --head HEAD --commit <commit>/);
+    assert.equal(named.split('\n').filter((line) => line.startsWith('       fix:')).length, 3);
+});
+
 // The summary line was always "findings" even for a single finding, and the
 // block/review nouns did not agree either. Singular/plural now applied to all
 // three counts.
@@ -229,7 +245,7 @@ test('human report caps printed findings and signals truncation; JSON is uncappe
     }));
     const report = human(many, 'professional');
     // The cap is 20, so 10 findings are hidden behind a single truncation line.
-    assert.match(report, /… and 10 more findings \(run 'aimhooman review' for the full list\)/);
+    assert.match(report, /… and 10 more findings \(run 'aimhooman check --json' on the same target to list them\)/);
     // The full count is still reported in the summary.
     assert.match(report, /30 findings:/);
     // Only the first 20 paths are printed; file25.txt (index 25) is beyond the cap.
@@ -274,6 +290,17 @@ test('human report keeps full remediation for distinct rules', () => {
     const pointers = report.split('\n').filter((line) => line.includes('fix: as above for'));
     assert.equal(pointers.length, 1);
     assert.match(pointers[0], /local\.secret/);
+});
+
+test('human report points back only to advice it has printed: one rule can carry two', () => {
+    const first = { ...secretFinding, remediation: ['remove the value'] };
+    const second = { ...secretFinding, path: 'again.txt', remediation: ['rotate the key'] };
+    const third = { ...secretFinding, path: 'third.txt', remediation: ['rotate the key'] };
+    const report = human([first, second, third, { ...first, path: 'fourth.txt' }], 'professional');
+    assert.equal(report.split('\n').filter((line) => line === '       fix: remove the value').length, 1);
+    assert.equal(report.split('\n').filter((line) => line === '       fix: rotate the key').length, 1);
+    const pointers = report.split('\n').filter((line) => line === '       fix: as above for local.secret');
+    assert.equal(pointers.length, 2, 'the third and fourth findings repeat advice that was printed');
 });
 
 // The "not very hooman." banner used to fire on pure advisories
