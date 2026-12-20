@@ -181,7 +181,7 @@ test('repeatable-looking singleton flags and conflicting modes are rejected', as
 });
 
 test('init output names the local ignore note and the undo command', () => {
-    // UT-04/UT-07: the summary used to stop at state/excludes/hooks, leaving
+    // The summary used to stop at state/excludes/hooks, leaving
     // both the new ignore behavior and the way back out unspoken.
     const repo = createRepo();
     try {

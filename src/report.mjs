@@ -41,7 +41,7 @@ export function human(findings, tone) {
         // Render the whole remediation array, not just the first entry. Several
         // rules carry a second line (e.g. "or unstage if it is personal" on
         // generic.agent-instructions) that the previous single-index render
-        // dropped silently. UT-08: print a rule's fix once — a repeated rule
+        // dropped silently. Print a rule's fix once: a repeated rule
         // (20 hits of the same path rule) used to reprint the identical fix
         // block for every finding.
         // A staged path names no commit, so advice that points at one in brackets has nothing to point at.

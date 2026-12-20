@@ -257,7 +257,7 @@ test('human report caps printed findings and signals truncation; JSON is uncappe
     assert.equal(parsed.findings.length, 30);
 });
 
-// UT-08: a repeated rule (20 hits of the same secret rule) used to reprint the
+// A repeated rule (20 hits of the same secret rule) used to reprint the
 // identical fix block for every finding. The full remediation now renders on
 // the first finding of a rule; later findings of the same rule point back.
 test('human report prints a repeated rule remediation once, not per finding', () => {

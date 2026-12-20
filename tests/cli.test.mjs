@@ -171,7 +171,7 @@ test('precommit names locally-ignored AI artifacts once per set change', () => {
 });
 
 test('a vetoed ref update says the rejected commit object stays in the object store', () => {
-    // F-B-02: the reference-transaction veto stops the ref, but the commit
+    // The reference-transaction veto stops the ref, but the commit
     // object lingers in the local object store. Say so, with the conditional
     // cleanup command, so a blocked payload is not mistaken for gone — and
     // without claiming "unreachable", which is wrong for a commit another
