@@ -1002,3 +1002,47 @@ test('mergeHeads lists what a merge in progress brings in, and the staged paths 
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('readCommitPath remembers what a commit holds, hands each caller its own copy, and never keeps a moving name', () => {
+    const dir = freshRepo();
+    try {
+        const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+        const policy = (profile) => JSON.stringify({ schema_version: 1, profile });
+        writeFileSync(join(dir, '.aimhooman.json'), policy('clean'));
+        git('add', '.aimhooman.json');
+        commit(dir, 'clean policy');
+        const first = git('rev-parse', 'HEAD');
+        const repo = openRepo(dir);
+
+        // The first read goes to Git, and the ones after it come out of what is remembered:
+        // a caller that scribbles on either copy must change nothing for the next.
+        const read = readCommitPath(repo, first, '.aimhooman.json');
+        assert.equal(read.status, 'present');
+        read.content.fill(0);
+        const remembered = readCommitPath(repo, first, '.aimhooman.json');
+        assert.match(remembered.content.toString(), /"clean"/, 'a scribble on the first copy');
+        remembered.content.fill(0);
+        assert.match(readCommitPath(repo, first, '.aimhooman.json').content.toString(), /"clean"/, 'a scribble on a copy from memory');
+        assert.equal(readCommitPath(repo, first, 'absent.txt').status, 'missing');
+        assert.equal(readCommitPath(repo, first, 'absent.txt').content, null);
+
+        // A branch and HEAD follow the commit they name, so they are asked again every time.
+        git('branch', 'topic');
+        assert.match(readCommitPath(repo, 'topic', '.aimhooman.json').content.toString(), /"clean"/);
+        writeFileSync(join(dir, '.aimhooman.json'), policy('strict'));
+        git('add', '.aimhooman.json');
+        commit(dir, 'strict policy');
+        git('branch', '-f', 'topic', 'HEAD');
+        assert.match(readCommitPath(repo, 'topic', '.aimhooman.json').content.toString(), /"strict"/);
+        assert.match(readCommitPath(repo, 'HEAD', '.aimhooman.json').content.toString(), /"strict"/);
+        assert.match(readCommitPath(repo, first, '.aimhooman.json').content.toString(), /"clean"/);
+
+        // A failure is not remembered: a commit that arrives later is found.
+        const later = '0123456789abcdef0123456789abcdef01234567';
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            assert.throws(() => readCommitPath(repo, later, '.aimhooman.json'), GitRevisionError);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

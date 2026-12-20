@@ -55,6 +55,23 @@ function nulStrings(buf) {
     return buf.toString('utf8').split('\0').filter(Boolean);
 }
 
+const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
+// Objects never change, so what a full object ID names and what a path holds in a
+// commit stay true for as long as a repository handle lives. A scan of many commits
+// asks the same questions again for every parent and for HEAD; a branch name or a
+// symbolic ref can move and is never kept here.
+const remembered = new WeakMap();
+export function memoFor(repo, kind) {
+    let kinds = remembered.get(repo);
+    if (!kinds) {
+        kinds = new Map();
+        remembered.set(repo, kinds);
+    }
+    if (!kinds.has(kind)) kinds.set(kind, new Map());
+    return kinds.get(kind);
+}
+
 function assertRevision(revision, label) {
     if (typeof revision !== 'string' || !revision || revision.startsWith('-')) {
         throw new TypeError(`${label} must be a non-empty Git revision`);
@@ -374,21 +391,35 @@ export function readStagedPath(repo, path) {
 // normal fallback; an invalid revision or an object read error is reported.
 export function readCommitPath(repo, revision, path) {
     assertGitPath(path);
-    let oid;
-    try {
-        assertRevision(revision, 'revision');
-        oid = gitBuf([
-            'rev-parse', '--verify', '--quiet', '--end-of-options', `${revision}^{commit}`,
-        ], repo.root).toString('utf8').trim();
-    } catch (error) {
-        if (error instanceof TypeError || error?.status === 1) {
-            throw new GitRevisionError(revision, 'does not resolve to a commit', error);
+    const commits = memoFor(repo, 'commits');
+    let oid = commits.get(revision);
+    if (!oid) {
+        try {
+            assertRevision(revision, 'revision');
+            oid = gitBuf([
+                'rev-parse', '--verify', '--quiet', '--end-of-options', `${revision}^{commit}`,
+            ], repo.root).toString('utf8').trim();
+        } catch (error) {
+            if (error instanceof TypeError || error?.status === 1) {
+                throw new GitRevisionError(revision, 'does not resolve to a commit', error);
+            }
+            throw new GitTargetReadError(`commit:${revision}`, path, gitErrorDetail(error), error);
         }
-        throw new GitTargetReadError(`commit:${revision}`, path, gitErrorDetail(error), error);
+        if (!FULL_OID.test(oid)) {
+            throw new GitTargetReadError(`commit:${revision}`, path, 'Git returned an invalid commit object ID');
+        }
+        if (FULL_OID.test(revision)) commits.set(revision, oid);
     }
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(oid)) {
-        throw new GitTargetReadError(`commit:${revision}`, path, 'Git returned an invalid commit object ID');
-    }
+    const paths = memoFor(repo, 'paths');
+    const key = `${oid}\0${path}`;
+    const known = paths.get(key);
+    if (known) return { ...known, content: known.content && Buffer.from(known.content) };
+    const read = readTreePath(repo, oid, path);
+    paths.set(key, read);
+    return { ...read, content: read.content && Buffer.from(read.content) };
+}
+
+function readTreePath(repo, oid, path) {
     const target = `commit:${oid}`;
     let records;
     try {
