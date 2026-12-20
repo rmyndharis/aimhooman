@@ -88,7 +88,10 @@ forms of branch/tag/remote/stash/notes move no ref and run; their mutating forms
 (`git branch -D`, `git tag v1`) still reach the reference-transaction guard. A commit
 made of already-safe halves runs as a whole: `build && git add . && git commit` is
 allowed, because an unmodelled prefix is not a bypass and pre-commit still scans the real
-index at commit time.
+index at commit time. On `clean` and `compliance`, a pipeline of ordinary programs runs
+whether or not the guard knows them (`ps aux | grep node`, `npm test 2>&1 | tee log`),
+and an output redirect beside a commit, push or checkout (`2>&1`, `> log`) is not a reason to
+refuse it. `strict` refuses a line it cannot read whole.
 
 What stays refused is what can actually get past the scan. Git as a pipe sink
 (`cat patch | git apply`) reads stdin, which can drive `apply`/`am`/`hash-object`.

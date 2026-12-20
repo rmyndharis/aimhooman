@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_TIMEOUT_MS } from './git-environment.mjs';
@@ -40,6 +41,7 @@ import {
     shellExecutable,
     shellUnits,
     shellWords,
+    skipsGitHooks,
     unique,
     unwrapShellControl,
 } from './shell-parse.mjs';
@@ -176,6 +178,8 @@ function hookPreToolUse(input) {
         // shell line (pwsh/fish/cmd/nu) from opaque-commit-hiding treatment.
         rawParsed.opaqueCommitHiding = true;
         rawParsed.opaqueSink = true;
+        rawParsed.hiddenCode = true;
+        rawParsed.pipelineOnly = false;
     }
     // What this guard enforces is the user's to change, not the command's it
     // guards: a write into .git/aimhooman, an exception, an uninstall or a
@@ -197,7 +201,8 @@ function hookPreToolUse(input) {
             `aimhooman cannot verify the command Git runs for ${configCommand.runsConfigCommand}: it runs outside the managed hooks and can change them. Run the Git command without that setting.`,
         );
     }
-    const script = scriptThatBypasses(rawParsed.commands);
+    const scripts = scriptReader();
+    const script = scriptThatBypasses(rawParsed.commands, scripts);
     if (script) {
         return emitDecision(
             'deny',
@@ -225,8 +230,7 @@ function hookPreToolUse(input) {
     if (rawTargetEnvironment) {
         return emitDecision(
             'deny',
-            `aimhooman cannot verify which repository policy applies with runtime or Git target environment assignments `
-            + `(${(rawTargetEnvironment.environmentRisk || []).join(', ')}); run the Git command without those assignments.`,
+            targetEnvironmentReason(rawTargetEnvironment),
         );
     }
     if (rawParsed.commands.some((candidate) => (
@@ -274,7 +278,7 @@ function hookPreToolUse(input) {
         if (parsed.commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
             return 'aimhooman enforces policy through Git hooks and Git config; a command may read them, not remove or redirect them. Ask the user to make that change.';
         }
-        const tamperScript = scriptThatTampersHooks(parsed.commands);
+        const tamperScript = scriptThatTampersHooks(parsed.commands, scripts);
         if (tamperScript) {
             return `aimhooman cannot let ${tamperScript} run: it removes or redirects the managed Git hooks. Run what you need from it directly.`;
         }
@@ -285,6 +289,62 @@ function hookPreToolUse(input) {
         if (tamper) return emitDecision('deny', tamper);
         return policyChange() ? emitDecision('deny', policyChange()) : 0;
     };
+    // Git written inside $( ) runs with its hooks, which is no reason to refuse the line;
+    // but a commit, a push or a ref update there needs the managed guards in the repository
+    // it reaches, as the same command written outside does.
+    const nestedTargets = new Map();
+    const extensions = new Set();
+    for (const found of parsed.nestedMutations ?? []) {
+        // A subcommand Git does not list is an alias or an extension. An alias is read as it is
+        // read outside the substitution; an extension is a program like any other that a
+        // substitution may run, unless the environment can have made it an alias.
+        let nested = found;
+        if (found.verb === 'unknown' && !found.inlineAliasRisk && LITERAL_SUBCOMMAND.test(found.subcommand)) {
+            const name = `${found.cwd}\0${found.subcommand}`;
+            if (!found.environmentRisk?.length) {
+                if (extensions.has(name)) continue;
+                if (readGitAlias(found.cwd, found.subcommand) === null) {
+                    extensions.add(name);
+                    continue;
+                }
+            }
+            nested = resolveAliasCandidate(found);
+            if (!nested) continue;
+        }
+        if (nested.pathDialectUncertain) return emitDecision('deny', AMBIGUOUS_PATH_REASON);
+        if (nested.targetEnvironmentRisk) return emitDecision('deny', targetEnvironmentReason(nested));
+        if (nested.targetUncertain) return emitDecision('deny', UNCERTAIN_TARGET_REASON);
+        if (nested.environmentRisk?.includes('GIT_INDEX_FILE')) return emitDecision('deny', INDEX_FILE_REASON);
+        // A literal Git command that skips the hooks never gets here: it counts against the line.
+        // An alias that skips them is no different.
+        if (nested.verb === 'unknown' || skipsGitHooks(nested)) return emitDecision('deny', unprovableGuardReason(nested));
+        if (nested.verb !== 'commit' && (nested.bypassHooks || nested.environmentRisk?.length)) {
+            return emitDecision('deny', referenceUpdateReason(nested.verb));
+        }
+        try {
+            let target = nestedTargets.get(nested.cwd);
+            if (!target) {
+                const opened = openRepo(nested.cwd);
+                target = { repo: opened, profile: enforcementPolicy(opened).profile, hooks: installedHooks(opened), receiver: undefined };
+                nestedTargets.set(nested.cwd, target);
+            }
+            // A substitution is shell nesting, which strict does not verify.
+            if (target.profile === 'strict') {
+                return emitDecision('deny', nested.verb === 'commit' ? STRICT_NESTING_REASON : referenceUpdateReason(nested.verb));
+            }
+            const missing = missingGuards(nested.verb, target.hooks);
+            if (missing.length) return emitDecision('deny', missingGuardsReason(nested.verb, missing));
+            if (nested.verb === 'push' && (target.receiver ??= configuredPushReceiver(target.repo))) {
+                return emitDecision('deny', PUSH_RECEIVER_REASON);
+            }
+        } catch (e) {
+            return emitDecision('deny', `aimhooman cannot verify target repository policy and guards: ${e.message}`);
+        }
+        if (nested.verb === 'commit' && nested.hooksPathOverride) return emitDecision('deny', HOOKS_PATH_REASON);
+        if (nested.verb === 'push' && (nested.noVerify || (nested.expansionMaySkipHooks && executorCommand.includes('--no-ver')))) {
+            return emitDecision('deny', PUSH_SKIPS_HOOK_REASON);
+        }
+    }
     if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell) return allowed();
     // The loop below visits what moves refs and passes over a listing such as
     // git branch, so only those leave nothing hidden unvisited.
@@ -303,11 +363,7 @@ function hookPreToolUse(input) {
         isGuardedCandidate(candidate) && candidate.targetEnvironmentRisk
     ));
     if (targetEnvironment) {
-        return emitDecision(
-            'deny',
-            `aimhooman cannot verify which repository policy applies with runtime or Git target environment assignments `
-            + `(${(targetEnvironment.environmentRisk || []).join(', ')}); run the Git command without those assignments.`,
-        );
+        return emitDecision('deny', targetEnvironmentReason(targetEnvironment));
     }
     if (parsed.commands.some((candidate) => (
         isGuardedCandidate(candidate) && candidate.targetUncertain
@@ -364,17 +420,10 @@ function hookPreToolUse(input) {
         let targetRepo;
         try {
             if (gitCommand.environmentRisk?.includes('GIT_INDEX_FILE')) {
-                return emitDecision(
-                    'deny',
-                    'aimhooman cannot verify the exact staged snapshot when GIT_INDEX_FILE selects another index; run the Git command without that assignment.'
-                );
+                return emitDecision('deny', INDEX_FILE_REASON);
             }
             if (gitCommand.targetEnvironmentRisk) {
-                return emitDecision(
-                    'deny',
-                    `aimhooman cannot verify which repository policy applies with runtime or Git target environment assignments ` +
-                    `(${gitCommand.environmentRisk.join(', ')}); run the Git command without those assignments.`
-                );
+                return emitDecision('deny', targetEnvironmentReason(gitCommand));
             }
             if (gitCommand.targetUncertain) {
                 return emitDecision(
@@ -418,75 +467,44 @@ function hookPreToolUse(input) {
             // content snapshot to fall back to, so treat it like a direct ref
             // mutation in every profile.
             const directRefMutation = gitCommand.verb !== 'commit';
-            if (gitCommand.verb === 'unknown') {
-                const label = gitCommand.inlineAliasRisk
-                    ? 'an inline Git alias whose expansion is not part of the inspected command'
-                    : `Git subcommand or alias "${gitCommand.subcommand}"`;
-                return emitDecision(
-                    'deny',
-                    `aimhooman cannot prove that ${label} preserves the managed reference-transaction guard; `
-                    + 'run a direct supported Git command.'
-                );
-            }
+            // Where the profile refuses every line it cannot read to its end, a
+            // redirect is enough. Elsewhere a redirect is not: it cannot change
+            // what Git does, and the command's own words, an earlier command and
+            // the environment are checked on the command. A pipe, a group or a
+            // substitution beside a ref update still is.
+            const shellUncertain = targetProfile === 'strict'
+                ? parsed.uncertainShell
+                : parsed.opaqueCommitHiding || parsed.hiddenCode;
+            if (gitCommand.verb === 'unknown') return emitDecision('deny', unprovableGuardReason(gitCommand));
             if (gitCommand.verb === 'push' && (target.pushReceiver ??= configuredPushReceiver(targetRepo))) {
-                return emitDecision(
-                    'deny',
-                    'aimhooman cannot prove that a configured remote receive-pack preserves the managed reference-transaction guard; remove remote.*.receivepack or run a direct push without receiver indirection.'
-                );
+                return emitDecision('deny', PUSH_RECEIVER_REASON);
             }
             if (directRefMutation && (
-                parsed.uncertainShell
+                shellUncertain
                 || gitCommand.classification === 'uncertain'
                 || gitCommand.prefixRisk
                 || gitCommand.bypassHooks
                 || gitCommand.environmentRisk?.length
             )) {
-                return emitDecision(
-                    'deny',
-                    `aimhooman cannot verify the final reference update for git ${gitCommand.verb} `
-                    + 'after hook, environment, shell, or prefix indirection; run the Git command directly with the managed reference-transaction hook.'
-                );
+                return emitDecision('deny', referenceUpdateReason(gitCommand.verb));
             }
             target.hooks ??= installedHooks(targetRepo);
-            const activeHooks = target.hooks;
-            // A push moves no local branch, so reference-transaction does not see
-            // what leaves; pre-push is the check that does.
-            const requiredHooks = gitCommand.verb === 'commit'
-                ? ['pre-commit', 'commit-msg', 'reference-transaction']
-                : gitCommand.verb === 'push'
-                    ? ['reference-transaction', 'pre-push']
-                    : ['reference-transaction'];
-            const missingHooks = requiredHooks
-                .filter((hook) => !activeHooks.includes(hook));
-            if (missingHooks.length) {
-                return emitDecision(
-                    'deny',
-                    `aimhooman requires current, reachable ${requiredHooks.join(', ')} guards before this Git operation; ` +
-                    `${missingHooks.join(' and ')} ${missingHooks.length === 1 ? 'is' : 'are'} unavailable. ` +
-                    "Run 'aimhooman init' and retry."
-                );
-            }
+            const missingHooks = missingGuards(gitCommand.verb, target.hooks);
+            if (missingHooks.length) return emitDecision('deny', missingGuardsReason(gitCommand.verb, missingHooks));
             // The hooks are installed but this command routes around them. Unlike
             // --no-verify, which leaves reference-transaction to catch the ref
             // update, an overridden hooks path removes every managed guard at
             // once, so there is nothing downstream to delegate to. Persisting the
             // same override already denies, so this keeps the two forms agreeing.
             if (gitCommand.verb === 'commit' && gitCommand.hooksPathOverride) {
-                return emitDecision(
-                    'deny',
-                    'aimhooman cannot verify the managed pre-commit and reference-transaction guards for '
-                    + 'git commit when the command overrides the hooks path; run the commit without the override.'
-                );
+                return emitDecision('deny', HOOKS_PATH_REASON);
             }
             // The same holds for a push without pre-push: nothing after it sees
             // the objects leave. A word the shell expands counts when the line
             // itself spells the option: X=--no-verify; git push origin "$X".
             if (gitCommand.verb === 'push'
                 && (gitCommand.noVerify || (gitCommand.expansionMaySkipHooks && executorCommand.includes('--no-ver')))) {
-                return emitDecision(
-                    'deny',
-                    'aimhooman cannot verify a push that skips the managed pre-push guard (--no-verify); push without it.'
-                );
+                return emitDecision('deny', PUSH_SKIPS_HOOK_REASON);
             }
             if (targetProfile !== 'strict') continue;
             if (gitCommand.expansionMaySkipHooks) {
@@ -496,10 +514,7 @@ function hookPreToolUse(input) {
                 );
             }
             if (parsed.uncertainShell || gitCommand.classification === 'uncertain') {
-                return emitDecision(
-                    'deny',
-                    'aimhooman cannot safely verify a strict Git commit inside shell nesting, a pipeline, a background job, or executable indirection; run the Git command directly.'
-                );
+                return emitDecision('deny', STRICT_NESTING_REASON);
             }
             if (gitCommand.prefixRisk) {
                 return emitDecision(
@@ -609,11 +624,15 @@ function hookPreToolUse(input) {
         (candidate.verb === 'commit' || candidate.verb === 'unknown')
         && candidate.prefixRisk
     ));
+    // Where the profile does not refuse every line it cannot read to its end, a
+    // plain pipeline of ordinary programs is no more a hidden commit than the
+    // same programs run apart: only what runs unread code can be.
+    const opaqueHiding = parsed.opaqueCommitHiding && !(profile !== 'strict' && parsed.pipelineOnly);
     // Nothing here was modelled, yet the shape can still hide a commit — a pipe
     // into a shell, a fed script. There is no argv to read a --no-verify out of,
     // which is the reason to refuse rather than a reason to let it past. A git
     // add beside it moves no ref, so it does not make the rest modelled.
-    const opaqueCommitRisk = parsed.opaqueCommitHiding
+    const opaqueCommitRisk = opaqueHiding
         && (!hasGitCandidate(parsed.commands) || (parsed.opaqueSink && !movesRefs))
         && parsed.prefixRisk;
     const prefixBypass = commitPrefixRisk || opaqueCommitRisk;
@@ -633,11 +652,17 @@ function hookPreToolUse(input) {
     // in the index still stops the commit here.
     const prefixHookBypass = opaqueCommitRisk
         || (commitPrefixRisk && (noVerify || bypassHooks || parsed.prefixHooksRisk));
+    // A commit the line only implies, or one whose own words a command substitution makes,
+    // may skip pre-commit. A redirect, a pipe into a text filter, a message from a
+    // substitution, or a glob or variable among the paths does not: the hook runs.
+    const hiddenCommit = parsed.commands.some((candidate) => (
+        candidate.verb === 'commit' && (candidate.indirect || candidate.optionsUncertain)
+    ));
     // The same distinction, for the deny paths that ask "will anything scan this
     // commit". hiddenBypass answers a different question — "should the backstop
     // read the blobs" — and answering the first with the second refuses
     // `build && git add . && git commit`, which is how most commits get made.
-    const guardBypass = noVerify || bypassHooks || parsed.uncertainShell
+    const guardBypass = noVerify || bypassHooks || parsed.hiddenCode || hiddenCommit
         || prefixHookBypass || aliasBypass;
     const bypassContext = aliasBypass
         ? 'an inline Git alias cannot be proved to preserve the pre-commit guard'
@@ -667,7 +692,7 @@ function hookPreToolUse(input) {
     // opaqueCommitHiding keeps every commit-hiding shape (subshells,
     // substitution, script-feeds, code-executing/unlisted pipe segments) while
     // excluding pipelines of known read-only commands.
-    const potentialCommit = commit || parsed.opaqueCommitHiding;
+    const potentialCommit = commit || opaqueHiding;
     if (potentialCommit && repo) {
         try {
             const entries = stagedEntries(repo);
@@ -887,23 +912,43 @@ function unknownExecutorShape(input, executorName) {
     );
 }
 
-// The label of a script the line runs whose own commands skip or repoint the
-// hooks, or loosen aimhooman's policy, or null. The file is read here, one
-// level deep: what the script runs in turn is not followed.
+// What the line's scripts hold, read once for the whole line: one script can be named
+// many times, and each reading would read and parse it again. The distinct text read
+// is bounded, so a line that names more than the budget leaves the rest unread, as a
+// file over SCRIPT_BYTES is.
 const SCRIPT_BYTES = 256 * 1024;
-function scriptThatBypasses(commands, depth = 0) {
+const SCRIPT_BUDGET = 4 * 1024 * 1024;
+function scriptReader() {
+    return { files: new Map(), parses: new Map(), bytes: 0 };
+}
+
+// The commands the text of a script holds, aliases resolved.
+function scriptCommands(text, cwd, scripts) {
+    const key = `${cwd}\0${text}`;
+    let commands = scripts.parses.get(key);
+    if (!commands) {
+        const parsed = parseGit(text, cwd);
+        commands = (parsed.commands.some((candidate) => candidate.verb === 'unknown')
+            ? resolveGitAliases(parsed, { resolvePrefixed: true })
+            : parsed).commands;
+        scripts.parses.set(key, commands);
+    }
+    return commands;
+}
+
+// The label of a script the line runs whose own commands skip or repoint the
+// hooks, or loosen aimhooman's policy, or null. The file is read here, and the
+// scripts it runs in turn; what those run is not followed.
+function scriptThatBypasses(commands, scripts, depth = 0) {
     for (const script of commands.filter((candidate) => candidate.verb === 'script')) {
-        for (const text of scriptTexts(script)) {
-            const parsed = parseGit(text, script.cwd);
-            const effective = parsed.commands.some((candidate) => candidate.verb === 'unknown')
-                ? resolveGitAliases(parsed, { resolvePrefixed: true })
-                : parsed;
-            if (effective.commands.some((candidate) => (
+        for (const text of scriptTexts(script, scripts)) {
+            const held = scriptCommands(text, script.cwd, scripts);
+            if (held.some((candidate) => (
                 candidate.noVerify || candidate.bypassHooks || candidate.hooksPathOverride
                 || candidate.verb === 'aimhooman-state'
                 || (candidate.verb === 'aimhooman' && adminRefusal(candidate, true))
             ))) return script.label;
-            if (depth < 1 && scriptThatBypasses(effective.commands, depth + 1)) {
+            if (depth < 1 && scriptThatBypasses(held, scripts, depth + 1)) {
                 return script.label;
             }
         }
@@ -911,17 +956,14 @@ function scriptThatBypasses(commands, depth = 0) {
     return null;
 }
 
-function scriptThatTampersHooks(commands, depth = 0) {
+function scriptThatTampersHooks(commands, scripts, depth = 0) {
     for (const script of commands.filter((candidate) => candidate.verb === 'script')) {
-        for (const text of scriptTexts(script)) {
-            const parsed = parseGit(text, script.cwd);
-            const effective = parsed.commands.some((candidate) => candidate.verb === 'unknown')
-                ? resolveGitAliases(parsed, { resolvePrefixed: true })
-                : parsed;
-            if (effective.commands.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
+        for (const text of scriptTexts(script, scripts)) {
+            const held = scriptCommands(text, script.cwd, scripts);
+            if (held.some((candidate) => candidate.verb === 'aimhooman-hooks')) {
                 return script.label;
             }
-            if (depth < 1 && scriptThatTampersHooks(effective.commands, depth + 1)) {
+            if (depth < 1 && scriptThatTampersHooks(held, scripts, depth + 1)) {
                 return script.label;
             }
         }
@@ -943,34 +985,50 @@ function adminRefusal(admin, inScript) {
     return `aimhooman init --profile ${admin.profile} would change this repository's profile from ${current}; ask the user to run it.`;
 }
 
-function scriptTexts(script) {
-    const read = (path) => {
+function scriptTexts(script, scripts) {
+    const readFile = (full) => {
         try {
-            const full = resolve(script.cwd, path);
-            return statSync(full).size <= SCRIPT_BYTES ? readFileSync(full, 'utf8') : null;
+            // A named pipe or a device is no script to read: it would block or never end.
+            const info = statSync(full);
+            if (!info.isFile() || info.size > SCRIPT_BYTES) return null;
+            const key = `${full}\0${info.size}\0${info.mtimeMs}`;
+            if (scripts.files.has(key)) return scripts.files.get(key);
+            if (scripts.bytes + info.size > SCRIPT_BUDGET) return null;
+            scripts.bytes += info.size;
+            const text = readFileSync(full, 'utf8');
+            scripts.files.set(key, text);
+            return text;
         } catch {
             return null;
         }
     };
+    // A leading ~ is the shell's to expand, or a directory of that name where it was quoted.
+    const read = (path) => (path === '~' || path.startsWith('~/')
+        ? readFile(resolve(homedir(), path.slice(2))) ?? readFile(resolve(script.cwd, path))
+        : readFile(resolve(script.cwd, path)));
     // What the same line wrote to the file before it runs it, as echo > r.sh && sh r.sh.
     const inline = Array.isArray(script.inline) ? script.inline : [];
     if (script.kind === 'package') {
         const packages = [read('package.json') ?? '{}', ...inline];
         return packages.flatMap((text) => {
-            let scripts;
+            let entries;
             try {
-                scripts = JSON.parse(text).scripts ?? {};
+                entries = JSON.parse(text).scripts ?? {};
             } catch {
                 return [];
             }
             return [`pre${script.name}`, script.name, `post${script.name}`]
-                .map((key) => scripts[key])
+                .map((key) => entries[key])
                 .filter((value) => typeof value === 'string');
         });
     }
+    // A recipe line may start with @, - or +, which make drops before it runs the line.
+    const recipes = script.label === 'make' || script.label === 'gmake'
+        ? (text) => text.replace(/^(\t[ \t]*)(?:[@+-][ \t]*)+/gm, '$1')
+        : (text) => text;
     // A file run by its path is shell text when its #! names a shell or it has none.
     return [...inline, ...script.paths.map(read).filter((text) => text !== null && (!script.shebang || !text.startsWith('#!')
-        || /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(?:ash|bash|dash|ksh|mksh|sh|zsh)\b/.test(text)))];
+        || /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(?:ash|bash|dash|ksh|mksh|sh|zsh)\b/.test(text))).map(recipes)];
 }
 
 // The profile aimhooman enforces where it is installed at cwd, or null where it
@@ -1016,6 +1074,60 @@ function configuredPushReceiver(repo) {
         throw error;
     }
 }
+
+// A push moves no local branch, so reference-transaction does not see what leaves;
+// pre-push is the check that does.
+function requiredGuards(verb) {
+    return verb === 'commit'
+        ? ['pre-commit', 'commit-msg', 'reference-transaction']
+        : verb === 'push'
+            ? ['reference-transaction', 'pre-push']
+            : ['reference-transaction'];
+}
+
+function missingGuards(verb, activeHooks) {
+    return requiredGuards(verb).filter((hook) => !activeHooks.includes(hook));
+}
+
+function unprovableGuardReason(candidate) {
+    const label = candidate.inlineAliasRisk
+        ? 'an inline Git alias whose expansion is not part of the inspected command'
+        : `Git subcommand or alias "${candidate.subcommand}"`;
+    return `aimhooman cannot prove that ${label} preserves the managed reference-transaction guard; `
+        + 'run a direct supported Git command.';
+}
+
+function missingGuardsReason(verb, missing) {
+    return `aimhooman requires current, reachable ${requiredGuards(verb).join(', ')} guards before this Git operation; `
+        + `${missing.join(' and ')} ${missing.length === 1 ? 'is' : 'are'} unavailable. `
+        + "Run 'aimhooman init' and retry.";
+}
+
+function targetEnvironmentReason(candidate) {
+    return 'aimhooman cannot verify which repository policy applies with runtime or Git target environment assignments '
+        + `(${(candidate.environmentRisk || []).join(', ')}); run the Git command without those assignments.`;
+}
+
+const INDEX_FILE_REASON =
+    'aimhooman cannot verify the exact staged snapshot when GIT_INDEX_FILE selects another index; run the Git command without that assignment.';
+
+function referenceUpdateReason(verb) {
+    return `aimhooman cannot verify the final reference update for git ${verb} `
+        + 'after hook, environment, shell, or prefix indirection; run the Git command directly with the managed reference-transaction hook.';
+}
+
+const PUSH_RECEIVER_REASON =
+    'aimhooman cannot prove that a configured remote receive-pack preserves the managed reference-transaction guard; remove remote.*.receivepack or run a direct push without receiver indirection.';
+
+const HOOKS_PATH_REASON =
+    'aimhooman cannot verify the managed pre-commit and reference-transaction guards for '
+    + 'git commit when the command overrides the hooks path; run the commit without the override.';
+
+const STRICT_NESTING_REASON =
+    'aimhooman cannot safely verify a strict Git commit inside shell nesting, a pipeline, a background job, or executable indirection; run the Git command directly.';
+
+const PUSH_SKIPS_HOOK_REASON =
+    'aimhooman cannot verify a push that skips the managed pre-push guard (--no-verify); push without it.';
 
 function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) {
     const commands = [];
@@ -1127,6 +1239,9 @@ function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) 
     };
 }
 
+// A subcommand written out in full, as opposed to one the shell builds from an expansion.
+const LITERAL_SUBCOMMAND = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 function resolveAliasCandidate(candidate, aliasDepth = 0) {
     let subcommand = candidate.subcommand;
     let args = [...candidate.args];
@@ -1157,7 +1272,7 @@ function resolveAliasCandidate(candidate, aliasDepth = 0) {
         };
     };
     for (let depth = 0; depth < 8; depth++) {
-        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(subcommand) || seen.has(subcommand)) {
+        if (!LITERAL_SUBCOMMAND.test(subcommand) || seen.has(subcommand)) {
             return { ...candidate, subcommand, aliasCycle: seen.has(subcommand) };
         }
         seen.add(subcommand);
@@ -1205,6 +1320,7 @@ function resolveAliasCandidate(candidate, aliasDepth = 0) {
                 noVerify: options.noVerify,
                 bypassHooks: candidate.bypassHooks,
                 futureIndex: options.futureIndex,
+                optionsUncertain: options.substituted,
                 editorRisk: options.editorRisk,
                 classification: options.uncertain
                     ? 'uncertain'
