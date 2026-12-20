@@ -544,6 +544,45 @@ test('managed hook integrity and command reachability are verified', () => {
     }
 });
 
+test('a dispatcher an earlier release wrote is reported, and still guards', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-outdated-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            installHooks(repo, CLI);
+            assert.deepEqual(hookDiagnostics(repo, { compare: true }).map((hook) => hook.outdated), [false, false, false, false, false]);
+            assert.deepEqual(hookDiagnostics(repo).map((hook) => hook.outdated), [false, false, false, false, false], 'not compared unless asked');
+
+            // The header and fingerprint of an old file describe that file, so both stay valid.
+            const precommit = join(hooks, 'pre-commit');
+            const placeholder = '0'.repeat(64);
+            const older = readFileSync(precommit, 'utf8')
+                .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+                .replace('# Managed by aimhooman. Remove with: aimhooman uninstall\n', '');
+            writeFileSync(precommit, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+            chmodSync(precommit, 0o755);
+
+            assert.equal(hookDiagnostics(repo).find((hook) => hook.name === 'pre-commit').outdated, false, 'not compared unless asked');
+            const diagnostics = hookDiagnostics(repo, { compare: true });
+            const found = diagnostics.find((hook) => hook.name === 'pre-commit');
+            assert.equal(found.managed, true);
+            assert.equal(found.reachable, true);
+            assert.equal(found.outdated, true);
+            assert.equal(found.stale, false);
+            assert.equal(found.reason, 'written by an earlier release; run: aimhooman init');
+            assert.deepEqual(diagnostics.filter((hook) => hook.outdated).map((hook) => hook.name), ['pre-commit']);
+            assert.ok(installedHooks(repo).includes('pre-commit'), 'it keeps guarding');
+
+            installHooks(repo, CLI);
+            assert.equal(hookDiagnostics(repo, { compare: true }).some((hook) => hook.outdated), false);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 test('a self-consistent unknown hook format is preserved as foreign content', () => {
     const base = mkdtempSync(join(tmpdir(), 'aim-hooks-unknown-format-'));
     try {

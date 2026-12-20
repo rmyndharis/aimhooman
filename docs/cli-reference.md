@@ -24,6 +24,12 @@ aimhooman uninstall   # restore hooks/excludes; keep local policy state
 aimhooman uninstall --purge-state # also delete common Git-directory state
 ```
 
+After upgrading the package, run `aimhooman init` again in each guarded repository. The
+dispatchers carry their own copy of the shell-side logic, so an upgraded CLI keeps
+calling an older dispatcher until `init` rewrites it. `status` marks a dispatcher an
+earlier release wrote, and `doctor` fails on it with the same advice. The older
+dispatcher keeps guarding in the meantime.
+
 `init --gitignore` is the opt-in for teams that want the ignore set committed:
 it writes the same managed pattern block into the worktree `.gitignore`,
 records the choice in the local config, and prints a notice to commit the file

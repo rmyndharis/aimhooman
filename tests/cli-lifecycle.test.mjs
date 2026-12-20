@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
     chmodSync,
     existsSync,
@@ -1494,6 +1495,37 @@ test('status and doctor print evidence for policy, hooks, rules, overrides, runt
         assert.match(doctor.stdout, /ok runtime Node \d+\.\d+\.\d+; git version/i);
         assert.match(doctor.stdout, new RegExp(`ok state directory ${escapeRegExp(resolve(stateDir(repo)))}`));
         assert.match(doctor.stdout, /aimhooman: healthy/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('status and doctor name a dispatcher an earlier release wrote, and init refreshes it', () => {
+    const repo = createRepo('clean');
+    try {
+        const hook = join(repo.root, '.git', 'hooks', 'pre-commit');
+        const placeholder = '0'.repeat(64);
+        const older = readFileSync(hook, 'utf8')
+            .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+            .replace('# Managed by aimhooman. Remove with: aimhooman uninstall\n', '');
+        writeFileSync(hook, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+
+        const status = run(repo, ['status']);
+        assert.equal(status.status, 0, status.stderr);
+        assert.match(status.stdout, /^hooks:\s+commit-msg, pre-commit, .* \(written by an earlier release; run: aimhooman init\)$/m);
+        assert.match(status.stdout, /^hook pre-commit: managed, executable, reachable, written by an earlier release; run: aimhooman init$/m);
+        assert.match(status.stdout, /^hook commit-msg: managed, executable, reachable$/m);
+
+        const doctor = run(repo, ['doctor']);
+        assert.equal(doctor.status, 20, doctor.stderr);
+        assert.match(doctor.stdout, /^x pre-commit hook: written by an earlier release; run: aimhooman init \(/m);
+        assert.match(doctor.stdout, /^ok commit-msg hook v\d+ is fingerprint-valid and reachable$/m);
+        assert.doesNotMatch(doctor.stdout, /aimhooman: healthy/);
+
+        assert.equal(run(repo, ['init']).status, 0);
+        const refreshed = run(repo, ['doctor']);
+        assert.equal(refreshed.status, 0, refreshed.stdout + refreshed.stderr);
+        assert.match(refreshed.stdout, /aimhooman: healthy/);
     } finally {
         cleanup(repo);
     }

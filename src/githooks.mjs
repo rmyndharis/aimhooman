@@ -709,8 +709,10 @@ function dispatchersLeftIn(dir) {
 }
 
 // hookDiagnostics reports both dispatcher integrity and whether its configured
-// command can be reached from the current environment.
-export function hookDiagnostics(repo) {
+// command can be reached from the current environment. compare also rebuilds each
+// dispatcher to say whether this release would write it again (outdated). Every hook
+// run asks for the diagnostics, so only status and doctor pay for that.
+export function hookDiagnostics(repo, { compare = false } = {}) {
     const { dir, shared } = hooksDir(repo);
     // Global hooks (installGlobalHooks) keep chained backups in the hooks dir
     // itself; local hooks keep them in repo state via chainDir. Diagnose the
@@ -790,12 +792,18 @@ export function hookDiagnostics(repo) {
         // dispatcher, which keeps guarding, but the chained hook and compile
         // cache it names are under the old path: the user's hook stops running.
         const stale = !namesChained(content, base.chainedPath);
+        // The header and the fingerprint describe the dispatcher's own text, so one
+        // written by an earlier release stays valid and keeps guarding. Rebuilt around
+        // what it recorded, it shows whether this release would write the same file.
+        const outdated = compare
+            && hookScript(name, MANAGED[name], inspected.cliPath, base.chainedPath, inspected) !== content;
         return {
             ...base,
             managed: true,
             reachable,
             executable,
             stale,
+            outdated,
             version: inspected.version,
             fingerprint: inspected.fingerprint,
             cliPath: inspected.cliPath,
@@ -808,7 +816,9 @@ export function hookDiagnostics(repo) {
             reason: !executable
                 ? 'not executable'
                 : reachable
-                    ? stale ? "written for the repository's old path; run: aimhooman init" : ''
+                    ? stale
+                        ? "written for the repository's old path; run: aimhooman init"
+                        : outdated ? 'written by an earlier release; run: aimhooman init' : ''
                     : !chainedSafe
                         ? 'chained predecessor is a symlink'
                         : !inspected.shellPathCompatible
@@ -841,11 +851,13 @@ export function activeGitHook(repo, name) {
     }
 }
 
-function hookScript(name, cmd, cliPath, chainedPath) {
+// pinned rebuilds a dispatcher around the interpreter and PATH an installed one
+// recorded, so hookDiagnostics can ask whether this release would write it again.
+function hookScript(name, cmd, cliPath, chainedPath, pinned = {}) {
     const resolvedCliPath = resolve(String(cliPath));
     const cliMetadata = Buffer.from(resolvedCliPath, 'utf8').toString('base64url');
-    const nodePath = process.execPath;
-    const pathValue = String(process.env.PATH || '')
+    const nodePath = pinned.nodePath ?? process.execPath;
+    const pathValue = String(pinned.pathValue ?? process.env.PATH ?? '')
         .split(delimiter)
         .filter((directory) => directory && isAbsolute(directory))
         .join(delimiter);

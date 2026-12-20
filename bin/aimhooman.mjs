@@ -1227,7 +1227,7 @@ function cmdStatus(args) {
         console.error(`aimhooman: cannot load enforcement state: ${e.message}`);
         return 20;
     }
-    const hooks = hookDiagnostics(repo);
+    const hooks = hookDiagnostics(repo, { compare: true });
     const installed = hooks.filter((hook) => hook.managed && hook.executable && hook.reachable)
         .map((hook) => hook.name);
     const hooksComplete = REQUIRED_GIT_HOOKS.every((name) => installed.includes(name));
@@ -1290,9 +1290,10 @@ function cmdStatus(args) {
     } else if (staged.floor) {
         console.log("warning:  HEAD's .aimhooman.json holds the hooks at strict until `aimhooman policy-review` records the staged change");
     }
-    console.log(`hooks:    ${hooksComplete ? installed.join(', ') : installed.length ? `${installed.join(', ')} (incomplete; run: aimhooman init)` : 'not installed (run: aimhooman init)'}`);
+    const outdatedHooks = hooks.filter((hook) => hook.managed && hook.outdated);
+    console.log(`hooks:    ${hooksComplete ? installed.join(', ') : installed.length ? `${installed.join(', ')} (incomplete; run: aimhooman init)` : 'not installed (run: aimhooman init)'}${outdatedHooks.length ? ' (written by an earlier release; run: aimhooman init)' : ''}`);
     for (const hook of hooks) {
-        console.log(`hook ${hook.name}: ${hook.managed ? 'managed' : 'not managed'}, ${hook.executable ? 'executable' : 'not executable'}, ${hook.reachable ? 'reachable' : hook.reason}`);
+        console.log(`hook ${hook.name}: ${hook.managed ? 'managed' : 'not managed'}, ${hook.executable ? 'executable' : 'not executable'}, ${hook.reachable ? `reachable${hook.reason ? `, ${hook.reason}` : ''}` : hook.reason}`);
     }
     console.log(`rules:    ${builtin} built-in${local ? ` + ${local} local` : ''}`);
     console.log(`overrides: ${overrides.allow.length} allow, ${overrides.deny.length} deny`);
@@ -1857,11 +1858,11 @@ function cmdDoctor(args) {
         console.log(`x overrides: ${error.message}`);
         ok = false;
     }
-    const hooks = hookDiagnostics(repo);
+    const hooks = hookDiagnostics(repo, { compare: true });
     const incompleteHooks = hooks.filter((hook) => !hook.managed || !hook.executable || !hook.reachable);
     if (incompleteHooks.length) console.log(`x hooks incomplete (${incompleteHooks.map((hook) => hook.name).join(', ')}; run: aimhooman init)`);
     for (const hook of hooks) {
-        if (!hook.managed || !hook.executable || !hook.reachable || hook.stale) {
+        if (!hook.managed || !hook.executable || !hook.reachable || hook.stale || hook.outdated) {
             console.log(`x ${hook.name} hook: ${hook.reason || 'not active'} (${hook.path})`);
             ok = false;
         } else {
