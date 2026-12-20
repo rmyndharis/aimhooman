@@ -322,6 +322,39 @@ test('an unchanged file over the per-file scan budget does not wedge commits tha
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a gap in the total scan budget stops the commit at the final guard, and raising the budget lets it land', () => {
+    // Only a file over the per-file limit is downgraded to a warning there: when the
+    // budget for the whole scan runs out, no later guard can read the skipped files,
+    // so the update is refused on every profile and the head stays where it was.
+    const dir = makeRepo('clean');
+    try {
+        writeFileSync(join(dir, 'one.txt'), 'a'.repeat(40));
+        writeFileSync(join(dir, 'two.txt'), 'b'.repeat(40));
+        execFileSync('git', ['add', 'one.txt', 'two.txt'], { cwd: dir });
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+
+        const stopped = spawnSync('git', ['commit', '-m', 'two files'], {
+            cwd: dir,
+            encoding: 'utf8',
+            env: { ...process.env, AIMHOOMAN_MAX_TOTAL_BYTES: '16' },
+        });
+        assert.equal(stopped.status, 128, stopped.stdout + stopped.stderr);
+        assert.match(stopped.stderr, /scan incomplete \(skipped: total-byte-limit=2 files\)/);
+        assert.match(stopped.stderr, /raise AIMHOOMAN_MAX_FILE_BYTES \/ AIMHOOMAN_MAX_TOTAL_BYTES/);
+        assert.match(stopped.stderr, /proposed commit [0-9a-f]{40} was rejected before refs changed/);
+        assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), head);
+        assert.equal(
+            execFileSync('git', ['diff', '--cached', '--name-only'], { cwd: dir, encoding: 'utf8' }).trim().split('\n').sort().join(),
+            'one.txt,two.txt',
+            'what was staged stays staged',
+        );
+
+        const landed = spawnSync('git', ['commit', '-m', 'two files'], { cwd: dir, encoding: 'utf8' });
+        assert.equal(landed.status, 0, landed.stdout + landed.stderr);
+        assert.doesNotMatch(landed.stderr, /scan incomplete/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('an oversized staged file still stops the strict profile', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aim-scan-budget-strict-'));
     try {

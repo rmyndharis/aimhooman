@@ -96,6 +96,11 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         : commitParents(repo, revision);
     const comparisons = parents.length ? parents : [null];
     const grouped = new Map();
+    // What each parent's diff holds, as path, object and mode. A merge answers for
+    // what it adds beyond the commits it merges, so an entry one parent already has
+    // the same way is left to the commit that made it.
+    const signature = (entry) => [entry.path, entry.oid || '', entry.mode || ''].join('\0');
+    const perParent = [];
 
     for (const parent of comparisons) {
         const args = [
@@ -105,7 +110,10 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         if (!parent) args.push('--root', commit);
         else args.push(parent, commit);
         args.push('--');
+        const seen = new Set();
+        perParent.push(seen);
         for (const entry of parseCommitDiff(gitBuffer(repo, args))) {
+            seen.add(signature(entry));
             const key = [entry.path, entry.sourcePath || '', entry.oid || '', entry.mode || '', entry.status].join('\0');
             const current = grouped.get(key);
             if (current) {
@@ -120,7 +128,9 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         }
     }
 
-    const entries = [...grouped.values()].sort(compareEntries);
+    const entries = [...grouped.values()]
+        .filter((entry) => perParent.every((seen) => seen.has(signature(entry))))
+        .sort(compareEntries);
     const metadata = objectMetadata(
         repo,
         entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid),

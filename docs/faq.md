@@ -73,8 +73,22 @@ after references are locked. It reads the message of each commit made in this cl
 however the branch moves (one commit, several, a merge, a forced move), and not the
 messages of history a fetch brought in or that someone else committed. A fetch from this
 repository itself (`git pull . side`) and an address given to the one command
-(`git -c user.email=x merge`) do not make a commit someone else's. A ref made by hand
-in `refs/remotes`, or a committer written into the commit, is still taken at its word.
+(`git -c user.email=x merge`) do not make a commit someone else's. A fetch holds a commit
+when the reflog of a remote-tracking ref that reaches it records a fetch, a pull or a
+clone, or, at `pre-push`, when `FETCH_HEAD` names it. A ref made with `git update-ref`
+or left by a push proves nothing, and neither does a ref whose reflog holds only such
+entries. Where Git keeps no reflog for remote-tracking refs (`core.logAllRefUpdates` off,
+the reftable format), a ref counts as fetched. A reflog message written by hand, a
+hand-written `FETCH_HEAD`, a fetch from another repository, or a committer written into
+the commit is still taken at its word; `strict` stops a block whatever that evidence
+says. What that history changes is still scanned, but only its author can change it, so
+on `clean` and `compliance` a block inside it is named and the update goes on. `strict`
+stops it, including in a clone that chose `strict` for itself when the commit carries a
+lower `.aimhooman.json`, and `pre-push` on `strict` reads the message of every commit a
+push sends. A scan with a gap stops on every profile, except one whose only gap is an
+oversized file. A merge answers for what it adds beyond the commits it merges.
+`pre-merge-commit` stops a merge only on `strict`; off strict the final guard reads what
+the merge adds.
 CI still scans the exact pushed or PR history:
 local hooks do not govern another clone, server-side updates, or history created before
 the guard was installed.

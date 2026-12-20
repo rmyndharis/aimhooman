@@ -261,8 +261,11 @@ test('the review-required rules print the bound review command as their fix', ()
     assert.equal(rules.length, reviewRequired.size, 'the review-required rule set moved');
     for (const rule of rules) {
         const fix = rule.remediation.join('\n');
-        assert.match(fix, /aimhooman review .* --head <commit>/, `${rule.id} must name the bound command`);
+        assert.match(fix, /aimhooman review \S+ --head HEAD /, `${rule.id} must name the staged form`);
+        assert.match(fix, /aimhooman review \S+ --head HEAD --commit <commit> /, `${rule.id} must name the form for a commit`);
         assert.equal(/aimhooman allow\b/.test(fix), false, `${rule.id} prints an unbound allow as its fix`);
+        // Both rules cover a file in any directory, so the command takes the path the finding names.
+        assert.equal(/aimhooman review [^<\s]/.test(fix), false, `${rule.id} names one path in a fix that covers many`);
     }
 });
 

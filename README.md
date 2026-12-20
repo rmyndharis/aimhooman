@@ -44,7 +44,10 @@ and the final ref boundary independently scans every commit introduced to `HEAD`
 branch. A block that survives repair stops the commit; an incomplete scan warns on
 `clean`/`compliance` and still vetoes at the final ref guard, unless the only gap is a
 file over the per-file size budget. `pre-push` scans what a push would send, so a commit
-pushed by raw object ID with `git push` cannot bypass the local guards.
+pushed by raw object ID with `git push` cannot bypass the local guards. History that came
+in from a teammate (a pull, a merge, a rebase onto fetched commits) can only be changed
+where it was made, so on `clean` and `compliance` a block inside it is named and the
+operation goes on; `strict` stops it.
 
 ```mermaid
 flowchart TD
@@ -56,11 +59,11 @@ flowchart TD
     DIRECT([Sequencer or direct ref path<br/>cherry-pick · rebase · fetch · worktree · update-ref]) --> REF
     PRE -->|clean: safe repair| MSG["commit-msg snapshots would-be tree,<br/>runs predecessor, then checks<br/>the message and pinned full tree"]
     PRE -->|strict violation or failed repair| BLOCK([Operation stops])
-    MSG -->|message and tree accepted| REF["reference-transaction prepared<br/>scans what each introduced commit changes<br/>(messages of commits made here, not fetched history)"]
+    MSG -->|message and tree accepted| REF["reference-transaction prepared<br/>scans what each introduced commit changes<br/>(messages of commits made here, not fetched history;<br/>off strict, fetched history is named, not stopped)"]
     MSG -->|unsafe or unrepairable| BLOCK
     REF -->|accepted| SHIP([Ref update commits])
     REF -->|violation or incomplete scan| BLOCK
-    PUSH([git push]) --> PREPUSH["pre-push<br/>scans every commit the push would send,<br/>messages included — even a push by raw object ID"]
+    PUSH([git push]) --> PREPUSH["pre-push<br/>scans every commit the push would send, even a push by raw object ID<br/>(a commit made elsewhere that a fetch holds is named, not stopped, off strict,<br/>and its message is read on strict only)"]
     PREPUSH -->|accepted| SENT([Objects leave for the remote])
     PREPUSH -->|violation| BLOCK
 
@@ -78,7 +81,7 @@ flowchart TD
 - **Prevent:** known AI artifacts go into `.git/info/exclude` on session start, so they never show in `git status`.
 - **Catch:** `pre-commit` unstages what slips through; `commit-msg` removes exact high-confidence attribution lines.
 - **Advise:** the plugin's `PreToolUse` reports paths early and denies protected commit/ref operations it cannot prove safe.
-- **Block:** `strict` cancels instead of repairing; on every profile the final ref guard stops an unscannable or blocked commit.
+- **Block:** `strict` cancels instead of repairing; on every profile the final ref guard stops an unscannable commit and a blocked commit made here, and on `clean` and `compliance` it names a block inside history that came in from elsewhere instead.
 
 ## Quick start
 

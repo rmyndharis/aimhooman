@@ -598,6 +598,47 @@ test('instruction review acknowledgments are bound to both path and current HEAD
     }
 });
 
+test('review of the first commit of a branch names the empty history through HEAD and nothing else', () => {
+    const repo = createRepo('strict');
+    try {
+        const initial = git(repo, ['rev-parse', 'HEAD']);
+        const trunk = git(repo, ['symbolic-ref', '--short', 'HEAD']);
+        git(repo, ['checkout', '-q', '--orphan', 'fresh']);
+        git(repo, ['rm', '-q', '-rf', '--cached', '.']);
+        writeFileSync(join(repo.root, 'AGENTS.md'), '# Shared instructions\n');
+        git(repo, ['add', 'AGENTS.md']);
+        const stagedOid = git(repo, ['rev-parse', ':AGENTS.md']);
+        // HEAD names no commit on this branch, and only the review of the staged change can name it.
+        for (const args of [
+            ['review', 'AGENTS.md', '--head', 'fresh'],
+            ['review', 'AGENTS.md', '--head', 'HEAD', '--commit', initial],
+        ]) {
+            const refused = run(repo, args);
+            assert.equal(refused.status, 20, `${args.join(' ')}\n${refused.stderr}`);
+            assert.match(refused.stderr, /does not resolve to a commit/);
+        }
+        const reviewed = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD', '--reason', 'first commit']);
+        assert.equal(reviewed.status, 0, reviewed.stderr);
+        const recorded = jsonOutput(run(repo, ['override', 'list', '--json'])).allow
+            .find((entry) => entry.target === 'AGENTS.md');
+        assert.equal(recorded.head, '0'.repeat(initial.length));
+        assert.equal(recorded.transition, 'staged');
+        assert.equal(recorded.newObjectId, stagedOid);
+        // Nothing staged for the path, and a branch with a commit names that commit, as before.
+        git(repo, ['rm', '-q', '--cached', 'AGENTS.md']);
+        const missing = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD']);
+        assert.equal(missing.status, 20, missing.stderr);
+        assert.match(missing.stderr, /missing from the selected Git snapshot/);
+        git(repo, ['checkout', '-q', '-f', trunk]);
+        git(repo, ['add', 'AGENTS.md']);
+        const onMain = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD']);
+        assert.equal(onMain.status, 0, onMain.stderr);
+        assert.ok(jsonOutput(run(repo, ['override', 'list', '--json'])).allow.some((entry) => entry.head === initial));
+    } finally {
+        cleanup(repo);
+    }
+});
+
 test('instruction review binds the exact staged blob and rejects absent, changed, copied, and conflicted targets', () => {
     const repo = createRepo('strict');
     try {

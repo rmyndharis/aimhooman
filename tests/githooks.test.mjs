@@ -2277,6 +2277,35 @@ test('a reference transaction starts Node only for the prepared phase of a branc
     }
 });
 
+// A commit on a detached HEAD moves HEAD itself, not a branch. The dispatcher has to
+// hand it to the guard: --no-verify skips pre-commit and commit-msg, so this is the
+// only check left between the commit and the ref.
+test('the installed dispatcher hands a commit made on a detached HEAD to the final guard', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-ref-detached-commit-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root });
+            git(root, ['checkout', '-q', '--detach']);
+            const head = git(root, ['rev-parse', 'HEAD']);
+            mkdirSync(join(root, '.claude'), { recursive: true });
+            writeFileSync(join(root, '.claude', 'session.json'), '{"session":"local"}\n');
+            git(root, ['add', '-f', '.claude/session.json']);
+
+            const commit = spawnSync('git', ['commit', '--no-verify', '-q', '-m', 'session state'], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(commit.status, 0, commit.stdout + commit.stderr);
+            assert.match(commit.stderr, /claude\.session-state/);
+            assert.match(commit.stderr, /was rejected before refs changed/);
+            assert.equal(git(root, ['rev-parse', 'HEAD']), head);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 // A path allowed in once (then un-allowed) used to block every later commit
 // on the branch, because the full-tree scan re-tried the inherited file on
 // each new commit. Judging by the change set instead means an unrelated edit

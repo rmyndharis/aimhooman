@@ -69,8 +69,11 @@ predecessor. For
 index change cannot select a weaker policy. The prepared reference transaction is the
 last local check for cherry-pick, revert, rebase, `git am`, fetch/worktree branch
 creation, and direct branch-ref updates. The `pre-push` hook scans every commit a push
-would introduce — including one pushed by raw object ID, which moves no local branch
-and therefore never passes the reference-transaction guard. Only `git push` runs
+would introduce, including one pushed by raw object ID, which moves no local branch
+and therefore never passes the reference-transaction guard. The message of a commit
+someone else made that a fetch already holds is not read, except by `pre-push` on
+`strict`, and neither guard stops `clean` or `compliance` for what it changes (see
+below). Only `git push` runs
 `pre-push`: `git send-pack` and `git http-push` run no hook, and the message of an
 annotated tag or a note is not scanned, so the CI range check stays the boundary for
 those. Every profile stops if a
@@ -103,6 +106,23 @@ when a scan is incomplete; `strict` exits 31 instead. The final ref guards
 veto what they cannot fully scan — with one carve-out: a scan whose only gap is a
 file over the per-file size budget warns and continues on `clean`/`compliance`,
 because path rules still covered that file.
+
+History that came in from elsewhere can only be changed where it was made. A commit
+someone else made that a fetch already holds, brought in by a pull, a merge, a
+rebase onto fetched commits or a push of such a branch, is scanned for what it changes;
+its message is read only by `pre-push` on `strict`, which reads the message of every
+commit a push sends. A fetch holds a commit when the reflog of a remote-tracking ref that
+reaches it records a fetch, a pull or a clone, or, at `pre-push`, when `FETCH_HEAD` names
+it. A ref made with `git update-ref` or left by a push does not count; where Git keeps no
+reflog for remote-tracking refs (`core.logAllRefUpdates` off, the reftable format), a ref
+counts as fetched. On `clean` and `compliance` a block inside such a commit is named in a
+note and the operation goes on. `strict` stops it, whether this clone chose it or the
+project policy requires it, pointing at `aimhooman allow <path>` and at the commands that
+end the operation under way. A commit made here, a commit a clone refused earlier, and a
+scan with a gap other than an oversized file are stopped as before. A merge answers for
+what it adds beyond the commits it merges, so a path the other side already holds is not
+charged to the merge. `pre-merge-commit` stops a merge only on `strict`; on `clean` and
+`compliance` the final guard reads what the merge adds.
 
 Machine reports use `schema_version: 1` and include target policy identity, completeness,
 scan statistics, commit and object metadata. Schemas are published in [`schemas/`](../schemas/).

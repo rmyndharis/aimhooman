@@ -23,6 +23,7 @@ import {
     recordPrecommitClean,
     repairStagedBlocks,
     recordReviewsShown,
+    acknowledgedByReview,
     resolveIntroduced,
     scanProposedCommits,
     warnIncompleteOnce,
@@ -31,6 +32,7 @@ import {
     GitRevisionError,
     gitConfig,
     ignoredByPatterns,
+    mergeHeads,
     openRepo,
     readCommitPath,
     readStagedPath,
@@ -38,6 +40,7 @@ import {
     refObjectId,
     stagedTreeSha,
     symbolicHead,
+    unbornHead,
     withIndexFromTree,
 } from '../src/gitx.mjs';
 import { loadConfig, loadOverrides, loadProjectPolicy, normalizeOverrideTarget, saveConfig, saveOverrides } from '../src/state.mjs';
@@ -322,6 +325,16 @@ function cmdPrecommit(args) {
     const repo = tryRepo();
     if (!repo) { console.error('aimhooman: not a git repository'); return 30; }
     const limits = scanLimits();
+    // pre-merge-commit runs after Git has computed the merge, and the commit takes
+    // its tree from that result: a path unstaged here stays in the commit and leaves
+    // a staged deletion behind. The merge heads are not written yet either. Off
+    // strict, the final guard reads what the merge adds and every commit it brings
+    // in; strict stops the merge here.
+    if (process.env.AIMHOOMAN_ACTIVE_HOOK === 'pre-merge-commit') {
+        let mergeProfile = 'strict';
+        try { mergeProfile = resolveStagedPolicy(repo).policy.profile; } catch { /* the scan below reports it */ }
+        if (mergeProfile !== 'strict') return dispatchHooksChanged(repo, mergeProfile) ? 20 : 0;
+    }
     let scan;
     try {
         scan = scanGitTarget(repo, { kind: 'staged', limits });
@@ -372,6 +385,18 @@ function cmdPrecommit(args) {
     if (profile === 'strict') {
         process.stderr.write(human(allFindings, tone()));
         if (!scan.complete) process.stderr.write(incompleteMessage(scan));
+        // Unstaging a path the other side holds would not get the merge past the
+        // final guard, which reads the commits being merged.
+        if (process.env.AIMHOOMAN_ACTIVE_HOOK === 'pre-merge-commit' || mergeHeads(repo).length) {
+            const open = blocks.filter((finding) => !acknowledgedByReview(finding));
+            const way = !open.length
+                ? 'the review above acknowledges the path here'
+                : open.length === blocks.length
+                    ? "for a path the other side of this merge already holds, 'aimhooman allow <path>' lets it through here"
+                    : "the review above acknowledges the paths it covers, and for another path the other side of this merge already holds, "
+                        + "'aimhooman allow <path>' lets it through here";
+            process.stderr.write(`aimhooman: ${way}; 'git merge --abort' ends the merge\n`);
+        }
         return 10;
     }
     const paths = [...new Set(blocks.map((f) => f.path).filter(Boolean))];
@@ -643,14 +668,20 @@ function cmdPushcheck(args) {
         return 30;
     }
     let commits;
+    // What a fetch by address left in FETCH_HEAD holds as much as a remote-tracking ref.
+    const fetchedTips = fetchHeadObjects(repo);
     try {
-        // Every pushed commit gets its message scanned (final `true`):
-        // publishing is the act being gated, and a rejected commit pushed by
-        // raw oid has no local branch to vouch for its message. Reachability
-        // trust stays with refs/heads/*, exactly as in refcheck — remote
+        // Publishing is the act being gated, so every commit a push sends is read
+        // unless someone else made it and a fetch holds it: a rejected commit
+        // pushed by raw oid has no local branch to vouch for its message, and one
+        // a remote already has is not the developer's to fix. Reachability
+        // trust stays with refs/heads/*, exactly as in refcheck: remote
         // tracking refs arrive ungated via fetch.
-        commits = resolveIntroduced(repo, updates, { includeStagedContexts: false, authorship: false })
-            .map(([revision, reviewContexts]) => [revision, reviewContexts, true]);
+        commits = resolveIntroduced(repo, updates, {
+            includeStagedContexts: false,
+            authorship: 'received',
+            fetchedTips,
+        });
     }
     catch (error) {
         console.error(`aimhooman: cannot resolve pushed commits: ${error.message}`);
@@ -660,6 +691,9 @@ function cmdPushcheck(args) {
         limits: scanLimits(),
         // Reviews showed when each commit was made; a push repeats nothing.
         printReviews: false,
+        receivedAdvisory: true,
+        pushing: true,
+        fetchedTips,
         rejectNote: (revision) =>
             `aimhooman: push of commit ${revision} was rejected before any objects were sent\n`,
     });
@@ -794,13 +828,18 @@ function cmdRefcheck(args) {
         console.error(`aimhooman: cannot resolve proposed commits: ${error.message}`);
         return 30;
     }
+    // git am keeps its state in the same directory but runs no pre-commit.
+    const rebasing = ['rebase-merge', join('rebase-apply', 'rebasing')].some((path) => existsSync(join(repo.gitDir, path)));
     const code = scanProposedCommits(repo, commits, {
         limits: scanLimits(),
         afterPrecommit: true,
         fetchedTips,
-        // A rebase replays commits whose reviews showed when they were made.
-        // git am keeps its state in the same directory but runs no pre-commit.
-        printReviews: !['rebase-merge', join('rebase-apply', 'rebasing')].some((path) => existsSync(join(repo.gitDir, path))),
+        receivedAdvisory: true,
+        // A rebase replays commits whose reviews showed when they were made, and it
+        // moves HEAD onto what came in before it replays anything: the note for that
+        // history was printed then, not again for the branch update that ends it.
+        printReviews: !rebasing,
+        receivedNote: !(rebasing && updates.every(({ ref }) => ref.startsWith('refs/heads/'))),
         rejectNote: (revision) =>
             `aimhooman: proposed commit ${revision} was rejected before refs changed\n`
             // The vetoed commit stays in the object store: the ref never
@@ -812,8 +851,9 @@ function cmdRefcheck(args) {
             + "if nothing else references it, 'git gc --prune=now' removes it when you are done inspecting\n"
             // Git writes the work tree and the index before it asks for the ref.
             + "aimhooman: note: the work tree and index may already show the rejected commit; 'git status' shows what is left, "
-            + "'git merge --abort' ends a merge, and 'git reset --hard HEAD' returns the files to the current commit "
-            + 'and discards uncommitted changes\n',
+            + "'git merge --abort', 'git rebase --abort', 'git cherry-pick --abort', 'git revert --abort' or "
+            + "'git am --abort' ends the operation under way, and 'git reset --hard HEAD' returns the files "
+            + 'to the current commit and discards uncommitted changes\n',
     });
     if (code !== 0) return code;
     // The reference-transaction hook is the last veto point. If its chained
@@ -1448,7 +1488,10 @@ function cmdReview(args) {
     }
     const target = normalizeOverrideTarget(positionals[0]);
     if (!target) throw new ArgumentError('review target must not be empty');
-    const head = resolveCommit(repo, options.head);
+    // The first commit of a branch is made on a HEAD that names nothing: the review of the
+    // change staged for it names the all-zero ID Git gives the hooks for that branch.
+    const unborn = !options.commit && options.head === 'HEAD' ? unbornHead(repo) : null;
+    const head = unborn ?? resolveCommit(repo, options.head);
     const { engine } = newEngineWithDiagnostics('strict', repo.stateDir);
     const finding = engine.checkPaths([target])[0];
     const instruction = finding?.matchedRuleIds?.includes('generic.agent-instructions');
@@ -1472,7 +1515,7 @@ function cmdReview(args) {
     } else {
         transition = 'staged';
         reviewed = readStagedPath(repo, target);
-        if (reviewed.status === 'missing') {
+        if (reviewed.status === 'missing' && !unborn) {
             const baseline = readCommitPath(repo, head, target);
             if (baseline.status === 'present') tombstone = true;
         }
@@ -1546,7 +1589,10 @@ function cmdPolicyReview(args) {
     let oldPolicies;
     let newPolicy;
     if (options.staged) {
-        oldPolicies = [resolvePolicy(repo, { target: 'commit', revision: head, tolerant: true })];
+        // A merge waiting for its commit replaces the policy of every commit it merges, not only HEAD's.
+        oldPolicies = [head, ...mergeHeads(repo)].map((revision) => (
+            resolvePolicy(repo, { target: 'commit', revision, tolerant: true })
+        ));
         newPolicy = resolvePolicy(repo, { target: 'staged' });
     } else {
         const transitionInfo = commitParents(repo, transition);

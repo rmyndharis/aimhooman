@@ -14,15 +14,18 @@ import {
     stagedRenameSources,
     stagedTreeSha,
     committerAddresses,
+    fetchEvidence,
     fetchHeld,
     fetchedCommit,
     localCommitters,
     onLocalBranch,
+    symbolicHead,
+    unbornHead,
     unstagePaths,
 } from './gitx.mjs';
 import { installedHooks } from './githooks.mjs';
-import { commitParents } from './history-scan.mjs';
-import { scanGitTarget } from './scan-target.mjs';
+import { commitParents, resolveCommit } from './history-scan.mjs';
+import { chosenStrict, scanGitTarget } from './scan-target.mjs';
 import {
     emitDiagnostics,
     exitCode,
@@ -52,6 +55,9 @@ export function dispatchHooksChanged(repo, profile) {
     );
     return true;
 }
+
+// The rule of the finding a policy change raises: it is acknowledged, not allowed or repaired.
+const POLICY_RULE = 'generic.project-policy';
 
 // One oversized file trips the same non-blocking "scan incomplete" warning in
 // up to three hooks of a single commit (pre-commit, commit-msg, the final ref
@@ -225,6 +231,27 @@ export function repairStagedBlocks(repo, blocks, paths) {
     };
 }
 
+// The heads a review of the staged change can name for the commit that becomes the
+// tip: the tip it is made on top of, or, for an amend, the tip it replaces and the
+// parent the two rest on. A root rests on nothing, and the review of the first commit
+// of a branch names the all-zero ID Git gives the hooks for it.
+function stagedHeads(repo, update, revision) {
+    const { parents } = commitParents(repo, revision);
+    if (/^0+$/.test(update.oldObjectId)) {
+        const unborn = !parents.length && update.ref === symbolicHead(repo) ? unbornHead(repo) : null;
+        return unborn ? [unborn] : [];
+    }
+    if (parents.includes(update.oldObjectId)) return [update.oldObjectId];
+    try {
+        const replaced = commitParents(repo, update.oldObjectId).parents;
+        return replaced.length === parents.length && replaced.every((parent) => parents.includes(parent))
+            ? [update.oldObjectId, ...(parents.length ? parents : ['0'.repeat(update.oldObjectId.length)])]
+            : [];
+    } catch {
+        return [];
+    }
+}
+
 // resolveIntroduced maps each proposed update to the commits it introduces,
 // with the review contexts and local-authorship flags the scan needs. Shared
 // by refcheck (local ref updates) and pushcheck (about-to-be-pushed refs).
@@ -244,34 +271,53 @@ export function resolveIntroduced(repo, updates, {
     // new branch pulled in by `gh pr checkout` or `git fetch`, a merge of
     // fetched history, imports other people's commit text the developer cannot
     // change, and scanning it only blocks the review. authorship off skips the
-    // lookups for a caller that reads every message (pre-push).
+    // lookups for a caller that reads every message. 'received' is for a push,
+    // which sends everything it introduces: a commit is the developer's unless
+    // someone else made it and a fetch holds it.
     const authored = new Set();
+    const received = new Set();
     const refused = refusedCommits(repo);
+    let currentHead;
+    const knownTips = ({ oldObjectId }) => {
+        if (currentHead === undefined) {
+            try { currentHead = resolveCommit(repo, 'HEAD'); } catch { currentHead = null; }
+        }
+        return [/^0+$/.test(oldObjectId) ? null : oldObjectId, currentHead].filter(Boolean);
+    };
     for (const update of updates) {
         const introduced = introducedCommits(repo, [update], { firstBranchFromRemotes });
         if (authorship) {
-            for (const revision of authoredHere(repo, update, introduced, fetchedTips)) authored.add(revision);
+            const told = provenance(repo, update, introduced, fetchedTips);
+            if (authorship === 'received') {
+                for (const revision of introduced) if (!told.received.has(revision)) authored.add(revision);
+            } else {
+                for (const revision of told.authored) authored.add(revision);
+            }
+            for (const revision of told.received) received.add(revision);
         }
         for (const revision of introduced) {
-            if (refused.has(revision)) authored.add(revision);
+            // A commit this clone refused keeps its place whoever committed it.
+            if (refused.has(revision)) {
+                authored.add(revision);
+                received.delete(revision);
+            }
             const contexts = contextsByCommit.get(revision) || [];
-            contexts.push({
-                head: update.newObjectId,
-                storedTransition: revision,
-                scanTransition: revision,
-            });
+            // The new tip of a merge or a rebase is written again each time it is tried,
+            // so nobody can name it ahead of the update. The tip the ref held and the
+            // HEAD the developer sees stay where they are, and a review may name them.
+            for (const head of new Set([update.newObjectId, ...knownTips(update)])) {
+                contexts.push({ head, storedTransition: revision, scanTransition: revision });
+            }
             // A staged review is bound to the exact old tip. It can be
             // carried into the final full-snapshot scan only for the direct
             // proposed tip whose parent is that old tip, never for an
-            // intermediate commit or a newly created branch ancestry.
-            if (includeStagedContexts && revision === update.newObjectId && !/^0+$/.test(update.oldObjectId)) {
-                const { parents } = commitParents(repo, revision);
-                if (parents.includes(update.oldObjectId)) {
-                    contexts.push({
-                        head: update.oldObjectId,
-                        storedTransition: 'staged',
-                        scanTransition: revision,
-                    });
+            // intermediate commit or a newly created branch ancestry. An
+            // amend builds on the parents of the tip it replaces: a review of
+            // the staged change names that tip, or the parent both rest on.
+            // The first commit of a branch has no ancestry at all.
+            if (includeStagedContexts && revision === update.newObjectId) {
+                for (const head of stagedHeads(repo, update, revision)) {
+                    contexts.push({ head, storedTransition: 'staged', scanTransition: revision });
                 }
             }
             contextsByCommit.set(revision, contexts);
@@ -281,6 +327,7 @@ export function resolveIntroduced(repo, updates, {
         revision,
         reviewContexts,
         authored.has(revision),
+        received.has(revision),
     ]);
 }
 
@@ -295,22 +342,73 @@ export function resolveIntroduced(repo, updates, {
 // FETCH_HEAD and need not have a remote-tracking ref, so someone else's is
 // enough there. A commit whose committer cannot be read counts as made here, and
 // without an identity here nothing is told apart by committer, so a fetch decides.
-export function authoredHere(repo, { oldObjectId }, introduced, fetchedTips) {
-    if (!introduced.length) return [];
+export function authoredHere(repo, update, introduced, fetchedTips) {
+    return provenance(repo, update, introduced, fetchedTips).authored;
+}
+
+// receivedHere names the commits an update introduces that came in from elsewhere:
+// someone else committed them and a fetch holds them. Narrower than "not written
+// here": a commit whose committer does not match this clone is still the
+// developer's to answer for unless a remote already has it, and a commit this
+// identity made, held by a fetch from another machine of its own, is still its
+// developer's to answer for. Without an identity here nothing is told apart by
+// committer, so a fetch decides.
+export function receivedHere(repo, update, introduced, fetchedTips) {
+    return provenance(repo, update, introduced, fetchedTips).received;
+}
+
+// One look at who committed what an update introduces and what a fetch holds,
+// for the two questions above: a pull can bring in hundreds of commits, and each
+// question would run the same git calls.
+function provenance(repo, { oldObjectId }, introduced, fetchedTips) {
+    if (!introduced.length) return { authored: [], received: new Set() };
     const local = localCommitters(repo);
     const addresses = local.size ? committerAddresses(repo, introduced) : new Map();
     const elsewhere = (revision) => addresses.has(revision) && !local.has(addresses.get(revision));
     const old = /^0+$/.test(oldObjectId) ? null : oldObjectId;
-    if (old && introduced.length === 1) {
-        const [only] = introduced;
-        const received = (!local.size || elsewhere(only)) && fetchHeld(repo, [only], fetchedTips, old).has(only);
-        return received ? [] : [only];
-    }
-    // A pull can bring in hundreds of commits: the fetch is asked about once, and
-    // only for the ones this identity committed.
-    const mine = introduced.filter((revision) => !elsewhere(revision));
-    const held = fetchHeld(repo, mine, fetchedTips, old);
-    return mine.filter((revision) => !held.has(revision));
+    // A commit this identity made on top of the old tip needs no word from the fetch: it
+    // is the developer's either way, so an ordinary commit costs no look at the refs.
+    const single = old && introduced.length === 1;
+    const asked = single ? introduced.filter((revision) => !local.size || elsewhere(revision)) : introduced;
+    const held = asked.length ? fetchHeld(repo, asked, fetchedTips, old) : new Set();
+    const received = new Set(introduced.filter((revision) => (!local.size || elsewhere(revision)) && held.has(revision)));
+    if (single) return { authored: received.size ? [] : introduced, received };
+    return { authored: introduced.filter((revision) => !elsewhere(revision) && !held.has(revision)), received };
+}
+
+// Whether a review can acknowledge a finding: a policy change, or a rule whose advice has a line
+// for one bound to a commit. Such a path is never let through with a bare allow, which would
+// exempt it from every later commit too.
+export const acknowledgedByReview = (finding) => finding.ruleId === POLICY_RULE
+    || (finding.remediation || []).some((line) => line.includes('<commit>'));
+
+// What a finding's advice can honestly say for one commit. A review of the staged
+// path needs the change in the index, which the guard binds only for a commit made
+// here on top of the tip HEAD names (or the first one of a branch); a commit someone
+// else made, or one that already exists, is acknowledged by naming it. Where HEAD
+// names no tip yet, that review names the tip the update leads to. Advice with no
+// such line is left as the rule wrote it for a commit made here, and dropped for one
+// made elsewhere, except a policy change, which keeps the review that acknowledges it.
+function adviceFor(repo, revision, contexts, authoredLocally) {
+    const known = Array.isArray(contexts) ? contexts : [];
+    let head = null;
+    try { head = resolveCommit(repo, 'HEAD'); } catch { /* HEAD names no commit yet */ }
+    const stored = (context) => context?.storedTransition ?? context?.transition;
+    const here = head ?? unbornHead(repo);
+    const staged = authoredLocally && known.some((context) => stored(context) === 'staged' && context.head === here);
+    const tip = head ? null : known.find((context) => stored(context) === revision)?.head;
+    const named = (line) => line.includes('<commit>');
+    return (finding) => {
+        const lines = finding.remediation || [];
+        if (!lines.some(named)) {
+            return authoredLocally || finding.ruleId === POLICY_RULE ? finding : { ...finding, remediation: [] };
+        }
+        const kept = staged ? lines : lines.filter(named);
+        return {
+            ...finding,
+            remediation: tip ? kept.map((line) => (named(line) ? line.replaceAll('--head HEAD', `--head ${tip}`) : line)) : kept,
+        };
+    };
 }
 
 // scanProposedCommits scans each introduced commit and returns the first
@@ -320,16 +418,42 @@ export function authoredHere(repo, { oldObjectId }, introduced, fetchedTips) {
 // validated at the surface. afterPrecommit marks the final guard of a commit,
 // whose tree pre-commit may already have reported, and fetchedTips what it
 // knows came in by a fetch; printReviews off keeps advisory reviews quiet where
-// they were shown when the commit was made.
+// they were shown when the commit was made. receivedAdvisory is for the guard on
+// a ref update: off strict, what a commit made elsewhere carries is named and the
+// update goes on, since nothing here can change that commit. pushing is for the
+// guard on a push, which hands what it names to others: strict reads every message
+// of it, where the guard on a ref update leaves out those of history it received.
+// receivedNote off keeps that note quiet where the update repeats what an earlier one
+// of the same operation already named.
 export function scanProposedCommits(repo, commits, {
     rejectNote,
     limits = {},
     afterPrecommit = false,
     printReviews = true,
     fetchedTips = [],
+    receivedAdvisory = false,
+    receivedNote = true,
+    pushing = false,
 }) {
     const reviews = [];
-    for (const [revision, reviewContexts, authoredLocally] of commits) {
+    const received = [];
+    // A clone that chose strict for itself is not told otherwise by the policy a commit
+    // from elsewhere carries: that commit is judged by its own, and what it brings in
+    // still stops here.
+    const strictHere = receivedAdvisory && chosenStrict(repo);
+    let evidence;
+    const remoteRefs = () => (evidence ??= fetchEvidence(repo));
+    // The first refusal. Commits that came in from elsewhere and that only a review can
+    // acknowledge are read on after it, so that an update over several of them is refused
+    // once, naming each, instead of once per commit.
+    let refused = null;
+    const conclude = () => {
+        if (rejectNote) process.stderr.write(rejectNote(refused.revision));
+        return refused.code;
+    };
+    // A commit tuple names whether the developer wrote it and whether it came in from
+    // elsewhere; a caller that says only the first takes every other commit as received.
+    for (const [revision, reviewContexts, authoredLocally, receivedFlag = !authoredLocally] of commits) {
         let scan;
         try {
             scan = scanGitTarget(repo, {
@@ -337,14 +461,15 @@ export function scanProposedCommits(repo, commits, {
                 revision,
                 reviewContexts,
                 policyMigrationContexts: reviewContexts,
+                madeHere: authoredLocally,
                 limits,
-                messageScope: authoredLocally ? 'commit' : 'changes-only',
+                messageScope: authoredLocally ? 'commit' : pushing ? 'changes-unless-strict' : 'changes-only',
                 // A policy file that a commit made here adds cannot lower a strict
                 // profile this clone chose. What a fetch brought in was not made
                 // here, whoever committed it: a pull of the user's own commits from
                 // another machine is history, and it still rules.
                 localStrictFloor: () => Boolean(afterPrecommit && authoredLocally)
-                    && !fetchedCommit(repo, revision, fetchedTips),
+                    && !fetchedCommit(repo, revision, fetchedTips, remoteRefs()),
                 // This guard runs over history the developer is receiving, not
                 // writing. A policy it cannot parse must not wedge every pull,
                 // merge and reset with no way forward.
@@ -353,15 +478,23 @@ export function scanProposedCommits(repo, commits, {
         }
         catch (error) {
             console.error(`aimhooman: cannot scan proposed commit ${revision}: ${error.message}`);
-            return expectedErrorCode(error);
+            return refused ? conclude() : expectedErrorCode(error);
         }
         emitDiagnostics(scan.diagnostics);
+        // A veto leaves the work tree and index half written for a commit nobody here
+        // can reword or revert, so off strict the blocks of a commit someone else made
+        // and a fetch holds are named once the update is through.
+        const blocked = receivedAdvisory && receivedFlag && !authoredLocally && scan.profile !== 'strict' && !strictHere
+            ? scan.findings.filter((finding) => finding.decision === 'block')
+            : [];
+        const named = blocked.length && fetchedCommit(repo, revision, fetchedTips, remoteRefs()) ? blocked : [];
+        const stopping = named.length ? scan.findings.filter((finding) => !named.includes(finding)) : scan.findings;
         // The reference transaction is the final boundary --no-verify cannot
         // skip, so an incomplete scan vetoes the update on every profile, even
         // though earlier guards let frictionless profiles through with a
         // warning. The single carve-out (a size-limit-only gap, see exitCode)
         // warns here instead of vetoing.
-        const code = exitCode(scan.findings, scan.profile, scan.complete, {
+        const code = exitCode(stopping, scan.profile, scan.complete, {
             failClosedIncomplete: true,
             incompleteReasons: scan.incomplete_reasons,
             advisoryReviews: true,
@@ -369,18 +502,37 @@ export function scanProposedCommits(repo, commits, {
         if (code !== 0) {
             // A commit a fetch holds was made elsewhere; ledgering it would close every other
             // route to it, and it can only be reworded where it was made.
-            const fetched = afterPrecommit && authoredLocally && fetchedCommit(repo, revision, fetchedTips);
+            const fetched = afterPrecommit && authoredLocally && fetchedCommit(repo, revision, fetchedTips, remoteRefs());
             if (afterPrecommit && authoredLocally && !fetched) recordRefusedCommit(repo, revision);
-            process.stderr.write(human(scan.findings, tone()));
+            // The repair advice assumes a staged path, and a commit made elsewhere has none
+            // here; a policy change keeps the review that acknowledges it.
+            const advise = adviceFor(repo, revision, reviewContexts, authoredLocally);
+            process.stderr.write(human(stopping.map(advise), tone()));
             if (!scan.complete) process.stderr.write(incompleteMessage(scan));
             if (fetched) {
                 process.stderr.write(
                     'aimhooman: this commit came in with a fetch; its message has to be reworded where it was made\n',
                 );
             }
-            if (rejectNote) process.stderr.write(rejectNote(revision));
-            return code;
+            const blocks = authoredLocally
+                ? []
+                : stopping.filter((finding) => finding.decision === 'block' && finding.ruleId !== POLICY_RULE);
+            if (blocks.length) {
+                const open = blocks.filter((finding) => !acknowledgedByReview(finding));
+                const way = !open.length
+                    ? 'the review above acknowledges it here'
+                    : open.length === blocks.length
+                        ? "'aimhooman allow <path>' lets a path through here"
+                        : "the review above acknowledges the paths it covers, and 'aimhooman allow <path>' lets another path through here";
+                process.stderr.write(`aimhooman: this commit was made elsewhere and can only be changed there; ${way}\n`);
+            }
+            refused ??= { code, revision };
+            const reviewable = !authoredLocally && scan.complete
+                && stopping.every((finding) => finding.decision !== 'block' || acknowledgedByReview(finding));
+            if (!reviewable) break;
+            continue;
         }
+        received.push(...named);
         // What is left is advisory reviews, and they are still named. pre-commit
         // prints them, but a commit made with --no-verify or by cherry-pick never
         // ran it. Commits brought in from elsewhere are not the developer's to
@@ -388,7 +540,7 @@ export function scanProposedCommits(repo, commits, {
         if (printReviews && authoredLocally && scan.findings.length
             && !(afterPrecommit && (reviewsShown(repo, commitTree(repo, revision))
                 || onLocalBranch(repo, revision)
-                || fetchedCommit(repo, revision, fetchedTips)))) {
+                || fetchedCommit(repo, revision, fetchedTips, remoteRefs())))) {
             reviews.push(...scan.findings);
         }
         if (!scan.complete) {
@@ -397,8 +549,19 @@ export function scanProposedCommits(repo, commits, {
             warnIncompleteOnce(repo, commitTree(repo, revision), scan);
         }
     }
+    if (refused) return conclude();
     if (reviews.length) process.stderr.write(human(reviews, tone()));
+    if (received.length && receivedNote) process.stderr.write(receivedNotice(received));
     return 0;
+}
+
+// receivedNotice names what history that came in from elsewhere carries. Shown as
+// reviews and without repair advice: the update went through, and the commits can
+// only be changed where they were made.
+function receivedNotice(findings) {
+    return 'aimhooman: note: history that came in from elsewhere carries paths kept out of commits made here; it was not stopped\n'
+        + human(findings.map((finding) => ({ ...finding, decision: 'review', remediation: [] })), tone())
+        + "aimhooman: note: 'aimhooman allow <path>' stops this note for a path\n";
 }
 
 // commitTree reads a commit's tree for the notice dedup above, or null when
