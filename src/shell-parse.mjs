@@ -401,6 +401,7 @@ function parseGitLine(command, initialCwd, posix = true) {
     };
     let unreadable = payloadUnreadable(cmd);
     let setNames;
+    const wordReads = new Map();
     let assignedHooks;
     // Whether a unit reads its own input as code (a bare sh, python -), for the
     // >( ) that holds one; and the text echo and printf units write to files.
@@ -936,7 +937,7 @@ function parseGitLine(command, initialCwd, posix = true) {
                     }, unwrapped.cwd);
                 }
             } else if (dynamicName) {
-                const word = expandedWordRuns(toks, () => (setNames ??= namesSetIn(cmd)), unwrapped.cwd);
+                const word = expandedWordRuns(toks, () => (setNames ??= namesSetIn(cmd)), unwrapped.cwd, wordReads);
                 for (const note of word.notes) commands.push({ ...note, cwd: unwrapped.cwd });
                 if (word.payload !== null) {
                     const ran = parseGit(word.payload, unwrapped.cwd);
@@ -3893,7 +3894,16 @@ function guardTamperNotes(ran, withAdmin = false) {
 // core.hooksPath ...) or change the guard's state are tamper and come back in
 // notes, as does an aimhooman command a substitution names. payload is the text
 // of a -c option, which a shell the line does not name runs.
-function expandedWordRuns(rawTokens, setNames, cwd) {
+function expandedWordRuns(rawTokens, setNames, cwd, reads) {
+    // One expanded word repeated down a line gets its arguments read once; the last few are kept.
+    const read = (text) => {
+        const key = `${cwd}\0${text}`;
+        if (!reads.has(key)) {
+            if (reads.size >= 32) reads.clear();
+            reads.set(key, parseGit(text, cwd));
+        }
+        return reads.get(key);
+    };
     const tokens = wholeCommandWord(rawTokens);
     const word = tokens[0];
     const args = tokens.slice(1);
@@ -3916,7 +3926,7 @@ function expandedWordRuns(rawTokens, setNames, cwd) {
     if (/(?:^|[^a-z])git(?![a-z])/i.test(word)) {
         // $GIT status reads like git status; anything glued to it can hide more.
         if (!args.length || !/^\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(word)) return result(true);
-        const ran = parseGit(['git', ...args].map(quoteShellWord).join(' '), cwd);
+        const ran = read(['git', ...args].map(quoteShellWord).join(' '));
         notes.push(...guardTamperNotes(ran));
         return result(Boolean(ran.unreadable) || ran.commands.some(isGuardedCandidate));
     }
@@ -3924,14 +3934,14 @@ function expandedWordRuns(rawTokens, setNames, cwd) {
         if (!setNames().has(name)) continue;
         const value = setNames().get(name);
         if (!value || (word !== `$${name}` && word !== `\${${name}}`)) return result(true);
-        const ran = parseGit([value, ...args].map(quoteShellWord).join(' '), cwd);
+        const ran = read([value, ...args].map(quoteShellWord).join(' '));
         notes.push(...guardTamperNotes(ran));
         return result(Boolean(ran.unreadable) || ran.commands.some(isGuardedCandidate));
     }
     // On its own it can hold a whole command, unless a literal start makes it a
     // path to one program, as in ./$SCRIPT.
     if (!args.length) return result(/^[$`]/.test(word));
-    const ran = parseGit(['git', ...args].map(quoteShellWord).join(' '), cwd);
+    const ran = read(['git', ...args].map(quoteShellWord).join(' '));
     notes.push(...guardTamperNotes(ran));
     // Without an option, or a word that can become one, nothing skips a hook.
     if (!args.some((token) => token.startsWith('-') || mayExpandToOption(token))) return result(false);

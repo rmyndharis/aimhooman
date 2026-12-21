@@ -5463,6 +5463,16 @@ test('large commands are decided in time proportional to their length', async ()
     }
 });
 
+test('an expanded command word repeated down a line is judged each time with its own arguments', () => {
+    const tamper = '$G config core.hooksPath /dev/null';
+    const tampers = (line) => parseGit(line).commands.filter((candidate) => candidate.verb === 'aimhooman-hooks').length;
+    // Alternating arguments: the reading kept for one cannot stand in for the other.
+    assert.equal(tampers(`${`$G status; ${tamper}; `.repeat(30)}$G status`), 30);
+    // More distinct arguments than are kept: the first reading is dropped and made again.
+    const others = Array.from({ length: 40 }, (_, index) => `$G log -${index + 1}`).join('; ');
+    assert.equal(tampers(`${tamper}; ${others}; ${tamper}`), 2);
+});
+
 test('standalone commands that remove or redirect Git hooks are refused while reads and repairs pass', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-standalone-tamper-${profile}-`);
