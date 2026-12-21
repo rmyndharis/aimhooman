@@ -10,8 +10,11 @@ import { gitReadOnlyRefCommand, hasUnquotedPipe, shellUnits, stripShellComments,
 
 const CLI = join(process.cwd(), 'bin/aimhooman.mjs');
 
+// A path as the shell reads it. Windows spells one with backslashes, which the shell takes for escapes.
+const shellPath = (value) => value.replaceAll('\\', '/');
+
 function makeRepo(profile) {
-    const dir = mkdtempSync(join(tmpdir(), `aim-lines-${profile}-`));
+    const dir = shellPath(mkdtempSync(join(tmpdir(), `aim-lines-${profile}-`)));
     mkdirSync(dir, { recursive: true });
     execFileSync('git', ['init', '-q'], { cwd: dir });
     execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
@@ -576,8 +579,8 @@ test('a $((...)) over numbers and names is a number: its comparisons are not red
 });
 
 test('Git written inside a substitution needs the managed guards in the repository it reaches, as written outside it does', async () => {
-    const bare = mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-'));
-    const plain = mkdtempSync(join(tmpdir(), 'aim-lines-plain-'));
+    const bare = shellPath(mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-')));
+    const plain = shellPath(mkdtempSync(join(tmpdir(), 'aim-lines-plain-')));
     try {
         execFileSync('git', ['init', '-q'], { cwd: bare });
         execFileSync('git', ['config', 'user.email', 't@t'], { cwd: bare });
@@ -586,7 +589,7 @@ test('Git written inside a substitution needs the managed guards in the reposito
         const unguarded = [
             into('commit --allow-empty -m x'), into('push origin main'), into('checkout -b other'),
             // Where the line points at no repository, there are no guards to find.
-            `git -C ${plain} commit -m x`, `git --git-dir=${plain}/.git commit -m x`, `git -C ${join(plain, 'missing')} push origin main`,
+            `git -C ${plain} commit -m x`, `git --git-dir=${plain}/.git commit -m x`, `git -C ${plain}/missing push origin main`,
             // A tilde or a leading double slash may name another directory to the shell than to the guard.
             'git -C ~/repo commit -m x', 'git -C //repo commit -m x',
             // An alias the line defines is not Git that the guards can be proved for.
@@ -669,7 +672,7 @@ test('a # inside ${...} or an arithmetic expansion is not a comment: what follow
 });
 
 test('an arithmetic expansion stands for a value the line does not know, not for the zeros that fill its place', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'aim-lines-zero-'));
+    const root = shellPath(mkdtempSync(join(tmpdir(), 'aim-lines-zero-')));
     const unguarded = `${root}0`;
     const guarded = `${root}000000`;
     try {
@@ -701,7 +704,7 @@ test('an arithmetic expansion stands for a value the line does not know, not for
 });
 
 test('a substitution is judged with what the line set before it, inside a nested shell, and for a subcommand it expands', async () => {
-    const bare = mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-'));
+    const bare = shellPath(mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-')));
     const strictRepo = makeRepo('strict');
     try {
         execFileSync('git', ['init', '-q'], { cwd: bare });
@@ -762,7 +765,7 @@ test('reading what a ref names or a bisect recorded moves no ref, in a repositor
     ]) {
         assert.equal(gitReadOnlyRefCommand(verb, args), false, `${verb} ${args.join(' ')}`);
     }
-    const bare = mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-'));
+    const bare = shellPath(mkdtempSync(join(tmpdir(), 'aim-lines-unguarded-')));
     try {
         execFileSync('git', ['init', '-q'], { cwd: bare });
         const dir = makeRepo('clean');
