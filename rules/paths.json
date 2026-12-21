@@ -234,7 +234,7 @@
     },
     {
         "id": "generic.agent-instructions",
-        "version": 4,
+        "version": 5,
         "provider": "generic",
         "category": "ambiguous-instructions",
         "confidence": "medium",
@@ -258,13 +258,14 @@
         },
         "reason": "Agent instruction files may be intentional team config. Review before committing.",
         "remediation": [
-            "aimhooman review <path> --head <commit> --reason \"shared team config\"",
+            "aimhooman review <path> --head HEAD --reason \"shared team config\"",
+            "to keep the commit in brackets above as it is: aimhooman review <path> --head HEAD --commit <commit> --reason \"shared team config\"",
             "or unstage if it is personal"
         ]
     },
     {
         "id": "generic.project-policy",
-        "version": 2,
+        "version": 3,
         "provider": "aimhooman",
         "category": "policy-config",
         "confidence": "high",
@@ -283,7 +284,8 @@
         },
         "reason": "Versioned enforcement policy changes require explicit human review.",
         "remediation": [
-            "aimhooman review .aimhooman.json --head <commit> --reason \"reviewed team policy change\"",
+            "aimhooman review <path> --head HEAD --reason \"reviewed team policy change\"",
+            "to keep the commit in brackets above as it is: aimhooman review <path> --head HEAD --commit <commit> --reason \"reviewed team policy change\"",
             "or unstage the policy change"
         ]
     },

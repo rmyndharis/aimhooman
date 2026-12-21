@@ -5,7 +5,7 @@ import { ArgumentError } from './args.mjs';
 // many findings of the same rule (a vendored OpenSSL corpus can produce 99) used
 // to emit hundreds of near-identical lines with no truncation marker. The cap
 // prints the first HUMAN_FINDING_CAP finding blocks, then a single summary line
-// for the rest. The JSON report (aimhooman review / --json) is never capped.
+// for the rest. The JSON report (aimhooman check --json) is not held to this cap.
 const HUMAN_FINDING_CAP = 20;
 
 export function human(findings, tone) {
@@ -41,14 +41,18 @@ export function human(findings, tone) {
         // Render the whole remediation array, not just the first entry. Several
         // rules carry a second line (e.g. "or unstage if it is personal" on
         // generic.agent-instructions) that the previous single-index render
-        // dropped silently. UT-08: print a rule's fix once — a repeated rule
+        // dropped silently. Print a rule's fix once: a repeated rule
         // (20 hits of the same path rule) used to reprint the identical fix
         // block for every finding.
-        const remedies = f.remediation || [];
-        if (remedies.length && fixesPrinted.has(f.ruleId)) {
+        // A staged path names no commit, so advice that points at one in brackets has nothing to point at.
+        const remedies = (f.remediation || []).filter((line) => f.commit || !line.includes('<commit>'));
+        // The same rule can carry different advice (a policy change has two), so the
+        // pointer stands only for advice that was printed.
+        const advice = `${f.ruleId}\0${remedies.join('\0')}`;
+        if (remedies.length && fixesPrinted.has(advice)) {
             out += `       fix: as above for ${f.ruleId}\n`;
         } else {
-            if (remedies.length) fixesPrinted.add(f.ruleId);
+            if (remedies.length) fixesPrinted.add(advice);
             for (const remedy of remedies) {
                 out += `       fix: ${remedy}\n`;
             }
@@ -56,7 +60,7 @@ export function human(findings, tone) {
         out += '\n';
     }
     if (hidden > 0) {
-        out += `… and ${hidden} more ${hidden === 1 ? 'finding' : 'findings'} (run 'aimhooman review' for the full list)\n\n`;
+        out += `… and ${hidden} more ${hidden === 1 ? 'finding' : 'findings'} (run 'aimhooman check --json' on the same target to list them)\n\n`;
     }
     const findingWord = findings.length === 1 ? 'finding' : 'findings';
     const blockWord = block === 1 ? 'block' : 'blocks';

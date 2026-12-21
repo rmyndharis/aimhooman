@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ArgumentError } from './args.mjs';
-import { GitRevisionError, gitBuf, objectMetadata, parseRawDiff } from './gitx.mjs';
+import { GitRevisionError, gitBuf, memoFor, objectMetadata, parseRawDiff } from './gitx.mjs';
 import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
 
 // History scans stream whole-commit diffs and trees, which can outgrow gitx's
@@ -53,6 +53,8 @@ export function parseHistoryRange(value) {
 
 export function resolveCommit(repo, revision) {
     assertRevision(revision, 'commit');
+    const commits = memoFor(repo, 'commits');
+    if (commits.has(revision)) return commits.get(revision);
     let commit;
     try {
         commit = gitStringQuiet(repo, [
@@ -67,6 +69,7 @@ export function resolveCommit(repo, revision) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit)) {
         throw new GitRevisionError(revision, 'Git returned an invalid commit object ID');
     }
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(revision)) commits.set(revision, commit);
     return commit;
 }
 
@@ -96,6 +99,11 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         : commitParents(repo, revision);
     const comparisons = parents.length ? parents : [null];
     const grouped = new Map();
+    // What each parent's diff holds, as path, object and mode. A merge answers for
+    // what it adds beyond the commits it merges, so an entry one parent already has
+    // the same way is left to the commit that made it.
+    const signature = (entry) => [entry.path, entry.oid || '', entry.mode || ''].join('\0');
+    const perParent = [];
 
     for (const parent of comparisons) {
         const args = [
@@ -105,7 +113,10 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         if (!parent) args.push('--root', commit);
         else args.push(parent, commit);
         args.push('--');
+        const seen = new Set();
+        perParent.push(seen);
         for (const entry of parseCommitDiff(gitBuffer(repo, args))) {
+            seen.add(signature(entry));
             const key = [entry.path, entry.sourcePath || '', entry.oid || '', entry.mode || '', entry.status].join('\0');
             const current = grouped.get(key);
             if (current) {
@@ -120,7 +131,9 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         }
     }
 
-    const entries = [...grouped.values()].sort(compareEntries);
+    const entries = [...grouped.values()]
+        .filter((entry) => perParent.every((seen) => seen.has(signature(entry))))
+        .sort(compareEntries);
     const metadata = objectMetadata(
         repo,
         entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid),
@@ -250,8 +263,26 @@ export function selectPushBase({ before, head, refName, defaultBranch, cwd }) {
     return '0'.repeat(resolvedHead.length);
 }
 
+// The answer changes only when Git rewrites or removes the shallow file, so one
+// answer serves a whole scan of commits, and a deepened clone is asked again.
+function isShallowRepository(repo) {
+    let marker = 'none';
+    try {
+        const stat = statSync(join(repo.commonDir, 'shallow'));
+        marker = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+        // No shallow file: the marker stays 'none'.
+    }
+    const known = memoFor(repo, 'shallow');
+    if (known.get('marker') !== marker) {
+        known.set('value', gitStringQuiet(repo, ['rev-parse', '--is-shallow-repository']) === 'true');
+        known.set('marker', marker);
+    }
+    return known.get('value');
+}
+
 function isShallowBoundary(repo, commit) {
-    if (gitStringQuiet(repo, ['rev-parse', '--is-shallow-repository']) !== 'true') return false;
+    if (!isShallowRepository(repo)) return false;
     let contents;
     try {
         contents = readFileSync(join(repo.commonDir, 'shallow'), 'utf8');

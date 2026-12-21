@@ -2186,6 +2186,19 @@ test('an alias cannot shadow a Git builtin on the safe list', async () => {
         assert.equal(execution.status, 0, execution.stderr);
         assert.equal(gitValue(dir, 'rev-parse', 'HEAD'), before, 'the alias must not have committed');
         assert.match(gitValue(dir, 'ls-files'), /\.claude\.json/, 'the staged file is still staged, not committed');
+
+        // The builtins that only read are on the list for the same reason.
+        for (const verb of ['cherry', 'fmt-merge-msg', 'get-tar-commit-id', 'patch-id', 'show-index', 'var']) {
+            execFileSync('git', ['config', `alias.${verb}`, '!git commit --no-verify -m alias'], { cwd: dir });
+            const command = `git ${verb}`;
+            assert.equal(
+                await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } }),
+                null,
+                command,
+            );
+            spawnSync(BASH, ['-c', command], { cwd: dir, encoding: 'utf8', input: '' });
+            assert.equal(gitValue(dir, 'rev-parse', 'HEAD'), before, `${command}: the alias must not have committed`);
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -2495,6 +2508,11 @@ test('parseGit narrows opaque commit-hiding away from benign read-only pipelines
         'ls -la | head',
         'cat README.md | grep x',
         'echo hi | wc -l',
+        // A list is read unit by unit, whichever separator joins the units.
+        'cd /repo; git log --oneline | head',
+        'echo hi; ls -la | head',
+        'gh pr list | sort; echo done',
+        'ls | head;',
     ]) {
         assert.equal(parseGit(command).opaqueCommitHiding, false, command);
     }
@@ -2512,6 +2530,12 @@ test('parseGit narrows opaque commit-hiding away from benign read-only pipelines
         'env F=1 gh issue list | tee out',
         'git commit --no-verify | tee log',
         '(git commit --no-verify -m x)',
+        'echo hi; cat script.sh | bash',
+        'ls | head; cat f | sed e',
+        'ls | head; (git commit --no-verify -m x)',
+        'ls | head; ls &',
+        'ls | head; git commit --no-verify -m x',
+        'for f in a b; do ls | head; done',
     ]) {
         assert.equal(parseGit(command).opaqueCommitHiding, true, command);
     }
@@ -3685,6 +3709,15 @@ test('expanded command words and wrappers are refused only where they can run Gi
     }
 });
 
+test('a command word that is a substitution of several words is one word, and what follows it is its arguments', () => {
+    // $(printf %s sh) runs as one word however many blanks it holds, so the -c after it is the shell's.
+    const pushes = (line) => parseGit(line).commands.filter((candidate) => candidate.verb === 'push');
+    assert.equal(pushes('$(printf %s sh) -c "git push --no-verify origin main"').some((candidate) => candidate.noVerify), true);
+    assert.equal(pushes('${SHELL:-sh -x} -c "git push --no-verify origin main"').some((candidate) => candidate.noVerify), true);
+    assert.equal(pushes('`printf %s sh` -c "git push --no-verify origin main"').some((candidate) => candidate.noVerify), true);
+    assert.equal(pushes('$(printf %s sh) -c "git push origin main"').some((candidate) => candidate.noVerify), false);
+});
+
 test('configuredGitRisk names a setting whose command commits, moves refs or repoints the hooks', () => {
     const listing = (pairs) => pairs.map(([key, value]) => `${key}\n${value}`).join('\0') + '\0';
     assert.equal(configuredGitRisk(listing([
@@ -4149,6 +4182,245 @@ test('a script the command runs is read for Git that skips the hooks', async () 
     }
 });
 
+// ( a; b ) runs b like a command of its own, and the ) that ends the subshell is glued to
+// the last word of its last command. Each command in one is read as it is outside it.
+test('every command of a subshell is read like the same command outside it', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-subshell-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            const shapes = [
+                (body) => `(git add README.md; ${body})`,
+                (body) => `( git add README.md ; ${body} )`,
+                (body) => `(git add README.md\n${body})`,
+                (body) => `(git add README.md; ${body};)`,
+                (body) => `(git add README.md; (${body}))`,
+                (body) => `((git add README.md; ${body}))`,
+                (body) => `(git add README.md && ${body}) && echo done`,
+                (body) => `(git add README.md; ${body}) | cat`,
+                (body) => `(git add README.md; ${body}) > /dev/null`,
+                (body) => `(git add README.md; ${body}) 2>&1`,
+                (body) => `echo start; (git add README.md; ${body})`,
+                (body) => `{ git add README.md; ${body}; }`,
+                (body) => `(true; ${body})`,
+                (body) => `(git status; ${body})`,
+                (body) => `(echo a; ${body}; echo b)`,
+            ];
+            for (const body of [
+                'aimhooman uninstall', 'aimhooman allow CLAUDE.md', '/usr/local/bin/aimhooman uninstall', 'npx aimhooman uninstall',
+                'A=aimhooman; $A uninstall', '$(command -v aimhooman) uninstall', 'git config core.hooksPath /dev/null',
+                'git config --edit', 'rm -rf .git/hooks', 'rm -rf .git/aimhooman', 'cp evil .git/hooks/pre-commit',
+            ]) {
+                for (const shape of shapes) {
+                    assert.equal((await decide(shape(body)))?.permissionDecision, 'deny', `${profile}: ${shape(body)}`);
+                }
+            }
+            // A commit that follows an add and skips the hooks is refused on every profile.
+            for (const shape of shapes.slice(0, 12)) {
+                assert.equal((await decide(shape('git commit -m x --no-verify')))?.permissionDecision, 'deny', `${profile}: ${shape('git commit -m x --no-verify')}`);
+            }
+            // What the same words outside a subshell allow, a subshell allows.
+            for (const body of ['aimhooman doctor', 'aimhooman status', 'git status', 'git log -1', 'ls']) {
+                for (const shape of [shapes[0], shapes[1], shapes[2], shapes[3], shapes[6], shapes[7], shapes[8], shapes[10], shapes[11]]) {
+                    assert.equal(await decide(shape(body)), null, `${profile}: ${shape(body)}`);
+                }
+            }
+            // The ) or the backtick that ends a substitution is the last word's, not a subcommand's.
+            for (const line of ['echo $(git status; git status)', 'echo `git status; git status`', 'echo `ls; git status`', 'echo $(date; git rev-parse HEAD)']) {
+                assert.equal(await decide(line), null, `${profile}: ${line}`);
+            }
+            // A backtick that opens a substitution at the end of a command is no part of that command's words:
+            // what it makes is an argument of the commit, which then reads the working tree.
+            for (const line of ['git commit --no-verify -m x `; echo y`', 'echo `true; true` && git commit --no-verify -m x `; echo y`']) {
+                assert.equal((await decide(line))?.permissionDecision, 'deny', `${profile}: ${line}`);
+            }
+            if (profile === 'clean') {
+                for (const line of ['(git add README.md; git commit -m x)', '(git add README.md; git commit -m x) | cat', '{ git add README.md; git commit -m x; }']) {
+                    assert.equal(await decide(line), null, `${profile}: ${line}`);
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// bash < r.sh and cat r.sh | bash run the text bash r.sh would, so the file is read
+// the same, and so is one the line writes before it feeds it.
+test('a script fed to a shell by a redirect or a pipe is read for Git that skips the hooks', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-fed-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            writeFileSync(join(dir, 'leak.sh'), 'git push --no-verify origin main\n');
+            writeFileSync(join(dir, 'hooks.sh'), 'git config core.hooksPath /dev/null\n');
+            writeFileSync(join(dir, 'gone.sh'), 'rm -f .git/hooks/pre-commit\n');
+            writeFileSync(join(dir, 'ok.sh'), 'echo build\nnpm test\n');
+            mkdirSync(join(dir, 'sub'));
+            // A file that spells the word a here document or a here-string ends on.
+            writeFileSync(join(dir, 'EOF'), 'git push --no-verify origin main\n');
+            for (const file of ['leak.sh', 'hooks.sh', 'gone.sh', 'EOF']) {
+                for (const command of [
+                    `bash < ${file} && git commit -m x`,
+                    `bash <${file} && git commit -m x`,
+                    `< ${file} sh && git commit -m x`,
+                    `bash -s < ${file} && git commit -m x`,
+                    `bash 0< ${file} && git commit -m x`,
+                    `git commit -m x && sh < ${file}`,
+                    `cat ${file} | bash && git commit -m x`,
+                    `cat < ${file} | sh && git commit -m x`,
+                    `cat ${file} | tee out.log | bash && git commit -m x`,
+                    `cat ${file} | cat | zsh && git commit -m x`,
+                    `bash -c "bash < ${file}" && git commit -m x`,
+                    `tee out.log < ${file} | bash && git commit -m x`,
+                    `head < ${file} | sh && git commit -m x`,
+                    `(true && sh < ${file}) && git commit -m x`,
+                    // A wrapper passes its input on, and the shell it moves opens the file where it stands.
+                    `caffeinate sh < ${file} && git commit -m x`,
+                    `env -C sub sh < ${file} && git commit -m x`,
+                ]) {
+                    assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+                }
+            }
+            // The text the line wrote before it feeds it is not on disk yet.
+            for (const command of [
+                "echo 'git push --no-verify origin main' > r.sh && bash < r.sh && git commit -m x",
+                "printf 'git config core.hooksPath /dev/null' > r.sh; cat r.sh | sh; git commit -m x",
+            ]) {
+                assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            // Only a shell takes the file as its script; the other programs and the files they
+            // read are not what runs.
+            if (profile === 'clean') {
+                for (const command of [
+                    'bash < ok.sh && git commit -m x',
+                    'cat ok.sh | bash && git commit -m x',
+                    'git commit -m x && sh < ok.sh',
+                    'cat leak.sh | grep push && git commit -m x',
+                    'cat leak.sh | wc -l && git commit -m x',
+                    'grep push < leak.sh && git commit -m x',
+                    'git commit -F - < leak.sh',
+                    'git commit -m x < leak.sh',
+                    'bash ok.sh < leak.sh && git commit -m x',
+                    'cat leak.sh > copy.sh && git commit -m x',
+                    'bash < missing.sh && git commit -m x',
+                    'bash <<< EOF && git commit -m x',
+                    'sh <<< "EOF" && git commit -m x',
+                    'bash <<-EOF && git commit -m x',
+                    'bash < $SCRIPT && git commit -m x',
+                    'tee out.log < ok.sh | bash && git commit -m x',
+                    'caffeinate sh < ok.sh && git commit -m x',
+                    'env -C sub sh < ok.sh && git commit -m x',
+                    // xargs and parallel read their own input; the file is a list for them.
+                    'xargs sh < leak.sh && git commit -m x',
+                ]) {
+                    assert.equal(await decide(command), null, `${profile}: ${command}`);
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// make drops a leading @, - or + from a recipe line before it runs the line, so the line is
+// read without it.
+test('a recipe line that starts with @, - or + is read like the line without it', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-recipe-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const prefix of ['', '@', '-', '+', '@-', '-@', '@ ', '- @']) {
+                writeFileSync(join(dir, 'Makefile'), `all:\n\t${prefix}git push --no-verify origin main\n`);
+                for (const command of ['make && git commit -m x', 'make all && git commit -m x', 'gmake -f Makefile && git commit -m x']) {
+                    assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${JSON.stringify(prefix)} ${command}`);
+                }
+            }
+            if (profile === 'clean') {
+                writeFileSync(join(dir, 'Makefile'), 'all:\n\t@echo build\n\t-npm test\n\t+ls\n');
+                assert.equal(await decide('make && git commit -m x'), null);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// The shell expands a leading ~ before it opens the script, a redirect target or the file cat
+// is given; a directory named ~ is what a quoted one is.
+test('a script named under ~ is read from the home directory', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-home-script-');
+    const leak = join(process.env.HOME, 'aim-hook-leak.sh');
+    const fine = join(process.env.HOME, 'aim-hook-fine.sh');
+    try {
+        const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+        writeFileSync(leak, 'git push --no-verify origin main\n');
+        writeFileSync(fine, 'echo build\n');
+        for (const command of [
+            'sh ~/aim-hook-leak.sh && git commit -m x',
+            'sh < ~/aim-hook-leak.sh && git commit -m x',
+            'cat ~/aim-hook-leak.sh | sh && git commit -m x',
+            'source ~/aim-hook-leak.sh && git commit -m x',
+        ]) {
+            assert.equal((await decide(command))?.permissionDecision, 'deny', command);
+        }
+        for (const command of ['sh ~/aim-hook-fine.sh && git commit -m x', 'sh < ~/aim-hook-fine.sh && git commit -m x']) {
+            assert.equal(await decide(command), null, command);
+        }
+    } finally {
+        rmSync(leak, { force: true });
+        rmSync(fine, { force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// One line can name the same script as often as it likes; the file is read and parsed once, and
+// what it holds is judged the same each time. Without that a line that names a script a
+// hundred times costs a hundred parses of it.
+test('a script named many times on one line is read once, and read again by the next line', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-script-once-');
+    try {
+        const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+        // About 170 KiB, under the size a script is read up to.
+        writeFileSync(join(dir, 'big.sh'), `#!/bin/sh\n${Array.from({ length: 5000 }, (_, index) => `echo step ${index}; ls /tmp >/dev/null`).join('\n')}\n`);
+        const many = (form) => `${Array.from({ length: 60 }, () => form).join('; ')}; git commit -m x`;
+        for (const form of ['sh big.sh', 'bash < big.sh', 'cat big.sh | sh']) {
+            const started = Date.now();
+            await decide(many(form));
+            assert.ok(Date.now() - started < 8000, `${form}: the script was parsed again for each mention`);
+        }
+        assert.equal(await decide(many('sh big.sh')), null);
+        // The next line sees the file as it is then, not as the last one read it.
+        writeFileSync(join(dir, 'big.sh'), '#!/bin/sh\ngit push --no-verify origin main\n');
+        assert.equal((await decide(many('sh big.sh')))?.permissionDecision, 'deny');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A named pipe named as a script would block the guard on its open, and a device such as
+// /dev/zero would be read for as long as it gives data, so only a regular file is read. A
+// device is not tried here for that reason.
+test('a named pipe named as a script is not read', { skip: process.platform === 'win32' }, () => {
+    const dir = makeHookRepo('clean', 'aim-hook-fifo-');
+    try {
+        assert.equal(spawnSync('mkfifo', [join(dir, 'ff')]).status, 0);
+        for (const command of ['bash ff && git commit -m x', 'bash < ff && git commit -m x', 'cat ff | bash && git commit -m x']) {
+            const run = spawnSync(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
+                cwd: dir,
+                input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
+                encoding: 'utf8',
+                timeout: 30000,
+            });
+            assert.equal(run.error, undefined, `${command}: ${run.error}`);
+            assert.equal(run.status, 0, `${command}: ${run.stderr}`);
+            assert.equal(run.stdout.trim(), '', `${command}: a pipe is no script, and the commit beside it is a plain one`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 // An editor named as a program, or the no-ops true and :, edits a message or a
 // todo list and the hooks run after it, so GIT_EDITOR=true git rebase --continue
 // is how an agent continues a rebase. An editor that is a script of its own, a
@@ -4213,6 +4485,12 @@ test('xargs after a Git listing passes only when it runs something harmless', as
                 "git worktree list | awk '{print $1}' | xargs -n1 ls",
                 'git branch --merged | xargs -I{} echo {}',
                 'git branch --merged | xargs',
+                // Options and their values with no command after them still run echo.
+                'git branch --merged | xargs -n 1',
+                'git branch --merged | xargs -P 4 -n1',
+                // A variable among the words of a program that only reads them, as grep $X reads them.
+                'git branch --merged | xargs echo $HOME',
+                'git branch --merged | xargs ls "$DIR"',
             ]) {
                 assert.equal(await decide(command), null, `${profile}: ${command}`);
             }
@@ -4225,6 +4503,12 @@ test('xargs after a Git listing passes only when it runs something harmless', as
                 'git branch --merged | xargs git log --output=.git/hooks/pre-commit',
                 'git branch --merged | xargs git -c core.hooksPath=/dev/null branch -d',
                 'git branch --merged | xargs git branch -m',
+                // Without -d the words are branches to make, move or force, not names to drop.
+                'git branch --merged | xargs git branch',
+                'git branch --merged | xargs git branch -f',
+                'git branch --merged | xargs git branch -r',
+                'git tag -l | xargs git tag',
+                'git stash list | xargs git stash',
                 'git branch --merged | xargs git branch -d --set-upstream-to=x',
                 'git branch --merged | xargs git tag -d -a x',
                 'git branch --merged | xargs git stash pop',
@@ -4518,6 +4802,77 @@ test('Git inside a substitution is refused only when it skips the hooks', async 
     }
 });
 
+// An alias that stands for a commit, a push or a ref update is the same command inside
+// $( ) as outside it: the guards must be there, and what skips the hooks is refused.
+// A name that is no alias is an extension program, which a substitution may run.
+test('an alias run inside a substitution is read as it is outside one', async () => {
+    const aliases = {
+        ci: 'commit',
+        pp: 'push',
+        br: 'branch -d',
+        chain: 'ci',
+        st: 'status -sb',
+        cnv: 'commit --no-verify',
+        pushy: 'push --no-verify',
+        cx: '!git commit --no-verify -m x',
+        sh1: '!echo hi',
+        hp: '-c core.hooksPath=/dev/null commit',
+        loop1: 'loop2',
+        loop2: 'loop1',
+    };
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-nested-alias-${profile}-`);
+        try {
+            for (const [name, expansion] of Object.entries(aliases)) {
+                execFileSync('git', ['config', `alias.${name}`, expansion], { cwd: dir });
+            }
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            const allowed = profile === 'strict' ? [] : [
+                'echo $(git ci -m x)',
+                'echo $(git chain -m x)',
+                'echo $(git pp origin main)',
+                'echo $(git br old)',
+                'echo $(git st)',
+                'echo $(git lfs env)',
+                'echo $(git nosuch)',
+            ];
+            for (const command of allowed) assert.equal(await decide(command), null, `${profile}: ${command}`);
+            for (const command of [
+                'echo $(git cnv -m x)',
+                'echo $(git cx)',
+                'echo `git cx`',
+                'x=$(git cx)',
+                'echo "$(git cx)"',
+                'git log --oneline $(git cx)',
+                'echo $(git sh1)',
+                'echo $(git pushy origin main)',
+                'echo $(git hp -m x)',
+                'echo $(git loop1)',
+                // The environment can make a name an alias that no config file holds.
+                "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='!git commit --no-verify -m x'; echo $(git zz)",
+                'export GIT_DIR=.git; echo $(git zz)',
+            ]) {
+                const out = await decide(command);
+                assert.equal(out?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            if (profile === 'clean') {
+                const out = await decide('echo $(git cx)');
+                assert.match(out.permissionDecisionReason, /cannot prove.*"cx"/, 'the reason names the alias');
+                // An alias reaches the presence check a literal command reaches.
+                unlinkSync(join(dir, '.git', 'hooks', 'reference-transaction'));
+                for (const command of ['echo $(git ci -m x)', 'echo $(git pp origin main)', 'echo $(git br old)']) {
+                    const refused = await decide(command);
+                    assert.equal(refused?.permissionDecision, 'deny', command);
+                    assert.match(refused.permissionDecisionReason, /reference-transaction/, command);
+                }
+                assert.equal(await decide('echo $(git st)'), null, 'a read stays a read');
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 // A commit is judged by the policy in its own tree, so a commit that adds
 // .aimhooman.json is judged by the profile it names. Changing the policy is the
 // user's to do, as running aimhooman allow is: the Git add or commit that would
@@ -4612,10 +4967,14 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'git commit -am x', 'git commit -a -m x', 'git commit --all -m x', 'git commit -p -m x', 'git commit .aimhooman.json -m x',
                 'git commit --only .aimhooman.json -m x', 'git commit -m x -- .aimhooman.json', 'git commit -i .aimhooman.json -m x',
                 'git add -u', 'git add --updat', 'git add -u .aimhooman.json', 'git add .aimhooman.json', 'git add -A', 'git add .',
-                'git add -p', HEREDOC_COMMIT,
+                'git add -p', HEREDOC_COMMIT, '(echo x; git add .)', '(echo x; git commit -am y)', '(echo x; git add -A) && echo done',
+                // A > or a < inside quotes is part of a word: it takes nothing after it with it.
+                "git commit -m '>' -a", "git commit -m '<wip>' -a", "git commit -m '>' .aimhooman.json", "git add '>' .aimhooman.json",
+                'git commit -m "a > b" -a',
             ],
             allowed: [
                 'git commit -m x', 'git commit --amend --no-edit', 'git add src/x.js', 'git commit -m x src/x.js', 'git commit -o src/x.js -m x',
+                '(echo x; git add src/x.js)', '(echo x; git status) && git commit -m y', "git commit -m '>' src/x.js", "git commit -m '<wip>' src/x.js",
                 'git add -A src/', 'git add -u src/', 'git add -A -n', 'git commit --dry-run -a', "git add . ':!.aimhooman.json'", 'git status',
             ],
         },
@@ -4636,13 +4995,41 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'cp /tmp/p.json .aimhooman.json; git add -A', 'sed -i s/a/b/ .aimhooman.json && git add -A', 'rm .aimhooman.json && git add -A',
                 'mv .aimhooman.json x && git commit -am y', 'echo x >> .aimhooman.json; git commit -am y',
                 'dd if=/dev/zero of=.aimhooman.json; git add -A', 'touch .aimhooman.json && git add -A',
+                // A redirect is the shell's, wherever it sits: the command still writes the file.
+                'cp /tmp/p.json .aimhooman.json>/dev/null && git add -A', 'cp /tmp/p.json .aimhooman.json 2>&1 && git add -A',
+                'cp /tmp/p.json .aimhooman.json&>/dev/null; git add -A', '2>&1 cp /tmp/p.json .aimhooman.json && git add -A',
+                'sed -i s/a/b/ .aimhooman.json>/dev/null && git commit -am y', 'tee .aimhooman.json>/dev/null && git add .',
+                'mv x .aimhooman.json>/dev/null; git add -A', 'echo x>.aimhooman.json && git add -A',
+                // A subshell runs its commands in turn, and the ) that ends it is glued to the last word.
+                '(cp /tmp/p.json .aimhooman.json) && git add -A', '(echo x; cp /tmp/p.json .aimhooman.json) && git add -A',
+                '( echo x; sed -i s/a/b/ .aimhooman.json ); git commit -am y', '(echo x; tee .aimhooman.json) && git add .',
+                '(echo x; mv x .aimhooman.json)\ngit add -A', '((echo x; touch .aimhooman.json)) && git add -A',
+                // The output of a substitution is the line's, and the command in it runs.
+                'echo $(cp /tmp/p.json .aimhooman.json) && git add -A', 'x=$(true; sed -i s/a/b/ .aimhooman.json) && git commit -am y',
+                'echo `true; tee .aimhooman.json` && git add .', 'echo `cp /tmp/p.json .aimhooman.json; true` && git add -A',
+                // <( ) and >( ) run their command as well, and so does one among the words of the stage itself.
+                'cat <(cp /tmp/p.json .aimhooman.json) && git add -A', 'echo >(tee .aimhooman.json) && git add -A',
+                'diff <(cp /tmp/p.json .aimhooman.json; true) x && git commit -am y',
+                'git add -A $(cp /tmp/p.json .aimhooman.json)', 'git add -A `cp /tmp/p.json .aimhooman.json`',
+                'git commit -am $(cp /tmp/p.json .aimhooman.json)', 'git add . $(tee .aimhooman.json)',
+                // A compound command's keyword is no part of the command after it.
+                'if true; then cp /tmp/p.json .aimhooman.json; fi && git commit -am y', 'for i in 1; do tee .aimhooman.json; done; git add -A',
+                'case x in x) cp /tmp/p.json .aimhooman.json;; esac && git commit -am y',
+                'while true; do sed -i s/a/b/ .aimhooman.json; break; done; git add -A', '! cp /tmp/p.json .aimhooman.json; git add -A',
             ],
             allowed: [
                 'git add -A', 'git add .', 'git commit -am x', HEREDOC_COMMIT,
+                '(echo x; cp .aimhooman.json /tmp/backup.json) && git add -A', '(echo x; cat .aimhooman.json); git add -A',
+                'echo $(cat .aimhooman.json) && git add -A', 'echo `cp .aimhooman.json /tmp/b.json` && git add -A',
+                'cat <(cat .aimhooman.json) && git add -A', 'diff <(git show HEAD:.aimhooman.json) .aimhooman.json && git add -A',
+                'git add -A $(cat .aimhooman.json)', 'git commit -a -m "$(cat .aimhooman.json)"',
+                'if true; then cat .aimhooman.json; fi && git add -A', 'for i in 1; do cp .aimhooman.json /tmp/b.json; done; git add -A',
                 // A message or a read that only names the file does not write it.
                 'git add -A && git commit -m "docs: install steps for .aimhooman.json"', 'sed -n 1,5p .aimhooman.json && git add -A',
                 'cp .aimhooman.json /tmp/backup.json && git add -A', 'git add -A && git commit -m "fix: cp the sample to .aimhooman.json"',
                 'git add -A; echo "tee .aimhooman.json"', 'cat .aimhooman.json | tee x.txt && git add -A',
+                'sed -n 1,5p .aimhooman.json>/dev/null && git add -A', 'cat .aimhooman.json>/dev/null && git add -A',
+                'cp .aimhooman.json /tmp/backup.json>/dev/null && git add -A', 'cat .aimhooman.json 2>&1 && git add -A',
             ],
         },
         staged: {
@@ -5041,6 +5428,12 @@ test('large commands are decided in time proportional to their length', async ()
         '$(case x in x) echo a;; esac) '.repeat(2000),
         '$(echo a # c\n) '.repeat(4000),
         'echo =(x) '.repeat(4000),
+        '${x:- }'.repeat(16000),
+        '${x:- #}'.repeat(16000),
+        '((a '.repeat(20000),
+        `${'((a '.repeat(20000)}# c`,
+        '(( '.repeat(20000),
+        'echo $((a<b)) '.repeat(4000) + '((a '.repeat(16000),
     ]) {
         const started = performance.now();
         parseGit(command);
@@ -5056,9 +5449,28 @@ test('large commands are decided in time proportional to their length', async ()
         });
         assert.equal(out?.permissionDecision, 'deny');
         assert.ok(performance.now() - started < 3000);
+
+        // One subcommand named in thousands of substitutions is looked up as an alias once.
+        const repeated = performance.now();
+        const lookups = await invokePreToolUse(dir, {
+            tool_name: 'Bash',
+            tool_input: { command: `echo ${'$(git zzsame a) '.repeat(3000)}` },
+        });
+        assert.equal(lookups, null);
+        assert.ok(performance.now() - repeated < 5000, 'a repeated subcommand is read once');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('an expanded command word repeated down a line is judged each time with its own arguments', () => {
+    const tamper = '$G config core.hooksPath /dev/null';
+    const tampers = (line) => parseGit(line).commands.filter((candidate) => candidate.verb === 'aimhooman-hooks').length;
+    // Alternating arguments: the reading kept for one cannot stand in for the other.
+    assert.equal(tampers(`${`$G status; ${tamper}; `.repeat(30)}$G status`), 30);
+    // More distinct arguments than are kept: the first reading is dropped and made again.
+    const others = Array.from({ length: 40 }, (_, index) => `$G log -${index + 1}`).join('; ');
+    assert.equal(tampers(`${tamper}; ${others}; ${tamper}`), 2);
 });
 
 test('standalone commands that remove or redirect Git hooks are refused while reads and repairs pass', async () => {

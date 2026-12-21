@@ -23,7 +23,7 @@ We will acknowledge within 72 hours and aim for a fix or mitigation within
 **In scope:** the aimhooman codebase — the detection engine, the agent and git
 hooks, the CLI, rule compilation (`globToRegExp`, `compileContent`), and the
 shell-command parser that backs the agent PreToolUse guard (`parseGit` in
-`src/hook.mjs`).
+`src/shell-parse.mjs`).
 
 **Out of scope:** the contents of the built-in rule packs. False positives in
 which paths are flagged are regular bugs (open a normal issue), not security
@@ -33,8 +33,7 @@ can always defeat local tooling.
 
 ## Supported versions
 
-Before the first public release, security fixes land on `main`. After publication,
-only the latest minor release will receive security fixes.
+Security fixes land on `main`, and only the latest minor release receives them.
 
 ## Security stance
 

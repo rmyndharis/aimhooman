@@ -115,9 +115,9 @@ would stage this machine's absolute CLI and Node paths for everyone who clones
 (`src/githooks.mjs` has the full rule set). Three ways out:
 
 - Keep husky and call `aimhooman check --staged` from `.husky/pre-commit`.
-  You get the CLI check only. The agent-tier guard (PreToolUse) asks for
-  aimhooman's own managed hooks and refuses guarded commits without them, so
-  agent-driven commits stay unguarded in this setup.
+  You get the CLI check only. The agent-tier guard (PreToolUse) requires
+  aimhooman's own managed hooks and refuses an agent's commit, push or ref update
+  without them, so in this setup an agent's Git writes are refused, not guarded.
 - Drop husky for the guarded hooks and let `aimhooman init` manage them.
   Existing hooks are not lost: init preserves each one as a chained
   predecessor, and the dispatcher runs it before its own check.

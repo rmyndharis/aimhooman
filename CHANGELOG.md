@@ -5,6 +5,57 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The agent guard refuses a command word that a substitution or variable can turn into Git or `aimhooman`, as in `$(which git) push --no-verify origin main`.
+- The agent guard cuts each redirect out where the shell reads it: one glued to a word or placed first no longer hides the command, as in `aimhooman uninstall>/dev/null`, and `>|` is read as a redirect.
+- A write to `.aimhooman.json` inside a command substitution, a backtick or a process substitution is read like one outside it.
+- A commit, push or ref update written inside `$(...)` or a backtick needs the managed guards in the repository it reaches, as outside one.
+- A Git alias used inside `$(...)` or a backtick is read as it is outside one: an alias that skips the hooks or runs a shell is refused, and one that stands for a commit or push needs the managed guards.
+- Such a line is refused when that repository cannot be opened, when a `cd` comes before it on the line, and for an alias set with `git -c`.
+- Git inside a substitution is judged with the exports and assignments before it, inside the payload of `sh -c`, behind a subcommand the shell expands, and against a `strict` target repository, where nesting is not verified.
+- The agent guard no longer cuts a line at a `#` inside `${...}`, `$((...))` or `((...))`, where the shell reads no comment.
+- A shell script given to a shell with `<`, through a pipe or behind a wrapper such as `caffeinate` is read like one run by name, and refused when its Git skips or repoints the hooks.
+- A Makefile recipe line that starts with `@`, `-` or `+`, and a script named under `~`, are read for Git that skips the hooks.
+
+### Fixed
+
+- A pull, merge or rebase over commits a teammate made no longer fails on `clean` and `compliance` when they carry blocked paths; the final ref guard names them and goes on.
+- `pre-push` on `clean` and `compliance` no longer refuses commits someone else made that a fetch holds, such as a branch rebased onto fetched commits or pulled by URL.
+- `strict` still stops a block inside commits made elsewhere, and a clone that chose it keeps it when a commit carries a lower `.aimhooman.json`.
+- `pre-push` on `strict` reads the message of every commit it sends.
+- A remote-tracking ref made with `git update-ref`, left by a push, or symbolic (`origin/HEAD`) no longer proves a commit was fetched.
+- A merge commit is judged for what it adds beyond the commits it merges.
+- On `clean` and `compliance`, `pre-merge-commit` no longer unstages a path the other side holds, which left a staged deletion; the final ref guard reads the merge.
+- The `review` and `policy-review` commands printed for a policy or instruction file that came in from elsewhere name `HEAD` and the commit they apply to, and the final ref guard accepts them for a fast-forward, a merge and a rebase.
+- On `strict`, a policy or instruction file that came in from elsewhere is acknowledged with the printed `review`, not with a bare `aimhooman allow`, and a refusal over several such commits names each one.
+- The printed `review` names the file's own path for a nested `.aimhooman.json`, and the tip the update leads to when `HEAD` has no commit yet.
+- A report lists only the forms of a review that can match the commit at hand.
+- `review --head HEAD` takes the first commit of a branch, and `git commit --amend` of a commit that carries a reviewed instruction or policy file no longer asks for a second review.
+- A merge made with `--no-verify` over a strict policy prints one `policy-review --staged` for each strict policy it replaces.
+- The note after a refused ref update names the commands that end a merge, rebase, cherry-pick, revert or `git am`.
+- `aimhooman check` no longer says "as above" for a rule that carries two different pieces of advice.
+- The hint after a long list of results points to `aimhooman check --json` instead of `aimhooman review`.
+- `status` and `doctor` report a dispatcher written by an earlier release, and `aimhooman init` refreshes it.
+- The agent guard no longer hangs on a named pipe given as a script; it reads regular files only.
+- The ruleset text given to an agent at session start and its host copies no longer carry this repository's project map and test commands.
+
+### Changed
+
+- On `clean` and `compliance` the agent guard allows pipelines of ordinary programs and an output redirect beside a commit, push or checkout; a pipe into a shell is still refused.
+- A `;` between commands is read like `&&` and a newline: `cd repo; git log | head` is allowed where `cd repo && git log | head` already was.
+- `git cherry`, `git var`, `git patch-id`, `git show-index`, `git fmt-merge-msg` and `git get-tar-commit-id` are no longer refused as unknown subcommands.
+- A `$((...))` over numbers and names is read as a number: `echo $((a>b))` and `git push origin main && echo $((1+2))` are allowed, and `strict` reads them too.
+- The FAQ and CLI reference cover history received from a teammate, the agent guard's pipeline rules and attribution coverage.
+
+### Performance
+
+- A scan of many commits resolves each commit, policy file and shallow state once; a 30-commit fast-forward starts about 30% fewer Git processes.
+- A line that names one script many times reads and parses it once.
+- A line of unclosed `((` openers, which took time quadratic in its length, is read in linear time.
+
 ## [0.7.2] - 2026-12-14
 
 ### Security

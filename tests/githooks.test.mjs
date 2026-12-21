@@ -544,6 +544,45 @@ test('managed hook integrity and command reachability are verified', () => {
     }
 });
 
+test('a dispatcher an earlier release wrote is reported, and still guards', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-outdated-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            installHooks(repo, CLI);
+            assert.deepEqual(hookDiagnostics(repo, { compare: true }).map((hook) => hook.outdated), [false, false, false, false, false]);
+            assert.deepEqual(hookDiagnostics(repo).map((hook) => hook.outdated), [false, false, false, false, false], 'not compared unless asked');
+
+            // The header and fingerprint of an old file describe that file, so both stay valid.
+            const precommit = join(hooks, 'pre-commit');
+            const placeholder = '0'.repeat(64);
+            const older = readFileSync(precommit, 'utf8')
+                .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+                .replace('# Managed by aimhooman. Remove with: aimhooman uninstall\n', '');
+            writeFileSync(precommit, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+            chmodSync(precommit, 0o755);
+
+            assert.equal(hookDiagnostics(repo).find((hook) => hook.name === 'pre-commit').outdated, false, 'not compared unless asked');
+            const diagnostics = hookDiagnostics(repo, { compare: true });
+            const found = diagnostics.find((hook) => hook.name === 'pre-commit');
+            assert.equal(found.managed, true);
+            assert.equal(found.reachable, true);
+            assert.equal(found.outdated, true);
+            assert.equal(found.stale, false);
+            assert.equal(found.reason, 'written by an earlier release; run: aimhooman init');
+            assert.deepEqual(diagnostics.filter((hook) => hook.outdated).map((hook) => hook.name), ['pre-commit']);
+            assert.ok(installedHooks(repo).includes('pre-commit'), 'it keeps guarding');
+
+            installHooks(repo, CLI);
+            assert.equal(hookDiagnostics(repo, { compare: true }).some((hook) => hook.outdated), false);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 test('a self-consistent unknown hook format is preserved as foreign content', () => {
     const base = mkdtempSync(join(tmpdir(), 'aim-hooks-unknown-format-'));
     try {
@@ -2271,6 +2310,35 @@ test('a reference transaction starts Node only for the prepared phase of a branc
             writeFileSync(join(root, 'README.md'), 'changed\n');
             git(root, ['add', 'README.md']);
             assert.deepEqual(refchecks(['commit', '-q', '-m', 'change']), ['refcheck prepared']);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+// A commit on a detached HEAD moves HEAD itself, not a branch. The dispatcher has to
+// hand it to the guard: --no-verify skips pre-commit and commit-msg, so this is the
+// only check left between the commit and the ref.
+test('the installed dispatcher hands a commit made on a detached HEAD to the final guard', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-ref-detached-commit-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            execFileSync(process.execPath, [CLI, 'init', '--profile', 'clean'], { cwd: root });
+            git(root, ['checkout', '-q', '--detach']);
+            const head = git(root, ['rev-parse', 'HEAD']);
+            mkdirSync(join(root, '.claude'), { recursive: true });
+            writeFileSync(join(root, '.claude', 'session.json'), '{"session":"local"}\n');
+            git(root, ['add', '-f', '.claude/session.json']);
+
+            const commit = spawnSync('git', ['commit', '--no-verify', '-q', '-m', 'session state'], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(commit.status, 0, commit.stdout + commit.stderr);
+            assert.match(commit.stderr, /claude\.session-state/);
+            assert.match(commit.stderr, /was rejected before refs changed/);
+            assert.equal(git(root, ['rev-parse', 'HEAD']), head);
         });
     } finally {
         rmSync(base, { recursive: true, force: true });

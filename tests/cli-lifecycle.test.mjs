@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
     chmodSync,
     existsSync,
@@ -180,7 +181,7 @@ test('repeatable-looking singleton flags and conflicting modes are rejected', as
 });
 
 test('init output names the local ignore note and the undo command', () => {
-    // UT-04/UT-07: the summary used to stop at state/excludes/hooks, leaving
+    // The summary used to stop at state/excludes/hooks, leaving
     // both the new ignore behavior and the way back out unspoken.
     const repo = createRepo();
     try {
@@ -593,6 +594,47 @@ test('instruction review acknowledgments are bound to both path and current HEAD
             jsonOutput(checked).findings.map((finding) => finding.path),
             ['AGENTS.md'],
         );
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('review of the first commit of a branch names the empty history through HEAD and nothing else', () => {
+    const repo = createRepo('strict');
+    try {
+        const initial = git(repo, ['rev-parse', 'HEAD']);
+        const trunk = git(repo, ['symbolic-ref', '--short', 'HEAD']);
+        git(repo, ['checkout', '-q', '--orphan', 'fresh']);
+        git(repo, ['rm', '-q', '-rf', '--cached', '.']);
+        writeFileSync(join(repo.root, 'AGENTS.md'), '# Shared instructions\n');
+        git(repo, ['add', 'AGENTS.md']);
+        const stagedOid = git(repo, ['rev-parse', ':AGENTS.md']);
+        // HEAD names no commit on this branch, and only the review of the staged change can name it.
+        for (const args of [
+            ['review', 'AGENTS.md', '--head', 'fresh'],
+            ['review', 'AGENTS.md', '--head', 'HEAD', '--commit', initial],
+        ]) {
+            const refused = run(repo, args);
+            assert.equal(refused.status, 20, `${args.join(' ')}\n${refused.stderr}`);
+            assert.match(refused.stderr, /does not resolve to a commit/);
+        }
+        const reviewed = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD', '--reason', 'first commit']);
+        assert.equal(reviewed.status, 0, reviewed.stderr);
+        const recorded = jsonOutput(run(repo, ['override', 'list', '--json'])).allow
+            .find((entry) => entry.target === 'AGENTS.md');
+        assert.equal(recorded.head, '0'.repeat(initial.length));
+        assert.equal(recorded.transition, 'staged');
+        assert.equal(recorded.newObjectId, stagedOid);
+        // Nothing staged for the path, and a branch with a commit names that commit, as before.
+        git(repo, ['rm', '-q', '--cached', 'AGENTS.md']);
+        const missing = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD']);
+        assert.equal(missing.status, 20, missing.stderr);
+        assert.match(missing.stderr, /missing from the selected Git snapshot/);
+        git(repo, ['checkout', '-q', '-f', trunk]);
+        git(repo, ['add', 'AGENTS.md']);
+        const onMain = run(repo, ['review', 'AGENTS.md', '--head', 'HEAD']);
+        assert.equal(onMain.status, 0, onMain.stderr);
+        assert.ok(jsonOutput(run(repo, ['override', 'list', '--json'])).allow.some((entry) => entry.head === initial));
     } finally {
         cleanup(repo);
     }
@@ -1453,6 +1495,37 @@ test('status and doctor print evidence for policy, hooks, rules, overrides, runt
         assert.match(doctor.stdout, /ok runtime Node \d+\.\d+\.\d+; git version/i);
         assert.match(doctor.stdout, new RegExp(`ok state directory ${escapeRegExp(resolve(stateDir(repo)))}`));
         assert.match(doctor.stdout, /aimhooman: healthy/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('status and doctor name a dispatcher an earlier release wrote, and init refreshes it', () => {
+    const repo = createRepo('clean');
+    try {
+        const hook = join(repo.root, '.git', 'hooks', 'pre-commit');
+        const placeholder = '0'.repeat(64);
+        const older = readFileSync(hook, 'utf8')
+            .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+            .replace('# Managed by aimhooman. Remove with: aimhooman uninstall\n', '');
+        writeFileSync(hook, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+
+        const status = run(repo, ['status']);
+        assert.equal(status.status, 0, status.stderr);
+        assert.match(status.stdout, /^hooks:\s+commit-msg, pre-commit, .* \(written by an earlier release; run: aimhooman init\)$/m);
+        assert.match(status.stdout, /^hook pre-commit: managed, executable, reachable, written by an earlier release; run: aimhooman init$/m);
+        assert.match(status.stdout, /^hook commit-msg: managed, executable, reachable$/m);
+
+        const doctor = run(repo, ['doctor']);
+        assert.equal(doctor.status, 20, doctor.stderr);
+        assert.match(doctor.stdout, /^x pre-commit hook: written by an earlier release; run: aimhooman init \(/m);
+        assert.match(doctor.stdout, /^ok commit-msg hook v\d+ is fingerprint-valid and reachable$/m);
+        assert.doesNotMatch(doctor.stdout, /aimhooman: healthy/);
+
+        assert.equal(run(repo, ['init']).status, 0);
+        const refreshed = run(repo, ['doctor']);
+        assert.equal(refreshed.status, 0, refreshed.stdout + refreshed.stderr);
+        assert.match(refreshed.stdout, /aimhooman: healthy/);
     } finally {
         cleanup(repo);
     }

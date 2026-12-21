@@ -52,6 +52,18 @@ both rules' strict action is `block`, not review. The product's `review` and
 rule allow does satisfy those engine findings; the one finding an allow cannot
 satisfy is the strict-policy downgrade-or-removal block, which is constructed
 outside the engine and clears only through a bound `policy-review` acknowledgment.
+A policy or instruction file that came in with a pull, a merge or a rebase is acknowledged
+against the commit that carries it: `aimhooman review <path> --head HEAD --commit <commit>`,
+or for a strict downgrade the `aimhooman policy-review --head HEAD --transition <commit> --old
+<oid> --new <oid>` that the report prints. A commit made here is made again on a retry, so it
+is acknowledged by the review of its staged change instead: `aimhooman review <path> --head
+HEAD`, or `aimhooman policy-review --head HEAD --staged --old <oid> --new <oid>`; an amend is
+covered by a review of the file it keeps, and so is the first commit of a branch, where HEAD
+names nothing yet. The report never prints a bare `allow` for these paths, since it would
+exempt them from every later commit. On `strict` a merge that brings such a file in can be
+refused twice: `pre-merge-commit` stops it with the review of what the merge stages, and once
+that is recorded the final guard stops it again with the review bound to the commit the file
+came in with. Each refusal prints the command that answers it.
 
 ### Owner authorization in CI
 

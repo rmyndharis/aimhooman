@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { GitRevisionError, openRepo } from '../src/gitx.mjs';
-import { commitChanges, commitMessage, commitSnapshot, historyRange, parseHistoryRange } from '../src/history-scan.mjs';
+import { commitChanges, commitMessage, commitParents, commitSnapshot, historyRange, parseHistoryRange, resolveCommit } from '../src/history-scan.mjs';
 import { scanGitTarget } from '../src/scan-target.mjs';
 import { LocalOverridesError, saveConfig, saveOverrides } from '../src/state.mjs';
 import { exitCode } from '../src/report.mjs';
@@ -504,4 +505,148 @@ test('range syntax rejects missing and extra endpoints', () => {
     assert.deepEqual(parseHistoryRange('main...feature'), { base: 'main', operator: '...', head: 'feature' });
     assert.throws(() => parseHistoryRange('HEAD'), /both endpoints/);
     assert.throws(() => parseHistoryRange('a..b..c'), /both endpoints/);
+});
+
+// Git writes one line to the trace for each process it starts, whichever program starts it.
+function startedGitProcesses(work, pattern) {
+    const trace = join(tmpdir(), `aim-trace-${process.pid}-${Date.now()}.json`);
+    const had = process.env.GIT_TRACE2_EVENT;
+    process.env.GIT_TRACE2_EVENT = trace;
+    try {
+        work();
+        return readFileSync(trace, 'utf8').split('\n').filter((line) => line.includes('"event":"start"') && pattern.test(line)).length;
+    } finally {
+        if (had === undefined) delete process.env.GIT_TRACE2_EVENT;
+        else process.env.GIT_TRACE2_EVENT = had;
+        rmSync(trace, { force: true });
+    }
+}
+
+test('a commit named by its object ID is resolved once, and a name is asked again', () => {
+    const dir = repository();
+    try {
+        const repo = openRepo(dir);
+        const oid = git(dir, ['rev-parse', 'HEAD']);
+        assert.equal(startedGitProcesses(() => {
+            for (let i = 0; i < 5; i += 1) assert.equal(resolveCommit(repo, oid), oid);
+        }, /"rev-parse"/), 1);
+        // A branch name can move between two questions; an object ID cannot.
+        git(dir, ['branch', 'topic']);
+        const first = resolveCommit(repo, 'topic');
+        writeFileSync(join(dir, 'next.txt'), 'next\n');
+        git(dir, ['add', 'next.txt']);
+        git(dir, ['checkout', '-q', 'topic']);
+        git(dir, ['commit', '-q', '-m', 'next']);
+        assert.notEqual(resolveCommit(repo, 'topic'), first);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('whether the repository is shallow is asked once for many commits, and again after it is deepened', () => {
+    const origin = repository();
+    const dir = mkdtempSync(join(tmpdir(), 'aim-history-shallow-'));
+    try {
+        for (const name of ['one', 'two', 'three']) {
+            writeFileSync(join(origin, `${name}.txt`), `${name}\n`);
+            git(origin, ['add', `${name}.txt`]);
+            git(origin, ['commit', '-q', '-m', name]);
+        }
+        git(dir, ['clone', '-q', '--depth', '1', pathToFileURL(origin).href, dir]);
+        const repo = openRepo(dir);
+        const tip = git(dir, ['rev-parse', 'HEAD']);
+        assert.deepEqual(commitParents(repo, tip), { commit: tip, parents: [], shallowBoundary: true });
+
+        git(dir, ['fetch', '-q', '--unshallow']);
+        const parent = git(dir, ['rev-parse', 'HEAD~1']);
+        assert.deepEqual(commitParents(repo, tip), { commit: tip, parents: [parent], shallowBoundary: false }, 'a deepened clone is asked again');
+
+        const commits = git(dir, ['rev-list', 'HEAD']).split('\n');
+        assert.equal(startedGitProcesses(() => {
+            for (const commit of commits) commitParents(repo, commit);
+        }, /"--is-shallow-repository"/), 0, 'the answer for this repository was already known');
+    } finally {
+        rmSync(origin, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a merge answers for what it adds beyond the commits it merges', () => {
+    const dir = repository();
+    try {
+        const main = git(dir, ['branch', '--show-current']);
+        git(dir, ['checkout', '-q', '-b', 'side']);
+        mkdirSync(join(dir, '.claude'));
+        writeFileSync(join(dir, '.claude', 'settings.local.json'), '{}\n');
+        writeFileSync(join(dir, 'side.txt'), 'side\n');
+        writeFileSync(join(dir, 'both.txt'), 'side\n');
+        git(dir, ['add', '-f', '.claude/settings.local.json', 'side.txt', 'both.txt']);
+        git(dir, ['commit', '-q', '-m', 'side work']);
+        git(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'main.txt'), 'main\n');
+        writeFileSync(join(dir, 'both.txt'), 'main\n');
+        git(dir, ['add', 'main.txt', 'both.txt']);
+        git(dir, ['commit', '-q', '-m', 'main work']);
+        assert.throws(() => git(dir, ['merge', '--no-commit', '--no-ff', 'side']), /Command failed: git merge/);
+        // both.txt conflicts: neither side's version is the result.
+        writeFileSync(join(dir, 'both.txt'), 'main\nside\n');
+        writeFileSync(join(dir, 'added.txt'), 'only the merge\n');
+        git(dir, ['add', 'both.txt', 'added.txt']);
+        git(dir, ['commit', '-q', '--no-edit']);
+
+        const repo = openRepo(dir);
+        const merge = git(dir, ['rev-parse', 'HEAD']);
+        const parents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        assert.equal(parents.length, 2);
+        const { entries } = commitChanges(repo, merge, merge, parents);
+        const paths = [...new Set(entries.map((entry) => entry.path))].sort();
+        // A path one parent already holds came in with that parent and was read where it was made.
+        assert.deepEqual(paths, ['added.txt', 'both.txt']);
+        const both = entries.filter((entry) => entry.path === 'both.txt');
+        assert.ok(both.every((entry) => entry.parents.length >= 1));
+        assert.deepEqual(new Set(both.flatMap((entry) => entry.parents)), new Set(parents), 'each parent is still named');
+
+        // The snapshot's changes follow, so a commit scan does not re-read the other side.
+        assert.deepEqual([...new Set(commitSnapshot(repo, merge).changes.map((entry) => entry.path))].sort(), paths);
+        // A single-parent commit is untouched.
+        const tip = git(dir, ['rev-parse', 'side']);
+        assert.deepEqual(
+            [...new Set(commitChanges(repo, tip, tip, [git(dir, ['rev-parse', 'side~1'])]).entries.map((entry) => entry.path))].sort(),
+            ['.claude/settings.local.json', 'both.txt', 'side.txt'],
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a merge that takes one side whole, or adds nothing, changes nothing', () => {
+    const dir = repository();
+    try {
+        const main = git(dir, ['branch', '--show-current']);
+        git(dir, ['checkout', '-q', '-b', 'side']);
+        writeFileSync(join(dir, 'side.txt'), 'side\n');
+        git(dir, ['add', 'side.txt']);
+        git(dir, ['commit', '-q', '-m', 'side work']);
+        git(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'main.txt'), 'main\n');
+        git(dir, ['add', 'main.txt']);
+        git(dir, ['commit', '-q', '-m', 'main work']);
+        git(dir, ['merge', '-q', '--no-ff', '--no-edit', 'side']);
+        const repo = openRepo(dir);
+        const merge = git(dir, ['rev-parse', 'HEAD']);
+        const parents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        assert.deepEqual(commitChanges(repo, merge, merge, parents).entries, []);
+
+        // -s ours keeps the first parent's tree: nothing is added, and what it leaves out is not a change either.
+        git(dir, ['checkout', '-q', '-b', 'other', 'HEAD~1']);
+        writeFileSync(join(dir, 'other.txt'), 'other\n');
+        git(dir, ['add', 'other.txt']);
+        git(dir, ['commit', '-q', '-m', 'other work']);
+        git(dir, ['merge', '-q', '-s', 'ours', '--no-edit', main]);
+        const ours = git(dir, ['rev-parse', 'HEAD']);
+        const oursParents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        assert.deepEqual(commitChanges(repo, ours, ours, oursParents).entries, []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

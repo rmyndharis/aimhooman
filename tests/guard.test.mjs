@@ -4,11 +4,13 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openRepo, stagedPaths, stagedTreeSha } from '../src/gitx.mjs';
+import { openRepo, stagedPaths, stagedTreeSha, unbornHead } from '../src/gitx.mjs';
+import { saveConfig } from '../src/state.mjs';
 import {
     authoredHere,
     dispatchHooksChanged,
     precommitCleanMatches,
+    receivedHere,
     recordPrecommitClean,
     recordReviewsShown,
     repairStagedBlocks,
@@ -16,6 +18,9 @@ import {
     scanProposedCommits,
     warnIncompleteOnce,
 } from '../src/guard.mjs';
+
+// What a fetch writes into the reflog of a remote-tracking ref; one made without it was made by hand.
+const FETCHED = 'fetch origin: fast-forward';
 
 function freshRepo() {
     const dir = mkdtempSync(join(tmpdir(), 'aim-guard-'));
@@ -193,11 +198,126 @@ test('resolveIntroduced separates locally authored tips from imported history', 
             'commits this identity made, held by no fetch, are read whatever the shape of the update',
         );
         // What a fetch holds is imported history, whoever committed it.
-        git(dir, ['update-ref', 'refs/remotes/origin/main', head]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', head]);
         const imported = resolveIntroduced(repo, [
             { oldObjectId: '0'.repeat(40), newObjectId: head, ref: branch },
         ], { includeStagedContexts: false });
         assert.equal(imported.every(([, , local]) => local === false), true, 'a branch made from fetched history');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('resolveIntroduced lets a review name the tip a ref held or HEAD, not only the new tip', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        const branch = git(dir, ['symbolic-ref', 'HEAD']);
+        const parent = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const side = git(dir, ['commit-tree', tree, '-p', parent, '-m', 'side work']);
+        const tip = git(dir, ['commit-tree', tree, '-p', side, '-m', 'more work']);
+        git(dir, ['update-ref', 'refs/heads/other', side]);
+        const headsOf = (update, introduced) => {
+            const [, contexts] = resolveIntroduced(repo, [update], { includeStagedContexts: false })
+                .find(([revision]) => revision === introduced);
+            assert.ok(contexts.every((context) => (
+                context.storedTransition === introduced && context.scanTransition === introduced
+            )));
+            return contexts.map((context) => context.head);
+        };
+        // A new tip is written again each time a merge or a rebase is tried; the others stay.
+        assert.deepEqual(headsOf({ oldObjectId: parent, newObjectId: tip, ref: branch }, side), [tip, parent]);
+        assert.deepEqual(headsOf({ oldObjectId: '0'.repeat(40), newObjectId: tip, ref: 'refs/heads/new' }, tip), [tip, parent]);
+        assert.deepEqual(headsOf({ oldObjectId: side, newObjectId: tip, ref: 'refs/heads/other' }, tip), [tip, side, parent]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('resolveIntroduced offers the staged review to an amend by the tip it replaces and the parent, and to nothing else', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        const branch = git(dir, ['symbolic-ref', 'HEAD']);
+        const parent = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const made = git(dir, ['commit-tree', tree, '-p', parent, '-m', 'made']);
+        const amended = git(dir, ['commit-tree', tree, '-p', parent, '-m', 'made, reworded']);
+        const other = git(dir, ['commit-tree', tree, '-m', 'a root commit']);
+        const stagedHeads = (update) => resolveIntroduced(repo, [update])
+            .find(([revision]) => revision === update.newObjectId)[1]
+            .filter((context) => context.storedTransition === 'staged')
+            .map((context) => context.head);
+        // A commit made on top of the tip is built from what the index held there.
+        assert.deepEqual(stagedHeads({ oldObjectId: parent, newObjectId: made, ref: branch }), [parent]);
+        // An amend rests on the parent of the tip it replaces: a review names either.
+        assert.deepEqual(stagedHeads({ oldObjectId: made, newObjectId: amended, ref: branch }), [made, parent]);
+        // A commit with other parents, or none, is built on nothing the old tip held.
+        const grafted = git(dir, ['commit-tree', tree, '-p', made, '-p', other, '-m', 'merge']);
+        assert.deepEqual(stagedHeads({ oldObjectId: made, newObjectId: grafted, ref: branch }), [made]);
+        assert.deepEqual(stagedHeads({ oldObjectId: made, newObjectId: other, ref: branch }), []);
+        assert.deepEqual(stagedHeads({ oldObjectId: other, newObjectId: made, ref: branch }), []);
+        // Nothing to replace on a new branch.
+        assert.deepEqual(stagedHeads({ oldObjectId: '0'.repeat(40), newObjectId: amended, ref: 'refs/heads/new' }), []);
+        // A root rests on nothing: an amend of one names the tip it replaces or the empty history.
+        const reworded = git(dir, ['commit-tree', tree, '-m', 'a root commit, reworded']);
+        assert.deepEqual(stagedHeads({ oldObjectId: other, newObjectId: reworded, ref: branch }), [other, '0'.repeat(40)]);
+        // The first commit of a branch that HEAD names has no tip to name; another new ref does not get one.
+        assert.deepEqual(stagedHeads({ oldObjectId: '0'.repeat(40), newObjectId: other, ref: 'refs/heads/new' }), []);
+        assert.deepEqual(stagedHeads({ oldObjectId: '0'.repeat(40), newObjectId: other, ref: branch }), []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('unbornHead names the empty history only while the branch HEAD names has no commit', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-guard-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        const repo = openRepo(dir);
+        assert.equal(unbornHead(repo), '0'.repeat(40));
+        writeFileSync(join(dir, 'a.txt'), 'a\n');
+        git(dir, ['add', 'a.txt']);
+        git(dir, ['commit', '-q', '-m', 'first']);
+        assert.equal(unbornHead(repo), null);
+        // A branch of its own that holds nothing yet is the case again, whatever else the repository holds.
+        git(dir, ['checkout', '-q', '--orphan', 'fresh']);
+        assert.equal(unbornHead(repo), '0'.repeat(40));
+        // A detached HEAD whose commit is missing is damage, not the first commit of a branch.
+        writeFileSync(join(dir, '.git', 'HEAD'), `${'1'.repeat(40)}\n`);
+        assert.equal(unbornHead(repo), null);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('resolveIntroduced offers the staged review to the first commit of the branch HEAD names, and to no other', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-guard-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        const repo = openRepo(dir);
+        const branch = git(dir, ['symbolic-ref', 'HEAD']);
+        const tree = git(dir, ['write-tree']);
+        const root = git(dir, ['commit-tree', tree, '-m', 'first']);
+        const child = git(dir, ['commit-tree', tree, '-p', root, '-m', 'second']);
+        const zeros = '0'.repeat(40);
+        const stagedHeads = (update) => resolveIntroduced(repo, [update])
+            .find(([revision]) => revision === update.newObjectId)[1]
+            .filter((context) => context.storedTransition === 'staged')
+            .map((context) => context.head);
+        assert.deepEqual(stagedHeads({ oldObjectId: zeros, newObjectId: root, ref: branch }), [zeros]);
+        assert.deepEqual(stagedHeads({ oldObjectId: zeros, newObjectId: root, ref: 'refs/heads/other' }), []);
+        assert.deepEqual(stagedHeads({ oldObjectId: zeros, newObjectId: child, ref: branch }), [], 'a tip with history is received, not first');
+        // Once the branch has a commit, a root made for it is no first commit, nor is one for a new ref.
+        git(dir, ['update-ref', branch, root]);
+        const orphan = git(dir, ['commit-tree', tree, '-m', 'an orphan']);
+        assert.deepEqual(stagedHeads({ oldObjectId: zeros, newObjectId: orphan, ref: branch }), []);
+        assert.deepEqual(stagedHeads({ oldObjectId: zeros, newObjectId: orphan, ref: 'refs/heads/other' }), []);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -242,8 +362,8 @@ test('resolveIntroduced counts a merge made here and a commit with no history as
         assert.equal(fetched(mergeUpdate, [merge]).get(merge), false, 'a merge fetched with it');
         assert.equal(fetched(rootUpdate, [root]).get(root), false, 'a root fetched with it');
         // A clone or a checkout of a fetched branch finds the remote-tracking ref.
-        git(dir, ['update-ref', 'refs/remotes/origin/main', merge]);
-        git(dir, ['update-ref', 'refs/remotes/origin/pages', root]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', merge]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/pages', root]);
         assert.equal(authored(mergeUpdate).get(merge), false, 'a fast-forward to a fetched merge');
         assert.equal(authored(mergeUpdate).get(side), false, 'the commits a fetched merge brings in are fetched too');
         assert.equal(authored(rootUpdate).get(root), false, 'a branch made from a fetched root');
@@ -251,7 +371,7 @@ test('resolveIntroduced counts a merge made here and a commit with no history as
         // identity committed it: a refused commit can be given any ref.
         const lone = git(dir, ['commit-tree', tree, '-p', base, '-m', 'one more']);
         const one = { oldObjectId: base, newObjectId: lone, ref: branch };
-        git(dir, ['update-ref', 'refs/remotes/origin/one', lone]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/one', lone]);
         assert.equal(fetched(one, [lone]).get(lone), true, 'one commit by this identity');
         // Someone else's: a fetch has to hold one commit, while a merge or a
         // root is theirs whatever holds it, since fetched history outlives FETCH_HEAD.
@@ -265,7 +385,7 @@ test('resolveIntroduced counts a merge made here and a commit with no history as
         assert.equal(authored(single).get(theirs), true, 'nothing fetched holds it');
         git(dir, ['update-ref', 'refs/heads/mine', theirs]);
         assert.equal(authored(single).get(theirs), true, 'a local branch is not a fetch');
-        git(dir, ['update-ref', 'refs/remotes/origin/theirs', theirs]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/theirs', theirs]);
         assert.equal(authored(single).get(theirs), false, 'a pull of one commit someone else made');
         const theirMerge = mate('-p', base, '-p', side, '-m', 'their merge');
         assert.equal(authored({ oldObjectId: base, newObjectId: theirMerge, ref: branch }).get(theirMerge), false);
@@ -297,7 +417,7 @@ test('authoredHere reads what it cannot place, and lets a fetch decide when ther
         // Several commits: someone else's committer is enough, this identity's is read.
         assert.deepEqual(authoredHere(repo, { oldObjectId: base }, [mine, mine2, theirs], []), [mine, mine2]);
         // A fetch holds mine and mine2 here, as a pull from another machine would.
-        git(dir, ['update-ref', 'refs/remotes/origin/main', mine2]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', mine2]);
         assert.deepEqual(authoredHere(repo, { oldObjectId: zero }, [mine, mine2, theirs], []), []);
         // One commit needs both: the committer and a fetch.
         assert.deepEqual(authoredHere(repo, { oldObjectId: base }, [theirs2], []), [theirs2], 'no fetch holds it');
@@ -449,6 +569,238 @@ test('scanProposedCommits deduplicates refused-commits entries and suppresses co
             });
         });
         assert.doesNotMatch(out, /alternates|object directory .* does not exist/i);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A commit someone else made: the tree carries a path the profiles keep out.
+function commitBy(dir, email, parent, files, message) {
+    const index = join(dir, '.git', 'received-index');
+    const env = {
+        ...process.env,
+        GIT_INDEX_FILE: index,
+        GIT_COMMITTER_NAME: 'N',
+        GIT_COMMITTER_EMAIL: email,
+        GIT_AUTHOR_NAME: 'N',
+        GIT_AUTHOR_EMAIL: email,
+    };
+    try {
+        execFileSync('git', ['read-tree', parent], { cwd: dir, env });
+        for (const [path, text] of Object.entries(files)) {
+            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, env, input: text, encoding: 'utf8' }).trim();
+            execFileSync('git', ['update-index', '--add', '--cacheinfo', `100644,${blob},${path}`], { cwd: dir, env });
+        }
+        const tree = execFileSync('git', ['write-tree'], { cwd: dir, env, encoding: 'utf8' }).trim();
+        return execFileSync('git', ['commit-tree', tree, '-p', parent, '-m', message], { cwd: dir, env, encoding: 'utf8' }).trim();
+    } finally {
+        rmSync(index, { force: true });
+    }
+}
+
+test('receivedHere names the commits someone else made that a fetch holds, and no others', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const mine = commitBy(dir, 't@t', base, { 'a.txt': 'a\n' }, 'mine');
+        const theirs = commitBy(dir, 'mate@example.com', mine, { 'b.txt': 'b\n' }, 'theirs');
+        const theirs2 = commitBy(dir, 'mate@example.com', theirs, { 'c.txt': 'c\n' }, 'theirs two');
+        const introduced = [mine, theirs, theirs2];
+        const received = (fetchedTips = [], oldObjectId = base) => [...receivedHere(repo, { oldObjectId }, introduced, fetchedTips)].sort();
+
+        assert.deepEqual(received(), [], 'nothing fetched holds them');
+        assert.deepEqual([...receivedHere(repo, { oldObjectId: base }, [], [])], []);
+        git(dir, ['update-ref', 'refs/heads/mine', theirs2]);
+        assert.deepEqual(received(), [], 'a local branch is not a fetch');
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', theirs2]);
+        assert.deepEqual(received(), [theirs, theirs2].sort(), 'this identity\'s own commit is not received, even held');
+        assert.deepEqual(received([], '0'.repeat(40)), [theirs, theirs2].sort(), 'a creation reads the same');
+        git(dir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+        assert.deepEqual(received([theirs]), [theirs], 'a tip of the same transaction counts as a fetch');
+
+        // Without a name or an address nothing is told apart by committer, so a fetch decides.
+        git(dir, ['config', 'user.useConfigOnly', 'true']);
+        git(dir, ['config', 'user.email', '']);
+        git(dir, ['config', 'user.name', '']);
+        assert.deepEqual(received([theirs2]), [mine, theirs, theirs2].sort());
+        assert.deepEqual(received(), []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('resolveIntroduced calls a commit received by who made it and what holds it, whatever the shape of the update', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        const branch = git(dir, ['symbolic-ref', 'HEAD']);
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const mine = commitBy(dir, 't@t', base, { 'a.txt': 'a\n' }, 'mine');
+        const theirs = commitBy(dir, 'mate@example.com', mine, { 'b.txt': 'b\n' }, 'theirs');
+        const more = commitBy(dir, 'mate@example.com', theirs, { 'c.txt': 'c\n' }, 'more');
+        const flags = (oldObjectId, newObjectId, options = {}) => new Map(resolveIntroduced(
+            repo,
+            [{ oldObjectId, newObjectId, ref: branch }],
+            { includeStagedContexts: false, ...options },
+        ).map(([oid, , authored, received]) => [oid, { authored, received }]));
+        const both = (authored, received) => ({ authored, received });
+
+        // Nothing fetched holds them: nobody here received anything.
+        const unfetched = flags(base, more);
+        assert.deepEqual([...unfetched.values()].map((flag) => flag.received), [false, false, false]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', more]);
+
+        // A teammate's commit is received alone or in a row; the same address on another machine never is.
+        assert.deepEqual(flags(mine, theirs).get(theirs), both(false, true), 'one commit');
+        assert.deepEqual(flags(base, more).get(theirs), both(false, true), 'one of several');
+        assert.deepEqual(flags(base, more).get(more), both(false, true));
+        assert.deepEqual(flags(base, mine).get(mine), both(true, false), 'one commit of mine that a fetch holds');
+        assert.deepEqual(flags(base, more).get(mine), both(false, false), 'one of several of mine that a fetch holds');
+
+        // What this clone refused keeps its place, whoever made it.
+        mkdirSync(repo.stateDir, { recursive: true });
+        writeFileSync(join(repo.stateDir, 'refused-commits'), `${theirs}\n`);
+        assert.deepEqual(flags(mine, theirs).get(theirs), both(true, false), 'one commit');
+        assert.deepEqual(flags(base, more).get(theirs), both(true, false), 'one of several');
+        // An update that asks for no authorship tells nothing.
+        assert.deepEqual(flags(base, more, { authorship: false }).get(more), both(false, false));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('resolveIntroduced for a push reads a commit unless someone else made it and a fetch holds it', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const mine = commitBy(dir, 't@t', base, { 'a.txt': 'a\n' }, 'mine');
+        const theirs = commitBy(dir, 'mate@example.com', base, { 'b.txt': 'b\n' }, 'theirs');
+        const merge = commitBy(dir, 't@t', mine, { 'm.txt': 'm\n' }, 'on top');
+        const flags = (tip) => new Map(resolveIntroduced(repo, [{
+            oldObjectId: '0'.repeat(40), newObjectId: tip, ref: 'refs/heads/topic', source: 'topic',
+        }], { includeStagedContexts: false, authorship: 'received' }).map(([oid, , local]) => [oid, local]));
+
+        assert.equal(flags(theirs).get(theirs), true, 'no fetch holds it: the developer answers for it');
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', theirs]);
+        assert.equal(flags(theirs).get(theirs), false, 'someone else made it and a remote holds it');
+        assert.equal(flags(merge).get(mine), true, 'a commit by this identity is read');
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/mine', mine]);
+        assert.equal(flags(merge).get(mine), true, 'even when a remote holds it');
+        // A refused commit keeps its place in the ledger whoever committed it.
+        mkdirSync(repo.stateDir, { recursive: true });
+        writeFileSync(join(repo.stateDir, 'refused-commits'), `${theirs}\n`);
+        assert.equal(flags(theirs).get(theirs), true);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('scanProposedCommits reads on past received commits that a review acknowledges, and stops at a gap', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        mkdirSync(repo.stateDir, { recursive: true });
+        saveConfig(repo.stateDir, { profile: 'strict' });
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const one = commitBy(dir, 'mate@example.com', base, { 'AGENTS.md': 'one\n' }, 'rules, one');
+        const two = commitBy(dir, 'mate@example.com', one, { 'AGENTS.md': 'two\n' }, 'rules, two');
+        const three = commitBy(dir, 'mate@example.com', two, { '.claude/settings.local.json': '{}\n' }, 'settings');
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', three]);
+        const scan = (revisions, options = {}) => {
+            let code;
+            const stderr = captureStderr(() => {
+                code = scanProposedCommits(repo, revisions.map((revision) => [
+                    revision, [{ head: revision, storedTransition: revision, scanTransition: revision }], false,
+                ]), {
+                    limits: {}, afterPrecommit: true, receivedAdvisory: true, rejectNote: (revision) => `stopped ${revision}\n`, ...options,
+                });
+            });
+            return { code, stderr, named: [...stderr.matchAll(/BLOCK +\S+ \[commit ([0-9a-f]{12})\]/g)].map((found) => found[1]) };
+        };
+        // A refusal that a review answers reads on, so one retry covers every such commit.
+        const reviewed = scan([one, two]);
+        assert.equal(reviewed.code, 10, reviewed.stderr);
+        assert.deepEqual(reviewed.named, [one.slice(0, 12), two.slice(0, 12)]);
+        assert.equal(reviewed.stderr.split(`stopped ${one}`).length - 1, 1, 'the note comes once, for the first');
+        assert.equal(reviewed.stderr.includes(`stopped ${two}`), false);
+        // One that only an allow answers ends the read: nothing the review above names is lost, and
+        // the rest is read again after the allow.
+        const mixed = scan([one, three, two]);
+        assert.equal(mixed.code, 10, mixed.stderr);
+        assert.deepEqual(mixed.named, [one.slice(0, 12), three.slice(0, 12)]);
+        // A scan with a gap says so and stops, as before.
+        const gap = scan([one, two], { limits: { maxTotalBytes: 1 } });
+        assert.equal(gap.named.length, 1, gap.stderr);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('scanProposedCommits names what a commit received from elsewhere carries, and only off strict', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        mkdirSync(repo.stateDir, { recursive: true });
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const received = commitBy(dir, 'mate@example.com', base, { '.claude/settings.local.json': '{}\n' }, 'settings by mistake');
+        const context = [{ head: received, storedTransition: received, scanTransition: received }];
+        const scan = (authoredLocally, options = {}) => {
+            let code;
+            const stderr = captureStderr(() => {
+                code = scanProposedCommits(repo, [[received, context, authoredLocally]], {
+                    limits: {},
+                    afterPrecommit: true,
+                    rejectNote: (revision) => `stopped ${revision}\n`,
+                    ...options,
+                });
+            });
+            return { code, stderr };
+        };
+
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', received]);
+        const named = scan(false, { receivedAdvisory: true });
+        assert.equal(named.code, 0, named.stderr);
+        assert.match(named.stderr, /came in from elsewhere/);
+        assert.match(named.stderr, /REVIEW +claude\.local-settings \[commit /);
+        assert.match(named.stderr, /1 finding: 0 blocks, 1 review/);
+        assert.doesNotMatch(named.stderr, /BLOCK|fix:|stopped /);
+        assert.equal(scan(false).code, 10, 'a guard that does not ask for it keeps the veto');
+        // The fourth element says whether it came in from elsewhere: a commit that is neither written
+        // here nor received (the same address on another machine) keeps the veto.
+        const tuple = (receivedFlag) => {
+            let code;
+            const stderr = captureStderr(() => {
+                code = scanProposedCommits(repo, [[received, context, false, receivedFlag]], {
+                    limits: {}, afterPrecommit: true, receivedAdvisory: true,
+                });
+            });
+            return { code, stderr };
+        };
+        assert.equal(tuple(true).code, 0);
+        assert.equal(tuple(false).code, 10, 'not received: stopped');
+        assert.match(tuple(false).stderr, /made elsewhere and can only be changed there/);
+        assert.equal(scan(true, { receivedAdvisory: true }).code, 10, 'a commit made here is refused');
+
+        // The size of the scan budget does not turn a received commit into a pass: a gap still stops.
+        const gap = scan(false, { receivedAdvisory: true, limits: { maxTotalBytes: 1 } });
+        assert.equal(gap.code, 31, gap.stderr);
+
+        git(dir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+        assert.equal(scan(false, { receivedAdvisory: true }).code, 10, 'nothing fetched holds it, so it is not taken as received');
+
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', received]);
+        saveConfig(repo.stateDir, { profile: 'strict' });
+        const refused = scan(false, { receivedAdvisory: true });
+        assert.equal(refused.code, 10);
+        assert.match(refused.stderr, /BLOCK +claude\.local-settings/);
+        assert.match(refused.stderr, /made elsewhere and can only be changed there; 'aimhooman allow <path>' lets a path through here/);
+        assert.doesNotMatch(refused.stderr, /fix:/, 'the repair advice assumes a staged path');
+        assert.ok(refused.stderr.includes(`stopped ${received}`));
+        const mine = scan(true, { receivedAdvisory: true });
+        assert.equal(mine.code, 10);
+        assert.match(mine.stderr, /fix: git restore --staged/, 'a commit made here keeps its repair advice');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

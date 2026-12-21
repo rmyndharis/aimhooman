@@ -5,8 +5,11 @@ import { loadConfig, loadOverrides } from './state.mjs';
 import { applyExplicitProfile, applyStrictFloor, localFallback, resolvePolicy } from './policy-resolver.mjs';
 import {
     GitRevisionError,
+    mergeHeads,
     stagedEntries,
+    stagedPathsDifferingFrom,
     trackedEntries,
+    unbornHead,
     unmergedPaths,
 } from './gitx.mjs';
 import { commitChanges, commitMessage, commitSnapshot, historyRange } from './history-scan.mjs';
@@ -83,6 +86,10 @@ function scanIndex(repo, options) {
     const accumulator = createAccumulator(options.limits);
     accumulator.addSkipped(loaded.skipped);
     let entries = kind === 'tracked' ? trackedEntries(repo) : stagedEntries(repo);
+    // A merge stages what the commit it merges holds. That is the other side's
+    // history, read commit by commit where the final guard sees it, so the merge
+    // answers for what it adds beyond both sides. Strict still reads all of it.
+    if (kind === 'staged' && policy.profile !== 'strict') entries = withoutMergeInherited(repo, entries);
     const conflicts = unmergedPaths(repo);
     const diagnostics = [...policyDiagnostics, ...loaded.diagnostics];
 
@@ -104,7 +111,7 @@ function scanIndex(repo, options) {
 
     if (floor && !isVersionedStrict(rawPolicy)) {
         accumulator.add([protectedPolicyFinding(rawPolicy, policy, null, {
-            oldObjectId: baselineObjectId,
+            oldObjectIds: baselineObjectId ? [baselineObjectId] : [],
             transition: 'staged',
             local: localFloor,
         })]);
@@ -127,6 +134,22 @@ function scanIndex(repo, options) {
     });
 }
 
+// withoutMergeInherited drops the staged entries that a commit being merged holds
+// unchanged. Anything the merge itself changed, a conflict resolved by hand
+// included, differs from every commit it merges and stays. A merge head Git
+// cannot read keeps every entry, so a gap only widens what is scanned.
+function withoutMergeInherited(repo, entries) {
+    const heads = mergeHeads(repo);
+    if (!heads.length || !entries.length) return entries;
+    let differing;
+    try {
+        differing = heads.map((head) => new Set(stagedPathsDifferingFrom(repo, head)));
+    } catch {
+        return entries;
+    }
+    return entries.filter((entry) => differing.every((paths) => paths.has(entry.path)));
+}
+
 export function resolveStagedPolicy(repo, explicitProfile) {
     const rawPolicy = resolvePolicy(repo, { target: 'staged' });
     // HEAD's policy is what this commit replaces, not what it applies, so one
@@ -135,7 +158,9 @@ export function resolveStagedPolicy(repo, explicitProfile) {
     // replacement needs the same bound review, named by its object ID.
     const baseline = headPolicy(repo, true);
     const floorPolicy = isVersionedStrict(baseline) || baseline?.unparseable ? baseline : null;
-    const head = baseline?.target?.startsWith('commit:') ? baseline.target.slice('commit:'.length) : null;
+    const head = baseline?.target?.startsWith('commit:')
+        ? baseline.target.slice('commit:'.length)
+        : unbornHead(repo);
     const acknowledged = Boolean(floorPolicy) && policyMigrationAllowed(repo, {
         head,
         transition: 'staged',
@@ -275,9 +300,21 @@ function scanCommit(repo, options) {
     if (localFloor) {
         accumulator.add([protectedPolicyFinding(rawPolicy, policy, snapshot, { local: true })]);
     } else if (floor && changed) {
+        // The final guard accepts a review that names HEAD, and HEAD is what the developer
+        // types; where it does not, the printed command names the tip the update leads to.
+        const named = policyMigrationContexts
+            .filter((context) => (context?.storedTransition ?? context?.transition) === snapshot.commit);
+        const bound = named.some((context) => context.head === head) ? null : named[0]?.head;
+        // A commit made here is made again on a retry, so only the review of the change
+        // staged for it can acknowledge it; one that came in stays as it is, and is named.
+        const staged = Boolean(options.madeHere) && policyMigrationContexts.some((context) => (
+            (context?.storedTransition ?? context?.transition) === 'staged' && context.head === head
+        ));
         accumulator.add([protectedPolicyFinding(rawPolicy, policy, snapshot, {
-            oldObjectId: floorParents[0]?.policy_object_id ?? null,
+            oldObjectIds: [...new Set(floorParents.map((parent) => parent.policy_object_id).filter(Boolean))],
             transition: snapshot.commit,
+            staged,
+            ...(bound ? { head: bound } : {}),
         })]);
     }
     // A commit is judged by what it changes, not by the whole tree it inherits.
@@ -300,8 +337,11 @@ function scanCommit(repo, options) {
     // people's commit text that a local developer cannot edit, so flagging it
     // only blocks the review. cmdRefcheck passes messageScope='changes-only'
     // for commits that were imported rather than authored; a direct `aimhooman
-    // check --commit` still defaults to scanning the message.
-    const scanMessageText = options.messageScope !== 'changes-only';
+    // check --commit` still defaults to scanning the message. A push passes
+    // 'changes-unless-strict': what it names leaves for other people, so strict
+    // reads every message of it, wherever the commit says it came from.
+    const scanMessageText = options.messageScope !== 'changes-only'
+        && !(options.messageScope === 'changes-unless-strict' && policy.profile !== 'strict' && !chosenStrict(repo));
     if (scanMessageText) {
         accumulator.add(loaded.engine.checkMessage(snapshot.message)
             .map((finding) => decorate(finding, snapshot, policy)));
@@ -402,7 +442,7 @@ function scanRange(repo, options) {
 
         if (floor && !isVersionedStrict(rawPolicy)) {
             accumulator.add([protectedPolicyFinding(rawPolicy, policy, commit, {
-                oldObjectId: [...parentStrictObjects][0] ?? null,
+                oldObjectIds: [...parentStrictObjects],
                 transition: commit.commit,
             })]);
         }
@@ -634,7 +674,7 @@ function mergedPolicies(repo) {
 // floor one commit could add the file and lower the profile it is judged by. The
 // floor holds a locally chosen strict against a policy that is new in the commit
 // being made; one already committed was the team's decision and still rules.
-function chosenStrict(repo) {
+export function chosenStrict(repo) {
     try {
         const config = loadConfig(repo.stateDir);
         return config.profile === 'strict' && config.source === 'local';
@@ -674,14 +714,21 @@ function protectedPolicyFinding(rawPolicy, policy, entry, migration = {}) {
         : ['Restore the strict policy, or unstage the change to keep the current baseline.'];
     // For a locally chosen strict the way out is the profile of the clone, which
     // only its user sets; there is no policy object to bind a review to.
-    if (!migration.local && migration.oldObjectId && migration.transition) {
+    if (!migration.local && migration.oldObjectIds?.length && migration.transition) {
         const newOid = rawPolicy.policy_object_id ?? 'missing';
-        const form = migration.transition === 'staged'
-            ? '--staged'
-            : `--transition ${migration.transition}`;
-        remediation.push(
-            `or acknowledge the migration: aimhooman policy-review --head HEAD ${form} --old ${migration.oldObjectId} --new ${newOid} --reason "reviewed policy migration"`
-        );
+        // Every strict policy the commit replaces needs its own review.
+        const reviews = (form, lead) => migration.oldObjectIds.map((oldObjectId, index) => (
+            `${index ? 'and for the next policy it replaces' : lead}: aimhooman policy-review --head ${migration.head ?? 'HEAD'} ${form} --old ${oldObjectId} --new ${newOid} --reason "reviewed policy migration"`
+        ));
+        if (migration.transition === 'staged') {
+            remediation.push(...reviews('--staged', 'or acknowledge the migration'));
+        } else {
+            if (migration.staged) remediation.push(...reviews('--staged', 'or acknowledge the migration'));
+            remediation.push(...reviews(
+                `--transition ${migration.transition}`,
+                migration.staged ? 'or, to keep the commit in brackets above as it is' : 'or acknowledge the migration',
+            ));
+        }
     } else if (!migration.local) {
         remediation.push('or acknowledge the migration with a reviewed aimhooman policy-review invocation.');
     }

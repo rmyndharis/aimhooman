@@ -29,18 +29,34 @@ rather than claiming that content was checked.
 
 **Can the agent bypass it?** Any local tool can ultimately be bypassed by a user with
 commit access. The agent guard fails closed on what it cannot prove: empty, invalid,
-or non-object hook JSON, missing managed final guards, a push with `--no-verify`,
-and hook or receive-pack indirection around protected ref mutations are denied on
-every profile, and `strict` additionally rejects `--no-verify` on commits, merges
+or non-object hook JSON, missing managed final guards (also for Git written inside
+`$(...)`), a push with `--no-verify`, and hook or receive-pack indirection around
+protected ref mutations are denied on every profile, and `strict` additionally rejects `--no-verify` on commits, merges
 and pulls, unknown executor shapes, and uncertain commit execution. Read-only
-commands and pipelines run; the guard stands between the agent
-and protected Git mutations, not between you and reading a repository. Git hooks are
-not a sandbox: an editor or another local program started during a commit has the same
-filesystem access and can change a later hook. Wrappers that can select another cwd or
-filesystem namespace (`sudo`, `chroot`, WSL, sandbox launchers) fail closed on every
-profile; retry as a direct Git command from the target repository. Treat local
-executables and Git config as trusted. For team enforcement, scan the actual PR range
-in CI (a normal CI checkout has no staged changes):
+commands run, and so do pipelines of ordinary programs, alone or in a list joined by `;`,
+`&&` or `||` (`ps aux | grep node`, `npm test 2>&1 | tee test.log`, `cd app; ls | head`),
+a commit or push followed by an output redirect
+(`git commit -m x 2>&1`) and arithmetic over numbers and names (`echo $((a > b))`); the guard stands between the agent and protected Git
+mutations, not between you and reading a repository. On `clean` and `compliance` it
+still refuses what it cannot read: a pipe into a shell, or into `xargs` with anything
+but a program that only reads (`grep`, `wc`, `ls`) or Git deleting branches, tags or
+stashes (`git branch -d`); `eval` and `source`; a command word that a substitution or a
+variable can turn into Git (`$(which git) status`, `G=git; $G commit -m x`); a Git
+command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
+`update-ref`) piped into another program, sent to the background or given input with
+`<`; and, on a line with no Git command, a subshell, brace group, loop, command
+substitution or process substitution it cannot show to be read-only. A commit followed
+by a pipe is read like any other, and so is one sent to the background, except that a
+commit which stages at commit time (`git commit -a`, or a `git add` before it on the
+line) is refused when the line also sends something to the background. `strict` refuses
+a ref update it cannot read to its end, a redirect included, and a line with no Git
+command that it cannot read. Git hooks are not a sandbox: an editor or another local
+program started during a commit has the same filesystem access and can change a later
+hook. Wrappers that can select another cwd or filesystem namespace (`sudo`, `chroot`,
+WSL, sandbox launchers) fail closed on every profile; retry as a direct Git command from
+the target repository. Treat local executables and Git config as trusted. For team
+enforcement, scan the actual PR range in CI (a normal CI checkout has no staged
+changes):
 
 ```sh
 git fetch origin main
@@ -58,14 +74,35 @@ after references are locked. It reads the message of each commit made in this cl
 however the branch moves (one commit, several, a merge, a forced move), and not the
 messages of history a fetch brought in or that someone else committed. A fetch from this
 repository itself (`git pull . side`) and an address given to the one command
-(`git -c user.email=x merge`) do not make a commit someone else's. A ref made by hand
-in `refs/remotes`, or a committer written into the commit, is still taken at its word.
+(`git -c user.email=x merge`) do not make a commit someone else's. A fetch holds a commit
+when the reflog of a remote-tracking ref that reaches it records a fetch, a pull or a
+clone, or, at `pre-push`, when `FETCH_HEAD` names it. A ref made with `git update-ref`
+or left by a push proves nothing, and neither does a ref whose reflog holds only such
+entries. Where Git keeps no reflog for remote-tracking refs (`core.logAllRefUpdates` off,
+the reftable format), a ref counts as fetched. A reflog message written by hand, a
+hand-written `FETCH_HEAD`, a fetch from another repository, or a committer written into
+the commit is still taken at its word; `strict` stops a block whatever that evidence
+says. What that history changes is still scanned, but only its author can change it, so
+on `clean` and `compliance` a block inside it is named and the update goes on. `strict`
+stops it, including in a clone that chose `strict` for itself when the commit carries a
+lower `.aimhooman.json`, and `pre-push` on `strict` reads the message of every commit a
+push sends. A scan with a gap stops on every profile, except one whose only gap is an
+oversized file. A merge answers for what it adds beyond the commits it merges.
+`pre-merge-commit` stops a merge only on `strict`; off strict the final guard reads what
+the merge adds.
 CI still scans the exact pushed or PR history:
 local hooks do not govern another clone, server-side updates, or history created before
 the guard was installed.
 Bare repositories have no worktree/index boundary and are not supported by local commands.
 A submodule is a separate repository with separate state and hooks; run `aimhooman init`
 inside each submodule that needs local enforcement.
+
+**Which tools does attribution detection cover?** The ones the rule catalog names
+([docs/catalog.md](catalog.md)): `Co-authored-by:` trailers for Claude, Copilot, Codex
+and Cursor, and "generated with" lines (Gemini included), which are blocks, and AI
+service noreply addresses and bot co-authors, which are reviews. A trailer that names a
+tool the catalog does not list is not matched. Add a message rule for it in a local rule
+pack (see [docs/policy.md](policy.md)), or open a pull request to extend the catalog.
 
 **What about secrets?** aimhooman does not scan for secrets since v0.3.0 and never
 did history cleanup. A committed credential is exposed: rotate it, then run a

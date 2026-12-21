@@ -15,6 +15,7 @@ import { canonicalPath } from './git-path.mjs';
 import { gitBuf, openRepo } from './gitx.mjs';
 import { resolveStagedPolicy } from './scan-target.mjs';
 import {
+    groupedWords,
     inspectCommitOptions,
     interpreterCode,
     lineUnits,
@@ -24,8 +25,11 @@ import {
     sedInPlace,
     sedWriteTargets,
     shellWords,
+    substitutionBodies,
     unescapeNonPosix,
+    unwrapShellControl,
     windowsShellPayload,
+    withoutRedirections,
 } from './shell-parse.mjs';
 
 const POLICY_FILE = '.aimhooman.json';
@@ -127,6 +131,16 @@ function dropRedirects(words) {
     return kept;
 }
 
+// The words a unit's command is given. A POSIX shell takes its redirections out of the
+// line before the command sees it, wherever they sit: cp evil .aimhooman.json>/dev/null
+// still copies to the file. It takes the parentheses of a subshell and the keyword of a
+// compound command off too, so (cp evil .aimhooman.json) and then cp evil .aimhooman.json
+// write it. The other shells keep the operators among the words.
+function unitWords(text, posix) {
+    const words = shellWords(withoutRedirections(text, posix), 512, { escape: posix });
+    return posix ? unwrapShellControl(groupedWords(unwrapShellControl(words).tokens, text)).tokens : dropRedirects(words);
+}
+
 // Git takes any unambiguous prefix of a long option, so --al is --all; one that is
 // unknown or ambiguous it refuses, which stages nothing.
 const ADD_OPTIONS = new Map([
@@ -188,9 +202,17 @@ function takes(state, { trackedOnly = false, force = false } = {}) {
     return state === 'ignored' && force && !trackedOnly;
 }
 
+// The arguments of an add or a commit. A POSIX shell has taken its redirections out of the
+// words, so a > among them is a quoted one, a message or a file name; the other shells leave
+// the operators in.
+function argumentsOf(candidate, fallback, posix) {
+    const args = candidate.args ?? fallback;
+    return posix ? args : dropRedirects(args);
+}
+
 // What an add would reach, or null when it cannot reach the file.
 function addNeed(candidate, root, posix) {
-    const add = readAdd(dropRedirects(candidate.args ?? ['-A']));
+    const add = readAdd(argumentsOf(candidate, ['-A'], posix));
     if (add.dryRun) return null;
     const reaches = add.fromFile
         || (add.paths.length ? pathspecsReach(add.paths, candidate.cwd, root, posix) : add.all || add.update || add.patch);
@@ -201,7 +223,7 @@ function addNeed(candidate, root, posix) {
 // -a and -p.
 function commitNeed(candidate, root, posix) {
     if (!candidate.args) return { trackedOnly: true };
-    const { optionIndex, dryRun, paths } = inspectCommitOptions(dropRedirects(candidate.args));
+    const { optionIndex, dryRun, paths } = inspectCommitOptions(argumentsOf(candidate, [], posix));
     if (dryRun) return null;
     const reaches = paths.length ? pathspecsReach(paths, candidate.cwd, root, posix) : optionIndex;
     return reaches ? { trackedOnly: true } : null;
@@ -643,12 +665,17 @@ function unwrapPolicyCommand(words, posix) {
 // only names it does not write it.
 function writesPolicy(text, posix, ctx = {}, depth = 0) {
     let unitCwd = ctx.cwd ?? ctx.root ?? null;
+    if (depth < 8) {
+        for (const body of substitutionBodies(text, posix)) {
+            if (writesPolicy(body, posix, ctx, depth + 1)) return true;
+        }
+    }
     for (const unit of lineUnits(text, posix)) {
         const unitCtx = unitCwd !== ctx.cwd ? { ...ctx, cwd: unitCwd } : ctx;
         if (redirectTargets(unit.text, Infinity, { escape: posix }).some((target) => namesFile(target, posix))) {
             return true;
         }
-        const words = dropRedirects(shellWords(unit.text, 512, { escape: posix }));
+        const words = unitWords(unit.text, posix);
         const cmdWords = unwrapPolicyCommand(words, posix);
         if (!cmdWords.length) continue;
         const name = commandBaseName(cmdWords[0], posix);
@@ -704,7 +731,7 @@ function windowsPayloadCommands(text, posix, cwd, depth = 0) {
     const found = [];
     let unitCwd = cwd;
     for (const unit of lineUnits(text, posix)) {
-        const words = dropRedirects(shellWords(unit.text, 512, { escape: posix }));
+        const words = unitWords(unit.text, posix);
         const cmdWords = unwrapPolicyCommand(words, posix);
         if (!cmdWords.length) continue;
         const name = commandBaseName(cmdWords[0], posix);
@@ -804,7 +831,7 @@ export function policyChangeReason(parsed, command, { posix = true } = {}) {
         }
     }
     const forced = Boolean(hidden?.force)
-        || adds.some((candidate) => readAdd(dropRedirects(candidate.args ?? [])).force);
+        || adds.some((candidate) => readAdd(argumentsOf(candidate, [], candidate.posix ?? posix)).force);
     for (const candidate of [...adds, ...commits]) {
         const repo = repoAt(candidate.cwd);
         if (!repo) continue;

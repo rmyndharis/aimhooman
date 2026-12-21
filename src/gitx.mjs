@@ -1,5 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+    closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync,
+    writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
@@ -50,6 +53,23 @@ function gitStr(args, cwd) {
 
 function nulStrings(buf) {
     return buf.toString('utf8').split('\0').filter(Boolean);
+}
+
+const FULL_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
+// Objects never change, so what a full object ID names and what a path holds in a
+// commit stay true for as long as a repository handle lives. A scan of many commits
+// asks the same questions again for every parent and for HEAD; a branch name or a
+// symbolic ref can move and is never kept here.
+const remembered = new WeakMap();
+export function memoFor(repo, kind) {
+    let kinds = remembered.get(repo);
+    if (!kinds) {
+        kinds = new Map();
+        remembered.set(repo, kinds);
+    }
+    if (!kinds.has(kind)) kinds.set(kind, new Map());
+    return kinds.get(kind);
 }
 
 function assertRevision(revision, label) {
@@ -246,6 +266,25 @@ export function stagedPaths(repo) {
     ], repo.root));
 }
 
+// mergeHeads lists the commits a merge in progress is bringing in (MERGE_HEAD
+// holds one per line, several for an octopus). None when no merge is under way.
+export function mergeHeads(repo) {
+    try {
+        return readFileSync(join(repo.gitDir, 'MERGE_HEAD'), 'utf8').split(/\s+/)
+            .filter((oid) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(oid));
+    } catch {
+        return [];
+    }
+}
+
+// stagedPathsDifferingFrom lists the paths whose staged state is not what the
+// commit holds: a path left out has the commit's version in the index, or is
+// absent from both. Renames are not paired: the old and the new path are each listed.
+export function stagedPathsDifferingFrom(repo, commit) {
+    assertOid(commit);
+    return nulStrings(gitBuf(['diff', '--cached', '--name-only', '--no-renames', '-z', commit, '--'], repo.root));
+}
+
 // ignoredByPatterns lists untracked, ignored paths under the given pathspecs.
 // Passing pathspecs keeps git's directory pruning effective: a bare
 // `ls-files --others --ignored` walks the whole worktree and costs ~150ms on
@@ -352,21 +391,35 @@ export function readStagedPath(repo, path) {
 // normal fallback; an invalid revision or an object read error is reported.
 export function readCommitPath(repo, revision, path) {
     assertGitPath(path);
-    let oid;
-    try {
-        assertRevision(revision, 'revision');
-        oid = gitBuf([
-            'rev-parse', '--verify', '--quiet', '--end-of-options', `${revision}^{commit}`,
-        ], repo.root).toString('utf8').trim();
-    } catch (error) {
-        if (error instanceof TypeError || error?.status === 1) {
-            throw new GitRevisionError(revision, 'does not resolve to a commit', error);
+    const commits = memoFor(repo, 'commits');
+    let oid = commits.get(revision);
+    if (!oid) {
+        try {
+            assertRevision(revision, 'revision');
+            oid = gitBuf([
+                'rev-parse', '--verify', '--quiet', '--end-of-options', `${revision}^{commit}`,
+            ], repo.root).toString('utf8').trim();
+        } catch (error) {
+            if (error instanceof TypeError || error?.status === 1) {
+                throw new GitRevisionError(revision, 'does not resolve to a commit', error);
+            }
+            throw new GitTargetReadError(`commit:${revision}`, path, gitErrorDetail(error), error);
         }
-        throw new GitTargetReadError(`commit:${revision}`, path, gitErrorDetail(error), error);
+        if (!FULL_OID.test(oid)) {
+            throw new GitTargetReadError(`commit:${revision}`, path, 'Git returned an invalid commit object ID');
+        }
+        if (FULL_OID.test(revision)) commits.set(revision, oid);
     }
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(oid)) {
-        throw new GitTargetReadError(`commit:${revision}`, path, 'Git returned an invalid commit object ID');
-    }
+    const paths = memoFor(repo, 'paths');
+    const key = `${oid}\0${path}`;
+    const known = paths.get(key);
+    if (known) return { ...known, content: known.content && Buffer.from(known.content) };
+    const read = readTreePath(repo, oid, path);
+    paths.set(key, read);
+    return { ...read, content: read.content && Buffer.from(read.content) };
+}
+
+function readTreePath(repo, oid, path) {
     const target = `commit:${oid}`;
     let records;
     try {
@@ -542,19 +595,25 @@ export function introducedCommits(repo, updates, { firstBranchFromRemotes = fals
         else for (const name of branchesContaining(repo, update.newObjectId)) reviewing.add(name);
     }
     const gated = gatedTips(repo, reviewing);
+    let fetched;
     for (const update of updates) {
         const oldObjectId = update?.oldObjectId;
         const newObjectId = update?.newObjectId;
         assertOid(oldObjectId);
         assertOid(newObjectId);
-        const creation = gated.length
-            ? [newObjectId, '--not', ...gated]
-            : [newObjectId, ...(firstBranchFromRemotes ? ['--not', '--remotes'] : [])];
+        // A creation with no other branch to measure against takes what a fetch holds away.
+        const listCreation = () => {
+            if (gated.length) return gitBuf(['rev-list', '--reverse', newObjectId, '--not', ...gated], repo.root);
+            const evidence = firstBranchFromRemotes ? (fetched ??= fetchEvidence(repo)) : [];
+            return evidence.length
+                ? gitBuf(['rev-list', '--reverse', '--stdin'], repo.root, Buffer.from(`${newObjectId}\n${notFetched(evidence)}`))
+                : gitBuf(['rev-list', '--reverse', newObjectId], repo.root);
+        };
         let raw;
         try {
-            raw = gitBuf(['rev-list', '--reverse', ...(/^0+$/.test(oldObjectId)
-                ? creation
-                : [newObjectId, `^${oldObjectId}`])], repo.root);
+            raw = /^0+$/.test(oldObjectId)
+                ? listCreation()
+                : gitBuf(['rev-list', '--reverse', newObjectId, `^${oldObjectId}`], repo.root);
         } catch (error) {
             // pre-push hands over the remote's view of the ref, and githooks(5)
             // warns that remote object may not exist locally — a force-push over
@@ -563,7 +622,7 @@ export function introducedCommits(repo, updates, { firstBranchFromRemotes = fals
             // a superset scan, never a skipped one. Any failure while the old
             // object is present locally keeps failing closed.
             if (/^0+$/.test(oldObjectId) || objectExists(repo, oldObjectId)) throw error;
-            raw = gitBuf(['rev-list', '--reverse', ...creation], repo.root);
+            raw = listCreation();
         }
         const resolved = raw
             .toString('utf8')
@@ -623,6 +682,20 @@ export function refObjectId(repo, ref) {
     return null;
 }
 
+// The all-zero object ID of this repository while the branch HEAD names has no commit yet,
+// else null: what Git hands the hooks as the old value of the ref the first commit creates,
+// and what a review of the change staged for that commit names as its head.
+export function unbornHead(repo) {
+    if (!symbolicHead(repo)) return null;
+    try {
+        gitBuf(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], repo.root);
+        return null;
+    } catch (error) {
+        if (error?.status !== 1) return null;
+    }
+    return '0'.repeat(gitBuf(['hash-object', '--stdin'], repo.root, '').toString('utf8').trim().length);
+}
+
 // symbolicHead names the ref HEAD points to, or '' while HEAD is detached or
 // cannot be read yet (a clone writes its remote-tracking refs first). Nothing
 // commits through a HEAD Git cannot read.
@@ -634,16 +707,96 @@ export function symbolicHead(repo) {
     }
 }
 
+const FETCH_REFLOG = /^(?:fetch|pull|clone)\b/;
+// <old> <new> <name> <<email>> <time> <zone>, then a tab and the message when there is one.
+const REFLOG_LINE = /^\S+ ([0-9a-f]{40}|[0-9a-f]{64}) [^<>]*<[^<>]*> \d+ [+-]\d{4}(?:\t(.*))?$/;
+const REFLOG_TAIL = 64 * 1024;
+
+// The newest entries of a reflog, read from the end: a ref that moves often has years of
+// them. The first line of the window can be cut, and then it does not match.
+function recentReflog(file) {
+    const fd = openSync(file, 'r');
+    try {
+        const size = fstatSync(fd).size;
+        const length = Math.min(size, REFLOG_TAIL);
+        const buffer = Buffer.alloc(length);
+        readSync(fd, buffer, 0, length, size - length);
+        return buffer.toString('utf8').split('\n').filter(Boolean);
+    } finally {
+        closeSync(fd);
+    }
+}
+
+// The commits a fetch, a pull or a clone recorded for one remote-tracking ref, or null
+// when its reflog has no entry to read (a clone writes none for the refs it creates, and
+// a repository without reflogs, a bare one, the reftable backend or one with
+// core.logAllRefUpdates off, has none at all).
+function recordedFetches(repo, name) {
+    let lines;
+    try {
+        lines = recentReflog(join(repo.commonDir, 'logs', name));
+    } catch {
+        return null;
+    }
+    const entries = lines.map((line) => REFLOG_LINE.exec(line)).filter(Boolean);
+    if (!entries.length) return null;
+    return entries.filter((entry) => FETCH_REFLOG.test(entry[2] ?? '')).map((entry) => entry[1]);
+}
+
+// The commits that a fetch brought in, as far as the remote-tracking refs tell: nothing
+// guards refs/remotes, so what counts is what a fetch, a pull or a clone recorded in a
+// ref's reflog, and where nothing was recorded, the commit the ref holds. A push, a rename
+// or git update-ref writes entries of its own, and what they set proves nothing: a ref
+// made by hand holds nothing, while what a fetch recorded stays recorded when a later push
+// moves the ref on. A symbolic ref (origin/HEAD) holds only what its own entries record,
+// since it may name a ref that was made by hand. The message can be given to update-ref
+// too, so this keeps out what was made without a thought, not what was forged. Reading the
+// reflogs costs a pass over them, so a loop over many commits asks once and hands the
+// answer to fetchedCommit.
+export function fetchEvidence(repo) {
+    let listed;
+    try {
+        listed = gitBuf(['for-each-ref', '--format=%(refname)%09%(objectname)%09%(symref)', 'refs/remotes'], repo.root)
+            .toString('utf8').split('\n').filter(Boolean).map((line) => line.split('\t'));
+    } catch {
+        return [];
+    }
+    const tips = new Set();
+    for (const [name, oid, symref] of listed) {
+        const recorded = recordedFetches(repo, name);
+        if (recorded) recorded.forEach((tip) => tips.add(tip));
+        else if (!symref && oid) tips.add(oid);
+    }
+    if (!tips.size) return [];
+    // An entry can name a commit that was pruned since; one such oid would fail the walk.
+    try {
+        return gitBuf(['cat-file', '--batch-check=%(objectname) %(objecttype)'], repo.root, Buffer.from(`${[...tips].join('\n')}\n`))
+            .toString('utf8').split('\n')
+            .filter((line) => / (?:commit|tag)$/.test(line))
+            .map((line) => line.slice(0, line.indexOf(' ')));
+    } catch {
+        return [];
+    }
+}
+
+// The stdin lines that take what a fetch holds away from a rev-list walk.
+function notFetched(tips) {
+    return tips.map((tip) => `^${tip}\n`).join('');
+}
+
 // fetchedCommit reports whether the commit came from elsewhere: a
-// remote-tracking ref holds it, or one of tips does (the remote-tracking refs
-// the same transaction writes, FETCH_HEAD). A local branch or tag does not
-// count, since a commit the final guard refused can be given one. A tip or a
+// remote-tracking ref a fetch wrote holds it, or one of tips does (the
+// remote-tracking refs the same transaction writes, FETCH_HEAD). A local branch
+// or tag does not count, since a commit the final guard refused can be given one. A tip or a
 // ref Git cannot walk (a pruned object, a tag of a tree, an empty ref file left
 // by a crash) only narrows what counts as fetched.
-export function fetchedCommit(repo, oid, tips = []) {
+export function fetchedCommit(repo, oid, tips = [], evidence = fetchEvidence(repo)) {
     assertOid(oid);
-    const reached = (extra) => gitBuf(['rev-list', '-n', '1', oid, '--not', '--remotes', ...extra], repo.root)
-        .toString('utf8').trim() !== oid;
+    const reached = (extra) => gitBuf(
+        ['rev-list', '-n', '1', '--stdin'],
+        repo.root,
+        Buffer.from(`${oid}\n${notFetched([...evidence, ...extra])}`),
+    ).toString('utf8').trim() !== oid;
     try {
         return reached(tips);
     } catch {
@@ -694,10 +847,11 @@ export function fetchHeld(repo, oids, tips = [], old = null) {
     if (!oids.length) return new Set();
     // The commits and the tips go in on stdin, so a pull of thousands cannot run out
     // of argument space (about 780 commits on Windows).
+    const evidence = fetchEvidence(repo);
     const lists = (extra) => gitBuf(
-        ['rev-list', '--stdin', ...(old ? [`^${old}`] : []), '--not', '--remotes'],
+        ['rev-list', '--stdin'],
         repo.root,
-        Buffer.from(`${[...oids, ...extra.map((tip) => `^${tip}`)].join('\n')}\n`),
+        Buffer.from(`${oids.join('\n')}\n${old ? `^${old}\n` : ''}${notFetched([...evidence, ...extra])}`),
     ).toString('utf8').split('\n').filter(Boolean);
     let unfetched;
     try {

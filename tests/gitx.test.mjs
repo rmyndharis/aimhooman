@@ -8,15 +8,19 @@ import {
     GitRevisionError,
     GitTargetReadError,
     committerAddresses,
+    fetchedCommit,
     fetchHeadObjects,
     fetchHeld,
     introducedCommits,
     localCommitters,
+    mergeHeads,
     openRepo,
     readCommitPath,
     readStagedPath,
+    fetchEvidence,
     stagedEntries,
     stagedPaths,
+    stagedPathsDifferingFrom,
     stagedRenameSources,
     trackedEntries,
     unmergedPaths,
@@ -25,6 +29,9 @@ import {
 import { loadConfig, loadOverrides, saveConfig, saveOverrides } from '../src/state.mjs';
 import { newEngine } from '../src/scan.mjs';
 import { scanEntries } from '../src/scan-session.mjs';
+
+// What a fetch writes into the reflog of a remote-tracking ref; one made without it was made by hand.
+const FETCHED = 'fetch origin: fast-forward';
 
 function freshRepo() {
     const dir = mkdtempSync(join(tmpdir(), 'aim-gitx-'));
@@ -619,12 +626,170 @@ test('with no other local branch, a new ref skips only what a remote-tracking re
         const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
         const fetched = git(dir, ['commit-tree', tree, '-p', base, '-m', 'fetched']);
         const local = git(dir, ['commit-tree', tree, '-p', fetched, '-m', 'made here']);
-        git(dir, ['update-ref', 'refs/remotes/origin/main', fetched]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', fetched]);
         git(dir, ['update-ref', '-d', `refs/heads/${branch}`]);
         const update = { oldObjectId: ZERO, newObjectId: local, ref: `refs/heads/${branch}` };
 
         assert.deepEqual(introducedCommits(openRepo(dir), [update], { firstBranchFromRemotes: true }), [local]);
         assert.deepEqual(introducedCommits(openRepo(dir), [update]), [base, fetched, local]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a remote-tracking ref holds what a fetch brought in only when a fetch, a pull or a clone wrote it', () => {
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const cases = [
+            ['a fetch', 'fetch origin: fast-forward', true],
+            ['a fetch with options', 'fetch -q --all: storing head', true],
+            ['a pull', 'pull --rebase origin main: fast-forward', true],
+            ['a clone', 'clone: from https://example.invalid/x.git', true],
+            ['git update-ref with no message', undefined, false],
+            ['a push', 'update by push', false],
+            ['a rename', 'remote: renamed refs/remotes/a/main to refs/remotes/b/main', false],
+            ['a message that only starts like a fetch', 'fetching by hand', false],
+        ];
+        cases.forEach(([label, message, counts], index) => {
+            const oid = git(dir, ['commit-tree', tree, '-p', base, '-m', `case ${index}`]);
+            git(dir, ['update-ref', ...(message === undefined ? [] : ['-m', message]), `refs/remotes/origin/team/case-${index}`, oid]);
+            const repo = openRepo(dir);
+            assert.equal(fetchedCommit(repo, oid), counts, label);
+            assert.equal(fetchHeld(repo, [oid], [], base).has(oid), counts, `${label} (fetchHeld)`);
+        });
+
+        // A repository that keeps no reflog for the ref says nothing either way, as a clone does.
+        const kept = git(dir, ['commit-tree', tree, '-p', base, '-m', 'no reflog']);
+        git(dir, ['update-ref', 'refs/remotes/origin/quiet', kept]);
+        rmSync(join(dir, '.git', 'logs', 'refs', 'remotes', 'origin', 'quiet'));
+        assert.equal(fetchedCommit(openRepo(dir), kept), true, 'a ref with no reflog counts');
+        const emptied = git(dir, ['commit-tree', tree, '-p', base, '-m', 'empty reflog']);
+        git(dir, ['update-ref', 'refs/remotes/origin/emptied', emptied]);
+        writeFileSync(join(dir, '.git', 'logs', 'refs', 'remotes', 'origin', 'emptied'), '');
+        assert.equal(fetchedCommit(openRepo(dir), emptied), true, 'a ref whose reflog expired counts');
+
+        // Only the newest entry is read: the ref was hand-made before a fetch moved it.
+        const moved = git(dir, ['commit-tree', tree, '-p', base, '-m', 'moved']);
+        git(dir, ['update-ref', 'refs/remotes/origin/moved', base]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/moved', moved]);
+        assert.equal(fetchedCommit(openRepo(dir), moved), true, 'a later fetch makes it count');
+        const taken = git(dir, ['commit-tree', tree, '-p', base, '-m', 'taken']);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/taken', base]);
+        git(dir, ['update-ref', 'refs/remotes/origin/taken', taken]);
+        assert.equal(fetchedCommit(openRepo(dir), taken), false, 'a later hand-made move does not');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a symbolic remote-tracking ref holds nothing a hand-made ref it names does not', () => {
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const oid = git(dir, ['commit-tree', tree, '-p', base, '-m', 'forged']);
+        git(dir, ['update-ref', 'refs/remotes/origin/main', oid]);
+        git(dir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+        git(dir, ['symbolic-ref', 'refs/remotes/origin/alias', 'refs/remotes/origin/HEAD']);
+        assert.equal(fetchedCommit(openRepo(dir), oid), false);
+        assert.deepEqual(fetchEvidence(openRepo(dir)), []);
+        // The same names, once a fetch wrote the branch they lead to: the branch counts, they do not need to.
+        git(dir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', oid]);
+        assert.equal(fetchedCommit(openRepo(dir), oid), true);
+        assert.deepEqual(fetchEvidence(openRepo(dir)), [oid]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('what a fetch recorded stays recorded when a push, a rename or a hand-made move writes over the ref', () => {
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const commit = (parent, message) => git(dir, ['commit-tree', tree, '-p', parent, '-m', message]);
+        const fetched = commit(base, 'fetched');
+        const mine = commit(fetched, 'pushed');
+        const taken = commit(mine, 'taken');
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', fetched]);
+        assert.equal(fetchedCommit(openRepo(dir), fetched), true);
+        // A push writes "update by push": the commit it sets proves nothing, the fetch before it still does.
+        git(dir, ['update-ref', '-m', 'update by push', 'refs/remotes/origin/main', mine]);
+        assert.equal(fetchedCommit(openRepo(dir), fetched), true, 'what the fetch brought in');
+        assert.equal(fetchedCommit(openRepo(dir), mine), false, 'what the push set');
+        // So does a rename: the entries move with the ref, and the rename adds its own.
+        git(dir, ['update-ref', '-m', 'remote: renamed refs/remotes/origin/main to refs/remotes/team/main', 'refs/remotes/team/main', mine]);
+        git(dir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+        assert.equal(fetchedCommit(openRepo(dir), mine), false);
+        // A hand-made move is no more a fetch than it was before one.
+        git(dir, ['update-ref', 'refs/remotes/origin/hand', taken]);
+        assert.equal(fetchedCommit(openRepo(dir), taken), false);
+        assert.deepEqual(fetchEvidence(openRepo(dir)), []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a new branch is measured against what a fetch wrote, not a ref made by hand', () => {
+    const dir = freshRepo();
+    try {
+        const branch = git(dir, ['symbolic-ref', '--short', 'HEAD']);
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const forged = git(dir, ['commit-tree', tree, '-p', base, '-m', 'forged']);
+        const tip = git(dir, ['commit-tree', tree, '-p', forged, '-m', 'tip']);
+        git(dir, ['update-ref', 'refs/remotes/origin/main', tip]);
+        git(dir, ['update-ref', '-d', `refs/heads/${branch}`]);
+        const update = { oldObjectId: ZERO, newObjectId: tip, ref: `refs/heads/${branch}` };
+
+        assert.deepEqual(introducedCommits(openRepo(dir), [update], { firstBranchFromRemotes: true }), [base, forged, tip]);
+        git(dir, ['update-ref', '-d', 'refs/remotes/origin/main']);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', tip]);
+        assert.deepEqual(introducedCommits(openRepo(dir), [update], { firstBranchFromRemotes: true }), [tip]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('any number of hand-made refs leaves what a fetch recorded counting, and what they hold not', () => {
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const oid = git(dir, ['commit-tree', tree, '-p', base, '-m', 'fetched']);
+        const forged = git(dir, ['commit-tree', tree, '-p', base, '-m', 'forged']);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', oid]);
+        const names = Array.from({ length: 1500 }, (_, index) => `refs/remotes/origin/stale/${'x'.repeat(40)}-${index}`);
+        execFileSync('git', ['update-ref', '--stdin'], {
+            cwd: dir,
+            input: names.map((name) => `create ${name} ${forged}\n`).join(''),
+        });
+        assert.deepEqual(fetchEvidence(openRepo(dir)), [oid]);
+        assert.equal(fetchedCommit(openRepo(dir), oid), true);
+        assert.equal(fetchedCommit(openRepo(dir), forged), false);
+        assert.deepEqual(fetchHeld(openRepo(dir), [oid, forged], [], null), new Set([oid]));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a recorded fetch of a commit that was pruned does not stop the others from counting', () => {
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const oid = git(dir, ['commit-tree', tree, '-p', base, '-m', 'fetched']);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', oid]);
+        // An entry that names an object this repository no longer holds.
+        const log = join(dir, '.git', 'logs', 'refs', 'remotes', 'origin', 'gone');
+        mkdirSync(join(dir, '.git', 'logs', 'refs', 'remotes', 'origin'), { recursive: true });
+        writeFileSync(log, `${'0'.repeat(40)} ${'a'.repeat(40)} N <n@e> 1700000000 +0000\tfetch origin: storing head\n`);
+        git(dir, ['update-ref', 'refs/remotes/origin/gone', base]);
+        assert.deepEqual(fetchEvidence(openRepo(dir)), [oid]);
+        assert.equal(fetchedCommit(openRepo(dir), oid), true);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -710,7 +875,7 @@ test('the commits a fetch holds are told apart in one call, bounded by the old t
         const c1 = git(dir, ['commit-tree', tree, '-p', base, '-m', 'one']);
         const c2 = git(dir, ['commit-tree', tree, '-p', c1, '-m', 'two']);
         const c3 = git(dir, ['commit-tree', tree, '-p', c2, '-m', 'three']);
-        git(dir, ['update-ref', 'refs/remotes/origin/main', c2]);
+        git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', c2]);
         const held = (oids, tips = []) => [...fetchHeld(repo, oids, tips, base)].sort();
         // c2 is on a remote-tracking ref and c1 is its parent; c3 is nobody's.
         assert.deepEqual(held([c1, c2, c3]), [c1, c2].sort());
@@ -794,6 +959,90 @@ test('unstagePaths removes its pathspec file when git rejects the pathspec', () 
             else process.env[name] = value;
         }
         rmSync(scratch, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('mergeHeads lists what a merge in progress brings in, and the staged paths that differ from it', () => {
+    const dir = freshRepo();
+    try {
+        const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+        const main = git('branch', '--show-current');
+        assert.deepEqual(mergeHeads(openRepo(dir)), [], 'no merge under way');
+        git('checkout', '-q', '-b', 'side');
+        writeFileSync(join(dir, 'side.txt'), 'side\n');
+        writeFileSync(join(dir, 'shared.txt'), 'side\n');
+        git('add', 'side.txt', 'shared.txt');
+        commit(dir, 'side');
+        const side = git('rev-parse', 'HEAD');
+        git('checkout', '-q', main);
+        writeFileSync(join(dir, 'main.txt'), 'main\n');
+        writeFileSync(join(dir, 'shared.txt'), 'main\n');
+        git('add', 'main.txt', 'shared.txt');
+        commit(dir, 'main');
+        assert.throws(() => git('merge', '--no-commit', '--no-ff', 'side'));
+        const repo = openRepo(dir);
+        assert.deepEqual(mergeHeads(repo), [side]);
+
+        // side.txt came in unchanged from the merged commit; the conflict is unmerged, and a hand edit is the merge's own.
+        writeFileSync(join(dir, 'shared.txt'), 'main\nside\n');
+        git('add', 'shared.txt');
+        writeFileSync(join(dir, 'extra.txt'), 'extra\n');
+        git('add', 'extra.txt');
+        const differing = new Set(stagedPathsDifferingFrom(repo, side));
+        assert.equal(differing.has('side.txt'), false, 'the merged commit holds it the same way');
+        assert.equal(differing.has('shared.txt'), true, 'resolved differently from the merged commit');
+        assert.equal(differing.has('extra.txt'), true, 'added by the merge');
+        assert.equal(differing.has('main.txt'), true, 'the merged commit lacks it');
+        assert.throws(() => stagedPathsDifferingFrom(repo, 'not-an-oid'), /full Git object ID/);
+
+        writeFileSync(join(dir, '.git', 'MERGE_HEAD'), `${side}\nnot a commit\n`);
+        assert.deepEqual(mergeHeads(repo), [side], 'only object IDs are taken');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('readCommitPath remembers what a commit holds, hands each caller its own copy, and never keeps a moving name', () => {
+    const dir = freshRepo();
+    try {
+        const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+        const policy = (profile) => JSON.stringify({ schema_version: 1, profile });
+        writeFileSync(join(dir, '.aimhooman.json'), policy('clean'));
+        git('add', '.aimhooman.json');
+        commit(dir, 'clean policy');
+        const first = git('rev-parse', 'HEAD');
+        const repo = openRepo(dir);
+
+        // The first read goes to Git, and the ones after it come out of what is remembered:
+        // a caller that scribbles on either copy must change nothing for the next.
+        const read = readCommitPath(repo, first, '.aimhooman.json');
+        assert.equal(read.status, 'present');
+        read.content.fill(0);
+        const remembered = readCommitPath(repo, first, '.aimhooman.json');
+        assert.match(remembered.content.toString(), /"clean"/, 'a scribble on the first copy');
+        remembered.content.fill(0);
+        assert.match(readCommitPath(repo, first, '.aimhooman.json').content.toString(), /"clean"/, 'a scribble on a copy from memory');
+        assert.equal(readCommitPath(repo, first, 'absent.txt').status, 'missing');
+        assert.equal(readCommitPath(repo, first, 'absent.txt').content, null);
+
+        // A branch and HEAD follow the commit they name, so they are asked again every time.
+        git('branch', 'topic');
+        assert.match(readCommitPath(repo, 'topic', '.aimhooman.json').content.toString(), /"clean"/);
+        writeFileSync(join(dir, '.aimhooman.json'), policy('strict'));
+        git('add', '.aimhooman.json');
+        commit(dir, 'strict policy');
+        git('branch', '-f', 'topic', 'HEAD');
+        assert.match(readCommitPath(repo, 'topic', '.aimhooman.json').content.toString(), /"strict"/);
+        assert.match(readCommitPath(repo, 'HEAD', '.aimhooman.json').content.toString(), /"strict"/);
+        assert.match(readCommitPath(repo, first, '.aimhooman.json').content.toString(), /"clean"/);
+
+        // A failure is not remembered: a commit that arrives later is found.
+        const later = '0123456789abcdef0123456789abcdef01234567';
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            assert.throws(() => readCommitPath(repo, later, '.aimhooman.json'), GitRevisionError);
+        }
+    } finally {
         rmSync(dir, { recursive: true, force: true });
     }
 });
