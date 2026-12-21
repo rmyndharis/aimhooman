@@ -38,21 +38,6 @@ Its policy:
   as review-required: they may be intentional team config, so confirm before
   committing them.
 
-Project map:
-
-- `src/scan.mjs` and `src/rules.mjs` load rules and make policy decisions.
-- `src/hook.mjs` and `src/githooks.mjs` enforce them in agent and Git hooks.
-- `src/state.mjs` owns local policy state. `bin/aimhooman.mjs` is the CLI.
-- `tests/` mirrors the production paths and includes real temporary Git repos.
-
-Use Node.js 22.8 or newer. Before finishing a change, run:
-
-```sh
-npm run check
-npm test
-npm run test:coverage
-```
-
 aimhooman also enforces the artifact and attribution rules at commit time, so
 a blocked commit means a real violation to fix, not a check to bypass. The rule
 is simple: AI works, hoomans ship.

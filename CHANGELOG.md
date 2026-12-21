@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The hint after a long list of results points to `aimhooman check --json` instead of `aimhooman review`.
 - `status` and `doctor` report a dispatcher written by an earlier release, and `aimhooman init` refreshes it.
 - The agent guard no longer hangs on a named pipe given as a script; it reads regular files only.
+- The ruleset text given to an agent at session start and its host copies no longer carry this repository's project map and test commands.
 
 ### Changed
 
