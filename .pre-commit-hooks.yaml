@@ -1,7 +1,13 @@
 - id: aimhooman
   name: aimhooman
-  description: keeps AI session files and attribution out of commits
+  description: keeps AI session files out of commits
   entry: aimhooman check --staged
   language: node
   pass_filenames: false
   always_run: true
+- id: aimhooman-message
+  name: aimhooman (commit message)
+  description: keeps AI attribution out of commit messages
+  entry: aimhooman check --message
+  language: node
+  stages: [commit-msg]

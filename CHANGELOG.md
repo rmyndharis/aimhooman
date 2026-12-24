@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `attribution.tool-coauthor` removes the co-author lines of aider, Amp, Crush and Qwen Code.
 - `attribution.tool-trailer` removes `Claude-Session` and `Amp-Thread-ID` trailers, and `Assisted-by`, `Generated-by` and `Made-with` lines that start with the name of an AI tool. A person's email address after the name keeps the line, and the `compliance` profile keeps them all.
 - `crush.session-state` keeps the database, logs and plans under `.crush/` out of commits.
+- `aimhooman-message`, a pre-commit.com hook that checks the commit message; the integration guide shows it, and `aimhooman check --message` for husky.
 
 ### Changed
 
@@ -37,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `aimhooman check --message` no longer reads the diff that `git commit -v` puts under the scissors line.
 - The FAQ says what the agent guard reads and what it does not, which tools attribution covers, how aider skips the hooks by default, and what a pull and a rebase cost.
 
 ## [0.7.3] - 2026-12-21

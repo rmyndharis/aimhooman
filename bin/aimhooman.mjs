@@ -887,8 +887,10 @@ function cmdCheck(args) {
     }
     let messageText;
     if (o.message) {
-        try { messageText = readFileSync(o.message, 'utf8'); }
-        catch (e) {
+        try {
+            const bytes = readFileSync(o.message);
+            messageText = bytes.subarray(0, scissorsOffset(repo, bytes)).toString('utf8');
+        } catch (e) {
             console.error(`aimhooman: cannot read message file: ${e.message}`);
             return 30;
         }

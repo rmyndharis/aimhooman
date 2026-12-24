@@ -572,6 +572,45 @@ test('commitmsg: nothing from the scissors line on is read as the message', () =
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('check --message reads what Git keeps, not the diff of a verbose commit', () => {
+    const dir = makeRepo('strict');
+    try {
+        const msg = join(dir, 'MSG');
+        const diff = 'diff --git a/docs.md b/docs.md\n Co-authored-by: Claude <noreply@anthropic.com>\n';
+        const cut = '# ------------------------ >8 ------------------------\n';
+        writeFileSync(msg, `Update docs\n\n${cut}${diff}`);
+        const verbose = result('check', ['--message', msg], dir);
+        assert.equal(verbose.status, 0, verbose.stderr);
+        writeFileSync(msg, `Update docs\n\nCo-authored-by: Claude <noreply@anthropic.com>\n${cut}${diff}`);
+        assert.equal(result('check', ['--message', msg], dir).status, 10);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// pre-commit runs an entry with the file it checks as the last argument, and
+// hands a commit-msg hook the message file.
+test('the pre-commit.com hooks stop a staged session file and an attribution line', () => {
+    const hooks = readFileSync(join(process.cwd(), '.pre-commit-hooks.yaml'), 'utf8').split(/^- id: /m).slice(1)
+        .map((text) => ({
+            id: text.split('\n')[0],
+            args: /^  entry: aimhooman (.+)$/m.exec(text)[1].split(' '),
+            message: /^  stages: \[commit-msg\]$/m.test(text),
+        }));
+    assert.deepEqual(hooks.map((hook) => [hook.id, hook.message]), [['aimhooman', false], ['aimhooman-message', true]]);
+    const dir = makeRepo('clean');
+    try {
+        const msg = join(dir, 'MSG');
+        const status = (hook) => result(hook.args[0], [...hook.args.slice(1), ...(hook.message ? [msg] : [])], dir).status;
+        writeFileSync(msg, 'Fix\n');
+        assert.deepEqual(hooks.map(status), [0, 0]);
+        writeFileSync(msg, 'Fix\n\nCo-authored-by: Claude <noreply@anthropic.com>\n');
+        assert.deepEqual(hooks.map(status), [0, 10]);
+        mkdirSync(join(dir, '.playwright-mcp'));
+        writeFileSync(join(dir, '.playwright-mcp/trace.json'), '{}');
+        execFileSync('git', ['add', '-f', '.playwright-mcp/trace.json'], { cwd: dir });
+        assert.deepEqual(hooks.map(status), [10, 10]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 // `git commit -F` keeps a scissors line typed into the message and what follows
 // it; Git cuts there only for -v, commit.verbose or commit.cleanup=scissors.
 test('commitmsg: a scissors line in -F text is read unless Git cuts there', () => {
