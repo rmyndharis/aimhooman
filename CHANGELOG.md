@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `aimhooman check --message` no longer reads the diff that `git commit -v` puts under the scissors line.
 - The FAQ says what the agent guard reads and what it does not, which tools attribution covers, how aider skips the hooks by default, and what a pull and a rebase cost.
 
+### Performance
+
+- The final ref guard and `pre-push` read what each commit changes and no longer list its whole tree.
+
 ## [0.7.3] - 2026-12-21
 
 ### Security

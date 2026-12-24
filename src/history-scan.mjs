@@ -152,34 +152,9 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
 
 export function commitSnapshot(repo, revision) {
     const { commit, parents, shallowBoundary } = commitParents(repo, revision);
-    const records = gitBuffer(repo, ['ls-tree', '-r', '-z', '--full-tree', commit, '--'])
-        .toString('utf8').split('\0').filter(Boolean);
-    const entries = records.map((record) => {
-        const tab = record.indexOf('\t');
-        const match = /^(\d+) (\w+) ([0-9a-f]+)$/.exec(record.slice(0, tab));
-        if (tab < 0 || !match) throw new Error('unexpected output from git ls-tree');
-        return {
-            mode: match[1],
-            type: match[2],
-            oid: match[3],
-            path: record.slice(tab + 1),
-            status: 'S',
-            commit,
-            parents,
-        };
-    });
-    const metadata = objectMetadata(
-        repo,
-        entries.filter((entry) => entry.type === 'blob').map((entry) => entry.oid),
-        { maxBuffer: HISTORY_MAX_BUFFER, strict: false },
-    );
-    for (const entry of entries) {
-        const object = entry.type === 'blob' ? metadata.get(entry.oid) : null;
-        entry.size = object?.type === 'blob' ? object.size : null;
-    }
     const { message } = commitMessage(repo, commit, commit);
     const changes = commitChanges(repo, commit, commit, parents).entries;
-    return { commit, parents, shallowBoundary, message, entries, changes };
+    return { commit, parents, shallowBoundary, message, changes };
 }
 
 export function historyRange(repo, value) {

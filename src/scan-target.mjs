@@ -318,7 +318,7 @@ function scanCommit(repo, options) {
         })]);
     }
     // A commit is judged by what it changes, not by the whole tree it inherits.
-    // Scanning snapshot.entries (a full `ls-tree`) re-applied path rules to
+    // Scanning the full tree re-applied path rules to
     // every file the commit merely carried forward from its parent, so a path
     // allowed into history once (under an override that was later removed, or
     // before the guard existed) blocked every later commit on the branch. The

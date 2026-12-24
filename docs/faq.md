@@ -27,6 +27,10 @@ an oversized file (path rules still ran on it) warns and continues there too, wh
 any other gap — a blown total budget, an unreadable object — stops on every profile
 rather than claiming that content was checked.
 
+A pull scans every commit it brings in, once, at the final ref guard: about a tenth of
+a second each, so 20 commits take about two seconds. A rebase makes each commit anew and
+runs the hooks for it, at about a second each.
+
 **Can the agent bypass it?** Any local tool can ultimately be bypassed by a user with
 commit access. The agent guard fails closed on what it cannot prove: empty, invalid,
 or non-object hook JSON, missing managed final guards (also for Git written inside
