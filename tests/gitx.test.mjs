@@ -556,6 +556,24 @@ test('creating a branch still scans commits that no local branch reaches', () =>
     }
 });
 
+test('a new branch is measured against any number of branches', () => {
+    // As arguments the tips ran out of room, at about 780 branches on Windows.
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const made = git(dir, ['commit-tree', tree, '-p', base, '-m', 'made here']);
+        writeFileSync(join(dir, '.git/packed-refs'), Array.from({ length: 60_000 }, (_, at) => `${base} refs/heads/b${at}\n`).join(''));
+
+        const introduced = introducedCommits(openRepo(dir), [
+            { oldObjectId: ZERO, newObjectId: made, ref: 'refs/heads/feature' },
+        ]);
+        assert.deepEqual(introduced, [made]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('a tag reaching the proposed tip does not suppress the scan', () => {
     // Tags and remote refs are not gated by aimhooman, so they must never count
     // as proof that a commit was already checked. Only refs/heads/* may.
@@ -861,6 +879,18 @@ test('FETCH_HEAD lists what another repository sent and leaves out what this one
             '',
         ].join('\n'));
         assert.deepEqual(fetchHeadObjects(repo), ['1'.repeat(40), '2'.repeat(40), '3'.repeat(40)]);
+
+        // Git records an address without its .git, and reads a % that escapes nothing as itself.
+        const named = join(dir, '100%/here.git');
+        execFileSync('git', ['init', '-q', named]);
+        const here = openRepo(named);
+        writeFileSync(join(here.gitDir, 'FETCH_HEAD'), [
+            sent('a', join(dir, '100%/here')), sent('b', '../here'),
+            sent('c', `file://${dir}/100%/here`), sent('d', `file://${dir}/100%25/here`),
+            sent('1', `file://${dir}/100%/there`),
+            '',
+        ].join('\n'));
+        assert.deepEqual(fetchHeadObjects(here), ['1'.repeat(40)]);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

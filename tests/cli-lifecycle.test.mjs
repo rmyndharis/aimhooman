@@ -479,6 +479,23 @@ test('a non-regular exclude file still fails the uninstall loudly', {
     }
 });
 
+test('an override that no path can match is not reported as recorded', () => {
+    const repo = createRepo('clean');
+    try {
+        for (const command of ['allow', 'deny']) {
+            for (const path of [join(repo.root, 'AGENTS.md'), '../AGENTS.md', 'docs/../AGENTS.md']) {
+                const result = run(repo, [command, path]);
+                assert.equal(result.status, 20, `${command} ${path}: ${result.stdout}`);
+                assert.match(result.stderr, /named from the root of the repository/);
+            }
+        }
+        const overrides = jsonOutput(run(repo, ['override', 'list', '--json']));
+        assert.deepEqual([overrides.allow, overrides.deny], [[], []]);
+    } finally {
+        cleanup(repo);
+    }
+});
+
 test('override list, replacement, removal, reset, and path normalization are stable', () => {
     const repo = createRepo('clean');
     try {
@@ -1586,6 +1603,59 @@ test('init requires Git 2.28 while accepting vendor suffixes, and doctor reports
     }
 });
 
+test('no diff setting hides a staged artifact from the hooks', () => {
+    // git diff leaves out what these settings tell it to, and the worktree of an agent that
+    // was added is a submodule to it.
+    const settings = {
+        'diff.ignoreSubmodules': [['diff.ignoreSubmodules', 'all']],
+        'diff.external': [['diff.external', 'true'], ['diff.trustExitCode', 'true']],
+        '.gitmodules': [],
+    };
+    for (const [name, config] of Object.entries(settings)) {
+        const repo = createRepo('clean');
+        try {
+            const worktree = join(repo.root, '.claude/worktrees/one');
+            mkdirSync(worktree, { recursive: true });
+            git(repo, ['init', '-q', worktree]);
+            git(repo, ['-C', worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'inner']);
+            for (const [key, value] of config) git(repo, ['config', key, value]);
+            if (name === '.gitmodules') writeFileSync(join(repo.root, '.gitmodules'), '[submodule "one"]\n\tpath = .claude/worktrees/one\n\turl = ./one\n\tignore = all\n');
+            const stage = () => {
+                writeFileSync(join(repo.root, 'app.js'), `${Math.random()}\n`);
+                git(repo, ['add', '-f', '.'], { stdio: 'pipe' });
+            };
+            stage();
+            git(repo, ['commit', '-q', '-m', 'Add the app'], { stdio: 'pipe' });
+            assert.doesNotMatch(git(repo, ['ls-tree', '-r', '--name-only', 'HEAD']), /\.claude/, `${name}: unstaged by pre-commit`);
+            stage();
+            assert.throws(() => git(repo, ['commit', '-q', '--no-verify', '-m', 'Add more'], { stdio: 'pipe' }), /\.claude\/worktrees\/one/, `${name}: refused by the final guard`);
+        } finally {
+            cleanup(repo);
+        }
+    }
+});
+
+test('a user who cannot write to the state directory can still commit', {
+    skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, () => {
+    // The second user of a shared clone: init made .git/aimhooman theirs to read only.
+    const repo = createRepo('clean');
+    const state = join(repo.root, '.git', 'aimhooman');
+    try {
+        chmodSync(state, 0o500);
+        for (const [message, kept] of [['Move the cursor', 'Move the cursor'], [ATTRIBUTION, ATTRIBUTION.split('\n')[0]]]) {
+            writeFileSync(join(repo.root, 'app.js'), `${message}\n`);
+            git(repo, ['add', 'app.js']);
+            git(repo, ['commit', '-q', '-m', message]);
+            assert.equal(git(repo, ['log', '-1', '--format=%B']).trim(), kept);
+        }
+        assert.deepEqual(readdirSync(join(repo.root, '.git')).filter((name) => /index-/.test(name)), []);
+    } finally {
+        chmodSync(state, 0o700);
+        cleanup(repo);
+    }
+});
+
 test('uninstall sweeps its lock queues, and only --purge-state takes the message backup', () => {
     const repo = createRepo('clean');
     try {
@@ -1651,12 +1721,19 @@ test('--purge-state removes a message backup left in a linked worktree', () => {
         const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
         const bak = join(common, 'worktrees', 'linked', 'COMMIT_EDITMSG.aimhooman-bak');
         assert.ok(existsSync(bak), 'the linked worktree strip should leave a backup');
+        // A commit killed while its message was judged leaves the index it read the tree with.
+        const left = [common, dirname(bak)].map((dir) => join(dir, 'aimhooman-index-killed'));
+        for (const dir of left) {
+            mkdirSync(dir);
+            writeFileSync(join(dir, 'index'), 'x');
+        }
 
         // Uninstalling from the main worktree disarms the linked one too, so its
         // residue has to go with it or "state purged" is false.
         const purged = run(repo, ['uninstall', '--purge-state']);
         assert.equal(purged.status, 0, purged.stderr);
         assert.equal(existsSync(bak), false, 'the linked worktree backup survived --purge-state');
+        for (const dir of left) assert.equal(existsSync(dir), false, `${dir} survived --purge-state`);
     } finally {
         rmSync(linkedBase, { recursive: true, force: true });
         cleanup(repo);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs, {
     chmodSync,
     existsSync,
@@ -51,9 +51,14 @@ test('atomicWrite creates a file with the umask mode and keeps the mode of an ex
         writeFileSync(plain, '{}\n');
         atomicWrite(file, '{}\n');
         assert.equal(statSync(file).mode, statSync(plain).mode);
-        chmodSync(file, 0o640);
-        atomicWrite(file, '[]\n');
-        assert.equal(statSync(file).mode & 0o777, 0o640);
+        // The umask has no say in the mode of a file that exists, or of one that is asked for.
+        for (const mode of [0o640, 0o664, 0o666]) {
+            chmodSync(file, mode);
+            atomicWrite(file, '[]\n');
+            assert.equal(statSync(file).mode & 0o777, mode);
+            atomicWrite(plain, '[]\n', { mode });
+            assert.equal(statSync(plain).mode & 0o777, mode);
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -244,7 +249,29 @@ test('a stale lock whose PID was reused does not count as a live owner', {
     }
 });
 
-// The sibling above proves reclamation using an identity string, which is the shape
+test('a lock holder is known to a contender with another time zone or locale', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-zone-'));
+    const lock = join(dir, 'state.lock');
+    const contender = `
+import { withLock } from ${JSON.stringify(new URL('../src/atomic-write.mjs', import.meta.url).href)};
+withLock(${JSON.stringify(lock)}, () => console.log('entered'), { retries: 3, staleMs: 0, retryDelayMs: 1 });
+`;
+    try {
+        withLock(lock, () => {
+            for (const env of [{ TZ: 'UTC' }, { TZ: 'Asia/Jakarta' }, { LC_ALL: 'fr_FR.UTF-8' }]) {
+                const out = spawnSync(process.execPath, ['--input-type=module', '-e', contender], {
+                    encoding: 'utf8', env: { ...process.env, ...env },
+                });
+                assert.equal(out.stdout, '', JSON.stringify(env));
+                assert.match(out.stderr, /cannot acquire state lock/);
+            }
+        });
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The test of a reused PID proves reclamation using an identity string, which is the shape
 // Windows never produces: processIdentity returns null there by design, and on any
 // platform whose identity probe fails. Liveness is then kill(pid, 0) alone, so a
 // recycled PID reads as the original owner and the candidate is retained. Retaining is

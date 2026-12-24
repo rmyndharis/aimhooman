@@ -70,7 +70,7 @@ export function human(findings, tone) {
 }
 
 export function visible(value) {
-    return String(value).replace(/[\u0000-\u001f\u007f]/g, (character) => {
+    return String(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, (character) => {
         if (character === '\n') return '\\n';
         if (character === '\r') return '\\r';
         if (character === '\t') return '\\t';

@@ -15,7 +15,7 @@ import {
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { canonicalPath } from './git-path.mjs';
-import { gitConfig } from './gitx.mjs';
+import { SHOW_SUBMODULES, gitConfig } from './gitx.mjs';
 import { atomicWrite, withLock } from './atomic-write.mjs';
 
 const MARKER = '# aimhooman-managed hook';
@@ -944,7 +944,7 @@ for AIMHOOMAN_GUARD in ${guardList}; do
   [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
 done
 if [ -n "$AIMHOOMAN_GUARDS_OK" ] && [ -z "$AIMHOOMAN_RAN_CHAINED" ]; then
-  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet
+  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
   case $? in
     0) exit 0 ;;
   esac
@@ -1213,6 +1213,13 @@ run_aimhooman() {
     export AIMHOOMAN_ACTIVE_HOOK
     export NODE_COMPILE_CACHE
     "$AIMHOOMAN_NODE" "$AIMHOOMAN_CLI" "$@"
+    AIMHOOMAN_STATUS=$?
+    # The CLI ends with a status below 126. From there on the interpreter was not started or a
+    # signal ended it, and what it printed names no remedy. 130 is an interrupt from the keyboard.
+    if [ "$AIMHOOMAN_STATUS" -ge 126 ] && [ "$AIMHOOMAN_STATUS" -ne 130 ]; then
+      echo "aimhooman: the pinned Node interpreter did not finish (\$AIMHOOMAN_NODE, status $AIMHOOMAN_STATUS); the operation was stopped. If it no longer starts, run 'aimhooman init' with a working Node to re-pin it." >&2
+    fi
+    exit "$AIMHOOMAN_STATUS"
   )
 }
 CHAINED=${shq(chainedPath)}
@@ -1425,7 +1432,7 @@ export function pathCommandReachable(
         for (const extension of extensions) {
             const candidate = join(directory, command + extension);
             try {
-                if (!statSync(candidate).isFile()) continue;
+                if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
                 accessSync(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK);
                 return true;
             } catch {

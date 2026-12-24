@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ArgumentError } from './args.mjs';
-import { GitRevisionError, gitBuf, memoFor, objectMetadata, parseRawDiff } from './gitx.mjs';
+import { GitRevisionError, SHOW_SUBMODULES, gitBuf, memoFor, objectMetadata, parseRawDiff } from './gitx.mjs';
 import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
 
 // History scans stream whole-commit diffs and trees, which can outgrow gitx's
@@ -108,7 +108,7 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
     for (const parent of comparisons) {
         const args = [
             'diff-tree', '--no-commit-id', '--raw', '--no-abbrev', '-r', '-z',
-            '--find-renames', '--diff-filter=ACMRTD',
+            '--find-renames', '--diff-filter=ACMRTD', SHOW_SUBMODULES,
         ];
         if (!parent) args.push('--root', commit);
         else args.push(parent, commit);

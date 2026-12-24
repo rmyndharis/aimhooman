@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$((git push --no-verify) 2>&1)`, which the shell runs as commands, is no longer read as a number.
 - A `cmd` or PowerShell line inside `$(...)` that writes `.aimhooman.json` and adds it is refused.
 - A line whose heredoc has no end is refused beside a commit.
+- `diff.external` with `diff.trustExitCode`, `diff.ignoreSubmodules` and `ignore = all` in `.gitmodules` no longer hide a staged artifact from the hooks.
+- A fetch from the repository's own folder no longer counts as history received from someone else when the folder's name ends in `.git` or its path holds a `%`.
 
 ### Added
 
@@ -28,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. `strict` still refuses them.
 - A heredoc is read as the text it gives, on every profile: `cat > notes.txt <<'EOF'` is allowed, and code that a shell or an interpreter takes from one is judged like the same code on the line.
 - On `clean` and `compliance`, `< file` is allowed for programs that take text and for a `while read` loop.
+- `aimhooman allow <path>` and `deny <path>` refuse an absolute path and one with `..`; such an override matched nothing and was reported as recorded.
 - `attribution.generated-with` covers "Generated with Crush".
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
@@ -39,12 +42,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A second user of a clone shared by a group can commit: the files in `.git/aimhooman`, and a `.gitignore` that `init` creates, get the mode the umask gives and not `0600`. A file that exists keeps its mode.
-- `aimhooman check --message` no longer reads the diff that `git commit -v` puts under the scissors line.
+- `aimhooman check --message` and `fix --message` no longer read the diff that `git commit -v` puts under the scissors line, and `commit.verbose` set without a value counts as true.
+- The commit-message repair keeps the indented lines under an indented attribution line; it removed them as the folded lines of a trailer.
+- On `clean`, an attribution line that ends the message without a line break is removed; the commit used to be refused.
+- A commit message reached through a symlink is repaired where the link leads.
+- `commit-msg` keeps its temporary index in the Git directory, so a user who cannot write `.git/aimhooman` can commit; `uninstall --purge-state` removes one a killed commit left.
+- Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
+- A lock held by a live process is no longer taken for a dead one under another time zone or locale.
+- A hook whose pinned Node no longer starts says to run `aimhooman init`; it showed only the loader's error.
+- A character class in a path pattern, such as `[!a]`, no longer matches `/`.
+- Reports escape C1 control characters such as U+009B.
+- The final ref guard gives Git the tips of the other branches on stdin; hundreds of branches no longer overflow the command line on Windows.
 - The FAQ says what the agent guard reads and what it does not, which tools attribution covers, how aider skips the hooks by default, and what a pull and a rebase cost.
 
 ### Performance
 
 - The final ref guard and `pre-push` read what each commit changes and no longer list its whole tree.
+- The agent guard writes `.git/info/exclude` only when its block is out of date; it used to take a lock and sync the file on every command.
+- A diff with many changed ranges is checked in one pass over its lines.
+- The content check finds the rules for a file once, not again for each of its lines: 60,000 lines take 10 ms where they took 1.8 s.
 
 ## [0.7.3] - 2026-12-21
 

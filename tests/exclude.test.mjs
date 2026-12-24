@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawn } from 'node:child_process';
-import { defaultPatterns, applyExclude, inspectExclude, patternsForRules, removeExclude } from '../src/exclude.mjs';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { defaultPatterns, applyExclude, inspectExclude, managedPatterns, patternsForRules, removeExclude } from '../src/exclude.mjs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -117,8 +117,40 @@ test('refreshing the managed block keeps user lines on their side of it', () => 
             current: true,
             missing: [],
         });
+        const { ino } = statSync(file);
         applyExclude(file, ['.one/**', '.two/**']);
         assert.equal(readFileSync(file, 'utf8'), once, 'a refresh with the same patterns changes nothing');
+        assert.equal(statSync(file).ino, ino, 'and does not write the file again');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('the lines around the managed block keep their bytes, whatever their encoding and line ends', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-ex-bytes-'));
+    const file = join(dir, 'exclude');
+    const patterns = ['.caf\u00e9/**', '.two/**'];
+    try {
+        for (const own of [Buffer.from('caf\u00e9/\n', 'latin1'), Buffer.from('caf\u00e9/\n'), Buffer.from('one\r\ntwo\r\n')]) {
+            writeFileSync(file, own);
+            applyExclude(file, patterns.slice(0, 1));
+            applyExclude(file, patterns);
+            assert.deepEqual(inspectExclude(file, patterns), { installed: true, current: true, missing: [] });
+            assert.deepEqual(managedPatterns(file), patterns);
+            assert.equal(readFileSync(file).subarray(0, own.length).compare(own), 0, 'installed');
+            removeExclude(file);
+            assert.equal(readFileSync(file).compare(own), 0, 'removed');
+        }
+        // An editor that writes the whole file with \r\n ends the block with one too.
+        writeFileSync(file, 'one\n');
+        applyExclude(file, patterns);
+        const windows = `${readFileSync(file, 'utf8')}two\n`.replaceAll('\n', '\r\n');
+        writeFileSync(file, windows);
+        applyExclude(file, patterns);
+        assert.ok(readFileSync(file, 'utf8').endsWith('managed excludes\ntwo\r\n'), 'refreshed');
+        writeFileSync(file, windows);
+        removeExclude(file);
+        assert.equal(readFileSync(file, 'utf8').replaceAll('\r', ''), 'one\ntwo\n');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

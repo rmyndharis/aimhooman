@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process';
 import {
     closeSync,
     existsSync,
+    fchmodSync,
+    fstatSync,
     fsyncSync,
     mkdirSync,
     openSync,
@@ -20,7 +22,7 @@ import { basename, dirname, join } from 'node:path';
 export function atomicWrite(file, data, options = {}) {
     const directory = dirname(file);
     const temporary = join(directory, `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-    const mode = options.mode ?? existingMode(file) ?? 0o666;
+    const mode = options.mode ?? existingMode(file);
     const operations = {
         open: openSync,
         write: writeFileSync,
@@ -35,7 +37,11 @@ export function atomicWrite(file, data, options = {}) {
     };
     let descriptor;
     try {
-        descriptor = operations.open(temporary, 'wx', mode);
+        descriptor = operations.open(temporary, 'wx', mode ?? 0o666);
+        // The umask decides the mode of a new file, not of one that is replaced.
+        if (mode !== null && process.platform !== 'win32' && (fstatSync(descriptor).mode & 0o777) !== mode) {
+            fchmodSync(descriptor, mode);
+        }
         operations.write(descriptor, data);
         operations.sync(descriptor);
         operations.close(descriptor);
@@ -138,6 +144,8 @@ function processIdentity(pid) {
             const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
+                // ps writes the date in the locale and the time zone of whoever asks.
+                env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
                 // This is the only spawn on the lock path, and it runs on macOS
                 // and BSD alone: Linux reads /proc and Windows returns early.
                 // The retry loop below budgets milliseconds per attempt, so a

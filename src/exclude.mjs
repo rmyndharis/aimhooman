@@ -55,18 +55,22 @@ export function defaultPatterns() {
 // a user's `!` negation below the block stops working if the block moves past it.
 export function applyExclude(file, patterns) {
     validatePatterns(patterns);
-    return withLock(`${file}.aimhooman.lock`, () => {
+    const block = Buffer.from(`${BEGIN}\n${patterns.join('\n')}\n${END}\n`).toString('latin1');
+    // Each command of an agent asks for a refresh, and nearly all find the block as it should be.
+    const present = readExclude(file, '');
+    const standing = managedRange(present);
+    if (standing && present.startsWith(block, standing.start)) return;
+    withLock(`${file}.aimhooman.lock`, () => {
         mkdirSync(dirname(file), { recursive: true });
         const existing = readExclude(file, '');
-        const block = BEGIN + '\n' + patterns.join('\n') + '\n' + END + '\n';
         const range = managedRange(existing);
         if (range) {
-            const rest = existing.slice(range.end + END.length).replace(/^\n/, '');
-            atomicWrite(file, existing.slice(0, range.start) + block + rest);
+            const rest = existing.slice(range.end + END.length).replace(/^\r?\n/, '');
+            writeExclude(file, existing.slice(0, range.start) + block + rest);
             return;
         }
         const body = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
-        atomicWrite(file, body + block);
+        writeExclude(file, body + block);
     });
 }
 
@@ -75,7 +79,7 @@ export function removeExclude(file) {
     return withLock(`${file}.aimhooman.lock`, () => {
         const existing = readExclude(file, null);
         if (existing === null) return;
-        atomicWrite(file, stripBlock(existing));
+        writeExclude(file, stripBlock(existing));
     });
 }
 
@@ -86,8 +90,7 @@ export function inspectExclude(file, patterns) {
     }
     const range = managedRange(existing);
     if (!range) return { installed: false, current: false, missing: [...patterns] };
-    const { start, end } = range;
-    const actual = new Set(existing.slice(start + BEGIN.length, end).split('\n').map((s) => s.trim()).filter(Boolean));
+    const actual = new Set(blockLines(existing, range));
     const missing = patterns.filter((pattern) => !actual.has(pattern));
     return { installed: true, current: missing.length === 0 && actual.size === patterns.length, missing };
 }
@@ -99,11 +102,15 @@ export function managedPatterns(file) {
     if (existing === null) return [];
     const range = managedRange(existing);
     if (!range) return [];
-    return existing
-        .slice(range.start + BEGIN.length, range.end)
+    return blockLines(existing, range).filter((line) => !line.startsWith('#') && !line.startsWith('!'));
+}
+
+function blockLines(existing, range) {
+    return Buffer.from(existing.slice(range.start + BEGIN.length, range.end), 'latin1')
+        .toString()
         .split('\n')
         .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#') && !line.startsWith('!'));
+        .filter(Boolean);
 }
 
 function stripBlock(s) {
@@ -112,8 +119,14 @@ function stripBlock(s) {
     const { start, end } = range;
     let before = s.slice(0, start).replace(/\n+$/, '');
     if (before) before += '\n';
-    const rest = s.slice(end + END.length).replace(/^\n/, '');
+    const rest = s.slice(end + END.length).replace(/^\r?\n/, '');
     return before + rest;
+}
+
+// The user's lines can be in any encoding, so the file is read and written as latin1: one
+// character for each byte, and every byte comes back as it was.
+function writeExclude(file, value) {
+    atomicWrite(file, Buffer.from(value, 'latin1'));
 }
 
 function readExclude(file, missing) {
@@ -122,7 +135,7 @@ function readExclude(file, missing) {
         if (stat.isSymbolicLink() || !stat.isFile()) {
             throw new Error(`exclude path "${file}" must be a regular file`);
         }
-        return readFileSync(file, 'utf8');
+        return readFileSync(file, 'latin1');
     } catch (error) {
         if (error?.code === 'ENOENT') return missing;
         throw error;
