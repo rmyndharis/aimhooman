@@ -7,7 +7,7 @@ timestamp, and the compliance profile keeps any disclosure your policy requires.
 **Will it cancel my commits?** On the default `clean` profile, aimhooman first tries to
 exclude or unstage hygiene artifacts and safely remove exact attribution lines. The
 commit proceeds if no block remains; a scan that runs over budget warns and continues.
-A pre-existing tracked block, failed unstage/repair, or unterminated exact attribution
+A pre-existing tracked block or a failed unstage or repair
 still stops the operation, and the final `reference-transaction` guard vetoes a commit
 it cannot fully scan, on every profile. `strict` cancels findings instead of repairing,
 and treats an incomplete scan as a stop.
@@ -56,10 +56,32 @@ what the guard cannot read:
 - a command word that a substitution or a variable can turn into Git (`$(which git) status`,
   `G=git; $G commit -m x`)
 - a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
-  `update-ref`) piped into another program, sent to the background or given input with `<`
+  `update-ref`) in a group, a loop or an `if`, piped into another program, sent to the
+  background, given input with `<`, or after another program on the line
+  (`npm test && git push`)
+- a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`,
+  and one that writes past the hooks (`git send-pack`, `git fast-import`)
 - a commit that stages at commit time (`git commit -a`, or a `git add` before it on the
   line) when the line also sends something to the background
 - a loop, a group or a substitution that names `.git`
+- a line that ends inside a quote
+
+Which policy and hooks apply depends on the repository a Git command reaches, so the guard
+follows `cd`: `cd web && git commit`, `(cd web && npm test) && git commit`. Where the line does
+not say for sure which directory that is, the command is refused: after `cd "$DIR"`, after a
+`cd` in a loop, an `if` or a function, and after one that may have failed
+(`npm test; cd web; git commit`). `git -C web commit` names it.
+
+A command that removes, replaces or redirects the hooks, the Git config or aimhooman's own
+state is refused on every profile: `rm -rf .git/hooks`, `git config core.hooksPath /dev/null`,
+`aimhooman uninstall`. The path may come through a name, an argument, a pipe, a substitution
+or a brace list (`H=.git/hooks; rm -rf "$H"`, `rm -rf .git/{hooks,info}`), and a read of
+those files is allowed. A script the line runs is read the same way, by its name
+(`bash release.sh`, `make deploy`, `npm run release`) or when the line writes it first with
+`echo`, `printf` or a heredoc. The guard runs nothing, so what a script puts together as it
+goes is out of its sight: a whole command kept in a variable
+(`CMD="git push --no-verify"; $CMD`), a path joined from two halves, a program that starts
+Git itself. CI is the backstop for those.
 
 `strict` refuses a ref update it cannot read to its end, a redirect included, and any line
 with a subshell, group, loop, background job or `<` in it. It lets a substitution through
@@ -68,6 +90,10 @@ and a pipeline only of programs it knows (`git log | head`, not `ps aux | grep n
 
 On every profile a heredoc is read as what its command makes of it: text for `cat`, code for
 `bash` or `python3`. Arithmetic over numbers and names (`echo $((a > b))`) is a number.
+
+All this holds for a tool that runs a POSIX shell. A line for a PowerShell, `cmd` or fish tool is
+not read that closely: `clean` and `compliance` let through `cd`, `echo` and the Git commands that
+read, stage or commit, and refuse nearly everything else, while `strict` refuses every line.
 
 Git hooks are not a sandbox: an editor or another local
 program started during a commit has the same filesystem access and can change a later
