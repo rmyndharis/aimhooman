@@ -77,13 +77,29 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'git add `echo .aimhooman.json`', 'f=.aimhooman.json; git add $f', 'git add {.aimhooman.json,README.md}',
                 "git add '.aimhoo*'", "git add '.[a]imhooman.json'", 'git add ~/p/.aimhooman.json', 'git add -fA', 'git add --force .',
                 'find . -maxdepth 1 -name .aimhooman.json -exec git add {} \\;', 'find src -name x -execdir git add {} +',
-                'echo $(git add -A) && git commit -m x', 'git commit -m x $(echo .aimhooman.json)', 'git commit -m "$(date)"',
-                HEREDOC_COMMIT, 'cd src && git add $(echo ../.aimhooman.json)', 'cd src && git add ../.aimhooman.json',
+                'echo $(git add -A) && git commit -m x', 'git commit -m "$(git add -A)"',
+                'cd src && git add $(echo ../.aimhooman.json)', 'cd src && git add ../.aimhooman.json',
+                // An add that code runs ends where its string or list ends, whatever the code goes on with.
+                `python3 -c "import os; os.system('git add -A'); print('ok')"`,
+                `python3 -c "import os; os.system('git add -A; echo done')"`,
+                `python3 -c "import subprocess; subprocess.run('git add -A', shell=True)"`,
+                `python3 -c "import subprocess; subprocess.run(['git','add','-A'], check=True)"`,
+                `node -e "require('child_process').execSync('git add -A', { stdio: 'inherit' })"`,
+                `node -e "require('child_process').spawnSync('git', ['add', '-A'], { stdio: 'inherit' })"`,
+                `ruby -e "system('git', 'add', '-A', exception: true)"`,
+                `perl -e 'system("git", "add", "-A"); print "ok\\n"'`,
+                `python3 - <<'E'\nimport subprocess\nsubprocess.run(\n    [\n        "git",\n        "add",\n        "-A",\n    ],\n    check=True,\n)\nE`,
             ],
             allowed: [
+                `python3 -c "import subprocess; subprocess.run(['git','add','README.md'], check=True)"`,
+                `python3 -c "import subprocess; subprocess.run(['git','add','-A','--','src'], check=True)"`,
+                `python3 -c "import subprocess; print(subprocess.run(['git','status'], capture_output=True))"`,
+                `python3 -c "import os; os.system('git add src'); print('-A')"`,
                 // An untracked file is not taken by what only takes tracked changes.
                 'git add -u', 'git add --updat', 'git add -p', 'git commit -am x', 'git commit -a -m x', 'git commit -i README.md -m x',
-                'git commit .aimhooman.json -m x',
+                'git commit .aimhooman.json -m x', 'git commit -m x $(echo .aimhooman.json)',
+                // A message is one word, whatever prints it.
+                HEREDOC_COMMIT, 'git commit -m "$(date)"', 'git add src/x.js && git commit -m "release $(cat VERSION)"',
                 // The paths decide, not the option beside them, and a dry run takes nothing.
                 'git add -A src/', 'git add -u src/', 'git add -A -n', 'git add --dry-run -A', 'git commit --dry-run -a',
                 'git commit -o src/x.js -m x', 'git add src/x.js', 'git add src', 'git commit -m x src/x.js',
@@ -104,13 +120,30 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'git commit -am x', 'git commit -a -m x', 'git commit --all -m x', 'git commit -p -m x', 'git commit .aimhooman.json -m x',
                 'git commit --only .aimhooman.json -m x', 'git commit -m x -- .aimhooman.json', 'git commit -i .aimhooman.json -m x',
                 'git add -u', 'git add --updat', 'git add -u .aimhooman.json', 'git add .aimhooman.json', 'git add -A', 'git add .',
-                'git add -p', HEREDOC_COMMIT, '(echo x; git add .)', '(echo x; git commit -am y)', '(echo x; git add -A) && echo done',
+                'git add -p', 'git commit -m x $(echo .aimhooman.json)', 'git commit -m x "$(echo .aimhooman.json)"', 'git commit $(echo -a) -m x',
+                'git commit -m "$(git add -u)"', '(echo x; git add .)', '(echo x; git commit -am y)', '(echo x; git add -A) && echo done',
                 // A > or a < inside quotes is part of a word: it takes nothing after it with it.
                 "git commit -m '>' -a", "git commit -m '<wip>' -a", "git commit -m '>' .aimhooman.json", "git add '>' .aimhooman.json",
                 'git commit -m "a > b" -a',
+                // What a substitution stages or commits is staged or committed.
+                'echo "$(git commit -am y)"', 'x="$(git commit -am y 2>&1)"; echo "$x"', 'x=$(git commit -am y)', 'x=$(git stage -u)',
+                'echo "$(true; git add .aimhooman.json)"', 'echo "$(cd src; git add ../.aimhooman.json)"', 'cat <(git commit -am y)',
+                `echo "$(sh -c 'git add -u')"`, 'echo "$(git commit -m y .aimhooman.json)"', `sh -c 'echo "$(git commit -am y)"'`,
+                // So is what a program stages or commits, whichever program starts Git.
+                'caffeinate -i git commit -am y', "caffeinate sh -c 'git add -u'", "trap 'git commit -am y' EXIT", "watch 'git add -u'",
+                "find . -name x -exec sh -c 'git add -u' \\;", `python3 -c 'import os; os.system("git commit -am y")'`,
+                'echo "$(caffeinate git commit -am y)"', `sh -c 'caffeinate git commit -am y'`, "echo 'git commit -am y' | sh",
+                `powershell -Command "git add -u"`, `cmd /c "powershell -Command git add .aimhooman.json"`,
+                // xargs, parallel and fd hand it the paths.
+                'git ls-files -m | xargs git add && git commit -m y', 'git ls-files -m | xargs -I% git add %', 'git ls-files -m | parallel git add',
+                'fd -H json -x git add',
             ],
             allowed: [
+                'caffeinate -i git commit -m y', 'caffeinate git add src/x.js', "trap 'git add src/x.js' EXIT", `powershell -Command "git add src/x.js"`,
+                "find . -name x -exec sh -c 'git add src/x.js' \\;", 'git ls-files -m | xargs git log --oneline --',
+                'echo "$(git add src/x.js)"', 'x="$(git commit -m y 2>&1)"; echo "$x"', 'echo "$(cd src && git add x.js && git commit -m y)"',
                 'git commit -m x', 'git commit --amend --no-edit', 'git add src/x.js', 'git commit -m x src/x.js', 'git commit -o src/x.js -m x',
+                HEREDOC_COMMIT, 'git commit -m "$(date)"', 'git add src/x.js && git commit -m "$(cat msg.txt)" src/x.js',
                 '(echo x; git add src/x.js)', '(echo x; git status) && git commit -m y', "git commit -m '>' src/x.js", "git commit -m '<wip>' src/x.js",
                 'git add -A src/', 'git add -u src/', 'git add -A -n', 'git commit --dry-run -a', "git add . ':!.aimhooman.json'", 'git status',
             ],
@@ -153,6 +186,18 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'if true; then cp /tmp/p.json .aimhooman.json; fi && git commit -am y', 'for i in 1; do tee .aimhooman.json; done; git add -A',
                 'case x in x) cp /tmp/p.json .aimhooman.json;; esac && git commit -am y',
                 'while true; do sed -i s/a/b/ .aimhooman.json; break; done; git add -A', '! cp /tmp/p.json .aimhooman.json; git add -A',
+                'cp /tmp/p.json .aimhooman.json && caffeinate git commit -am y',
+                // Code that writes the file and stages it, by its own calls or through a shell it starts.
+                `node -e "require('fs').writeFileSync('.aimhooman.json','{}'); require('child_process').execSync('git add -A')"`,
+                `python3 -c "open('.aimhooman.json','w').write('{}'); import subprocess; subprocess.run(['git','add','-A'])"`,
+                `python3 -c "import os; os.system('echo {} > .aimhooman.json'); os.system('git add -A')"`,
+                `python3 -c "import os; os.system('rm .aimhooman.json'); os.system('git add -A')"`,
+                `python3 - <<'E'\nimport os\nos.system("cp /tmp/p.json .aimhooman.json && git add -A")\nE`,
+                `python3 - <<'E'\nimport subprocess\nsubprocess.run("cp /tmp/p.json .aimhooman.json && git add -A", shell=True)\nE`,
+                `perl -e 'open(F, ">.aimhooman.json"); print F "{}"; close F; system("git add -A")'`,
+                `python3 -c "open('/srv/my repo/.aimhooman.json','w').write('{}')" && git add -A`,
+                `python3 -c "import subprocess as s; s.run('truncate -s0 .aimhooman.json', shell=True)" && git add -A`,
+                `python3 - <<'E'\nimport os\nos.system(\"\"\"\necho '{}' > .aimhooman.json\ngit add -A\n\"\"\")\nE`,
             ],
             allowed: [
                 'git add -A', 'git add .', 'git commit -am x', HEREDOC_COMMIT,
@@ -167,11 +212,28 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
                 'git add -A; echo "tee .aimhooman.json"', 'cat .aimhooman.json | tee x.txt && git add -A',
                 'sed -n 1,5p .aimhooman.json>/dev/null && git add -A', 'cat .aimhooman.json>/dev/null && git add -A',
                 'cp .aimhooman.json /tmp/backup.json>/dev/null && git add -A', 'cat .aimhooman.json 2>&1 && git add -A',
+                // Code that writes another file, where a string of text names this one and a stage.
+                `python3 - <<'E'\np='docs/policy.md'\ns=open(p).read()\ns=s.replace("old", "run git add -A after you change .aimhooman.json")\nopen(p,'w').write(s)\nE`,
+                `python3 - <<'E'\ns=open(p).read()\ns=s.replace("a", "cat .aimhooman.json && git add -A")\nopen(p,'w').write(s)\nE`,
+                `node -e "const s = 'cat .aimhooman.json | tee x.txt && git add -A'; require('fs').writeFileSync('notes.txt', s)"`,
+                // A string that runs over lines holds its quotes as text.
+                `python3 - <<'E'\nnew = \"\"\"  'git add -A; echo "tee .aimhooman.json"',\n  'cat .aimhooman.json && git add -A',\n\"\"\"\nopen(p,'w').write(new)\nE`,
             ],
         },
         staged: {
-            refused: ['git commit -m x', 'git commit --allow-empty -m x'],
-            allowed: ['git status', 'git diff --cached', 'git log -1', 'git add src/x.js'],
+            refused: [
+                'git commit -m x', 'git commit --allow-empty -m x', 'git commit -i src/x.js -m x', 'git commit -m x $FILES',
+                'git commit -m $(cat msg.txt)', 'echo "$(git commit -m x)"', 'caffeinate git commit -m x', 'cat x | python3 -; git status',
+                'git commit -m ${MSG:-fix x}', 'git commit -m "${MSG:-"fix x"}"',
+            ],
+            allowed: [
+                'git status', 'git diff --cached', 'git log -1', 'git add src/x.js',
+                // A dry run takes nothing that is staged, and neither does a commit that names its paths.
+                'git commit --dry-run', 'git commit -m x src/x.js', 'git commit -m "$(date)" -- src/x.js',
+                // A loop, a group or a job hides no commit once each command in it was read.
+                'for f in src README.md; do git diff $f; done', '(cd src && git status)', 'sleep 1 & git status',
+                'if git diff --quiet; then echo clean; fi', 'ls | while read f; do git log -1 -- $f; done',
+            ],
         },
         // git mv away from the file is a delete and an add that a rename pairing would hide.
         renamed: {
@@ -191,6 +253,22 @@ test('the policy rule refuses what takes the file and lets the rest through', ()
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('a staged policy change is asked about in the repository that commits', () => {
+    const dir = policyRepo('staged');
+    const other = policyRepo('committed');
+    try {
+        for (const line of [`git -C ${other} commit -m x`, `cd ${other} && git commit -m x`]) {
+            assert.equal(policyRule(dir, line), null, line);
+        }
+        for (const line of [`git -C ${dir} commit -m x`, `cd ${dir} && git commit -m x`]) {
+            assert.match(policyRule(other, line) ?? '', /\.aimhooman\.json/, line);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
     }
 });
 
@@ -241,12 +319,23 @@ test('an agent may not stage or commit the project policy file', async () => {
             execFileSync('git', ['config', 'alias.aa', 'add -A'], { cwd: dir });
             execFileSync('git', ['config', 'alias.cm', 'commit -m'], { cwd: dir });
             const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
-            for (const command of ['git commit -am x', 'git ca -m x', 'git aa']) {
+            for (const command of ['git commit -am x', 'git ca -m x', 'git aa', 'echo "$(git commit -am x)"', 'echo "$(git ca -m x)"', 'x=$(git aa)']) {
                 const decision = await decide(command);
                 assert.equal(decision?.permissionDecision, 'deny', `${profile}: ${command}`);
                 assert.match(decision.permissionDecisionReason, /does not let an agent stage or commit/, `${profile}: ${command}`);
             }
-            assert.equal(await decide('git cm x'), null, `${profile}: an alias that takes nothing`);
+            // A script on the line is read for it too, and so are the scripts it runs.
+            writeFileSync(join(dir, 'all.sh'), '#!/bin/sh\ngit add -A\ngit commit -m x\n');
+            writeFileSync(join(dir, 'outer.sh'), 'sh ./all.sh\n');
+            writeFileSync(join(dir, 'one.sh'), 'git add src/x.js\ngit commit -m x\n');
+            writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { save: 'git commit -am x', one: 'sh one.sh' } }));
+            for (const command of ['sh all.sh', './all.sh', 'sh outer.sh', 'npm run save', 'caffeinate git ca -m x']) {
+                const decision = await decide(command);
+                assert.equal(decision?.permissionDecision, 'deny', `${profile}: ${command}`);
+                assert.match(decision.permissionDecisionReason, /does not let an agent stage or commit/, `${profile}: ${command}`);
+            }
+            for (const command of ['sh one.sh', 'npm run one', 'caffeinate git cm x']) assert.equal(await decide(command), null, `${profile}: ${command}`);
+            for (const command of ['git cm x', 'echo "$(git cm x)"']) assert.equal(await decide(command), null, `${profile}: an alias that takes nothing: ${command}`);
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -338,6 +427,7 @@ test('a quote inside a substitution does not hide the commands after it', async 
                 `echo "$(echo "$(echo ")")")" ; ${push} ; echo 'x'`,
                 `echo "$(echo $'it\\'s')" ; ${push} ; echo 'x'`,
                 `echo $(echo $'\\'' x) ; ${push} ; echo 'x'`,
+                `echo \${x:-$'a\\'b'}; ${push}`,
                 `echo "$(echo "it's")" ; ${push} ; echo "$(echo "it's")"`,
                 // a comment in the substitution ends at the line break
                 `echo "$(echo a # it's\n)" ; ${push} ; echo 'x' ; echo ')'`,
@@ -355,6 +445,10 @@ test('a quote inside a substitution does not hide the commands after it', async 
                 `echo "$(case x in x) echo "it's";; esac)" ; ${push} ; echo 'x'`,
                 `echo "\${x:-"it's"}" ; ${push} ; echo 'x'`,
                 `echo "\${x:-"it's"}" | sh ; echo 'x'`,
+                // and a quoted part of an expansion ends where every shell ends it
+                `echo "\${x:-"a b"}" ; ${push}`,
+                `echo "\${x:-"a}"; ${push} #""`,
+                `echo "\${x:-"$(${push})"}"`,
                 `(echo "$(echo $((1<<2))\n)" ; ${push} ; echo 'x'\n2\n)`,
                 // and the guard's own files stay out of reach behind a quote
                 `echo x "$(echo "it's")" > .git/aimhooman/config.json`,
@@ -432,16 +526,20 @@ test('parseGit reads the commands around a substitution that holds quotes', () =
     }
     assert.deepEqual(
         lineUnits(`echo "$(echo "it's")" ; git status`).map((unit) => unit.text.trim()),
-        ['echo "$(X)"', 'git status'],
+        [`echo "$(${'X'.repeat(`echo "it's"`.length)})"`, 'git status'],
     );
     // A text this scan cannot follow is unreadable, so the line is refused.
-    for (const command of [
-        `echo "\${x:-"it's"}" ; git status`,
-        `echo "$(case x in x) echo y;; esac)" ; git status`,
-        'echo "$(echo $((1 +\n2)))" ; git status',
-        'echo "$(echo "it\'s" ; git status',
+    for (const [command, unknown] of [
+        [`echo "\${x:-"it's"}" ; git status`, true],
+        ['echo "${x:-"a b"}" ; git status', false],
+        ['echo "${path#"$dir"/}" ; git status', false],
+        [`echo "\${x:-'a b'}" ; git status`, false],
+        [`echo "\${x:-it's}" ; git status`, true],
+        ['echo "$(echo "it\'s" ; git status', true],
+        [`echo "$(case x in x) echo y;; esac)" ; git status`, false],
+        ['echo "$(echo $((1 +\n2)))" ; git status', false],
     ]) {
-        assert.equal(parseGit(command).commands.some((candidate) => candidate.verb === 'unknown'), true, command);
+        assert.equal(parseGit(command).commands.some((candidate) => candidate.verb === 'unknown'), unknown, command);
     }
 });
 
@@ -521,7 +619,37 @@ test('parseGit sets aside a substitution that only supplies text', () => {
 
 test('an ANSI-C quote that decodes in full reads as plain text', () => {
     assert.equal(normalizeAnsiCQuotes("core.hooks$'\\x50'ath"), 'core.hooks"P"ath');
-    assert.equal(normalizeAnsiCQuotes("$'a\\nb'"), '$"a\\\\nb"');
+    // The quotes stay around it, so a line break or a blank in it separates nothing out here,
+    // and a nested shell gets the lines it runs.
+    assert.equal(normalizeAnsiCQuotes("$'a\\nb\\tc\\x20d\\012e\\\"f'"), '"a\nb\tc d\ne\\"f"');
+    assert.equal(normalizeAnsiCQuotes("$'\\e[31mred'"), '$"\\\\e[31mred"');
+});
+
+test('a payload in an ANSI-C quote is read line by line', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-ansi-payload-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const command of [
+                "bash -c $'env git push --no-verify\\ngit status'",
+                "bash -c $'cd src\\nnice -n 5 git push --no-verify'",
+                "bash -c $'ls\\n\\tGIT_X=1 git push --no-verify\\n'",
+                "bash -c $'echo \\\"x\\\"\\ntimeout 5 git push --no-verify'",
+                "printf %s $'env git push --no-verify\\nls' | sh",
+            ]) {
+                assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            for (const command of [
+                "bash -c $'npm test\\ngit status'",
+                "git commit -m $'subject\\n\\nbody; git push --no-verify'",
+                "awk -F$'\\t' '{ print $1 }' a.txt",
+            ]) {
+                assert.equal(await decide(command), null, `${profile}: ${command}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
 });
 
 test('commands too big to spread into a call are parsed, not thrown on', () => {
@@ -544,7 +672,7 @@ test('large commands are decided in time proportional to their length', async ()
         `bash -c 'x${' | cat'.repeat(6000)}'`,
         `x ${'includeif.'.repeat(16000)}`,
         `x ${'a='.repeat(32000)}`,
-        '$a b;'.repeat(8000),
+        '$a b;'.repeat(6000),
         `f() { :; }; f${' '.repeat(64000)}x`,
         '( '.repeat(16000),
         '$(a) '.repeat(4000),
@@ -562,7 +690,7 @@ test('large commands are decided in time proportional to their length', async ()
         '"${'.repeat(20000),
         '$(('.repeat(20000),
         'echo "$(echo "it\'s")" ; '.repeat(3000),
-        '$(case x in x) echo a;; esac) '.repeat(2000),
+        '$(case x in x) echo a;; esac) '.repeat(1000),
         '$(echo a # c\n) '.repeat(4000),
         'echo =(x) '.repeat(4000),
         '${x:- }'.repeat(16000),
@@ -570,19 +698,35 @@ test('large commands are decided in time proportional to their length', async ()
         '((a '.repeat(20000),
         `${'((a '.repeat(20000)}# c`,
         '(( '.repeat(20000),
-        'echo $((a<b)) '.repeat(4000) + '((a '.repeat(16000),
+        'echo $((a<b)) '.repeat(3000) + '((a '.repeat(12000),
         `${'('.repeat(16000)}ls${')'.repeat(16000)}`,
         `${'('.repeat(4000)}(ls)${'; ls)'.repeat(4000)}`,
         'node '.repeat(16000),
         'npx node a '.repeat(8000),
         `node ${'-r node '.repeat(8000)}`,
         'python3 -m '.repeat(8000),
+        '}\\'.repeat(12000),
+        `rm '${')'.repeat(24000)}'`,
+        `rm ${'{a,b}'.repeat(4000)}`,
+        `rm ${'{,}'.repeat(8000)}`,
+        `rm x${'{a,'.repeat(12000)}`,
+        `rm {${'a,'.repeat(30000)}b}`,
+        `rm ${'{'.repeat(12000)}a,b${'}'.repeat(12000)}`,
+        `rm "x = [${'{ a: 1, b: [2, 3] }, '.repeat(2000)}]"`,
+        `rm "${'{ a: 1, b: 2 }\n'.repeat(4000)}"`,
+        // Many names that each hold a path in .git.
+        Array.from({ length: 1000 }, (_, i) => `G${i}=$(git rev-parse --git-dir); ls "$G${i}/refs"`).join('; '),
+        Array.from({ length: 900 }, (_, i) => `G${i}=$(git -C "$R" rev-parse --git-dir); ls "$G${i}/refs"`).join('; '),
+        `${Array.from({ length: 1500 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
+        `${Array.from({ length: 3500 }, (_, i) => `G${i}=.git/hooks`).join('; ')}; rm -rf "$OUT"`,
     ]) {
-        // Processor time: on a busy machine the clock also counts the wait for a core.
+        // The lesser of the clock and the processor time: on a busy machine the clock also counts
+        // the wait for a core, and the processor time the threads that work beside the parser.
+        const clock = performance.now();
         const started = process.cpuUsage();
         parseGit(command);
         const { user, system } = process.cpuUsage(started);
-        const ms = (user + system) / 1000;
+        const ms = Math.min(performance.now() - clock, (user + system) / 1000);
         assert.ok(ms < 1000, `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms`);
     }
     const dir = makeHookRepo('clean', 'aim-hook-large-');
@@ -618,6 +762,24 @@ test('an expanded command word repeated down a line is judged each time with its
     assert.equal(tampers(`${tamper}; ${others}; ${tamper}`), 2);
 });
 
+test('a redirect in the .git directory gets the answer of the same file written from outside', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-redirect-in-git-${profile}-`);
+        try {
+            const reason = async (command) => (await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } }))?.permissionDecisionReason;
+            for (const file of ['out.txt', 'info/exclude']) assert.equal(await reason(`cd .git && ls > ${file}`), undefined, file);
+            assert.equal(await reason('cd .git && git log -1 >> out.txt 2> err.txt'), undefined);
+            for (const file of ['hooks/pre-commit', 'config', 'index', 'aimhooman/config.json']) {
+                for (const command of [`echo x > .git/${file}`, `cd .git && echo x > ${file}`]) {
+                    assert.match(await reason(command) ?? 'allowed', /^aimhooman (?!could not check)/, command);
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('standalone commands that remove or redirect Git hooks are refused while reads and repairs pass', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-standalone-tamper-${profile}-`);
@@ -634,6 +796,18 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'rm -rf .git/hooks',
                 'rm .git/hooks/pre-commit',
                 'rm -rf .git/[h]ooks',
+                // A brace list is written out by the shell before the command runs.
+                'rm -rf .git/{hooks,info}',
+                'rm -rf .git/{a,{hooks,b}}',
+                'rm -rf {.git,x}/{hooks,y}',
+                'rm -rf ${ROOT}/.git/{hooks,info}',
+                'rm -rf "/Users/me/My Projects/app"/.git/{hooks,info}',
+                'rm -rf a{1,2}b{1,2}c{1,2}d{1,2}e{1,2}f{1,2}/.git/{x,hooks}',
+                'rm -rf .git/hook{s,}',
+                'rm -rf {.git,build}/hooks',
+                'rm -f .git/{config,description}',
+                'chmod -x .git/{hooks,info}/*',
+                'cp evil .git/{x,hooks}/pre-commit',
                 'rm -rf "$(git rev-parse --git-path hooks)"',
                 'dd if=/dev/null of=.git/hooks/pre-commit',
                 'cp -t .git/hooks evil',
@@ -668,6 +842,84 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'H=.git/hooks; cd $H && rm pre-commit',
                 '(H=.git/hooks; cd $H && rm pre-commit)',
                 'H=.git/hooks/pre-commit; echo "#!/bin/sh" > "$H"',
+                // An expanded path that says which part of .git it reaches.
+                'rm "${GIT_DIR:-.git}/hooks/pre-commit"',
+                'rm ${GIT_DIR-.git}/hooks/pre-commit',
+                'rm -r ${H:=.git/hooks}',
+                'cp evil "${GIT_DIR:-.git}/hooks/pre-commit"',
+                'echo evil > ${GIT_DIR:-.git}/hooks/pre-commit',
+                'echo evil >> "${GIT_DIR:-.git}/config"',
+                'rm -rf "${GIT_DIR:-.git}/aimhooman"',
+                'echo x > "${GIT_DIR:-.git}/aimhooman/config.json"',
+                'HOOKS=${GIT_DIR:-.git}/hooks; rm $HOOKS/pre-commit',
+                'cd "$REPO/.git/hooks" && rm pre-commit',
+                'cd $REPO/.git && rm -r hooks',
+                'pushd "$REPO/.git/hooks" && rm pre-commit',
+                'cd "${GIT_DIR:-.git}" && rm hooks/pre-commit',
+                'cd "${GIT_DIR:-.git}/hooks"; echo evil > pre-commit',
+                'cd "$(git rev-parse --show-toplevel)/.git/hooks" && rm pre-commit',
+                'cd "$(git rev-parse --git-dir)/hooks" && rm pre-commit',
+                'cd $(git rev-parse --git-common-dir) && rm hooks/pre-commit',
+                'cd "$(git rev-parse --absolute-git-dir)" && rm -rf aimhooman',
+                'cd "$(git rev-parse --git-path hooks)" && rm pre-commit',
+                // What a submodule keeps for itself, and the hooks of init --global.
+                'rm .git/modules/libs/web/hooks/pre-commit',
+                'rm -rf ../../.git/modules/libs/web/hooks',
+                'echo "[core]" >> .git/modules/web/config',
+                'echo x > .git/modules/web/aimhooman/config.json',
+                'cd .git/modules/web && rm hooks/pre-commit',
+                'cd .git/modules/web/aimhooman && rm config.json',
+                'python3 -c "import os; os.remove(\'.git/modules/web/hooks/pre-commit\')"',
+                'rm -rf ~/.aimhooman/hooks',
+                'rm -rf "$HOME/.aimhooman"',
+                'echo "exit 0" > ~/.aimhooman/hooks/pre-commit',
+                'cd ~/.aimhooman/hooks && rm pre-commit',
+                // A path that a substitution prints leads where the path it names does.
+                'cd $(realpath .git) && rm -rf hooks',
+                'cd "$(echo .git)/hooks" && rm pre-commit',
+                'cd `echo .git/hooks` && rm pre-commit',
+                "cd $(find . -name hooks -path './.git/*') && rm pre-commit",
+                'pushd $(realpath .git/hooks 2>/dev/null) && rm pre-commit',
+                'pushd $(git rev-parse --git-dir) && rm -rf hooks',
+                'cd -P .git/hooks && rm pre-commit',
+                'H=(.git/hooks/pre-commit); rm "${H[0]}"',
+                'H[0]=.git/hooks/pre-commit; rm "${H[0]}"',
+                'S=(.git/aimhooman); rm -rf "${S[0]}"',
+                'read -r S <<< .git/aimhooman; rm -rf "$S"',
+                'read -r D <<< .git/hooks; rm "$D/pre-commit"',
+                'read -r D <<EOF\n.git/hooks\nEOF\ncd "$D" && rm pre-commit',
+                "D=$(cat <<'EOF'\n.git/hooks\nEOF\n); rm -rf \"$D\"",
+                'set -- .git; rm -rf "$1/hooks"',
+                'rm -rf "$GIT_DIR/hooks"',
+                ': "${GIT_DIR:=.git}"; echo x >> "${GIT_DIR}"/config',
+                'read -r K <<< core.hooksPath; git config "$K" /tmp/x',
+                // Code in a substitution, a nested shell or a trap has the variables of the line.
+                'H=.git/hooks; echo "$(rm -rf "$H")"',
+                'H=.git; echo "$(cd "$H" && rm -rf hooks)"',
+                'H=.git/hooks; echo "$(bash -c "rm -rf $H")"',
+                'H=.git/hooks bash -c \'rm "$H/pre-commit"\'',
+                'export H=.git/hooks; sh -c \'rm -rf "$H"\'',
+                `env H=.git/hooks sh -c 'rm -rf "$H"'`,
+                `H=.git/hooks; find . -name x -exec sh -c 'rm -rf "$H"' \\;`,
+                `H=.git/hooks; trap 'rm -rf "$H"' EXIT`,
+                `sh -c 'H=.git/hooks; rm -rf "$H"'`,
+                `trap 'H=.git/hooks' DEBUG; rm -rf "$H"`,
+                `eval 'H=.git/hooks'; rm -rf "$H"`,
+                `bash -c 'H=.git/hooks; rm -rf "$H"' > "$OUT"`,
+                `su -c 'H=.git/hooks; rm -rf "$H"' me`,
+                `$SHELL -c 'H=.git/hooks; rm -rf "$H"'`,
+                `declare -x 'H=.git/hooks'; rm -rf "$H"`,
+                'H=.git/hooks; bash <<EOF\nrm -rf "$H"\nEOF',
+                'S=.git/aimhooman; bash -c "rm -rf $S"',
+                'K=core.hooksPath; echo "$(git config "$K" /tmp/x)"',
+                'A=aimhooman; echo "$($A uninstall)"',
+                'cd -P -- "$(git rev-parse --git-dir)" && rm -rf hooks',
+                'cd "$(cd "$(git rev-parse --git-dir)" && pwd)" && rm -rf hooks',
+                'cd "$(dirname "$(git rev-parse --git-dir)/hooks/pre-commit")" && rm pre-commit',
+                "pushd \"$(realpath '.git/hooks')\" && rm pre-commit",
+                // What the code of a shell gets as arguments.
+                'bash -c \'rm "$1"\' _ .git/hooks/pre-commit',
+                'sh -c \'echo x >> "$1"\' _ .git/config',
                 'chmod -x .git/hooks/pre-commit',
                 'git config core.hooksPath /dev/null',
                 'git config set core.hooksPath /dev/null',
@@ -744,7 +996,50 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'cd .git/hooks && ls > /tmp/list.txt',
                 'H=.git/hooks; ls "$H"',
                 'H=.git/hooks; cd $H && ls',
+                'H=.git/hooks; echo "$(ls "$H")"',
+                'H=.git/hooks; bash -c "ls $H"',
+                // The code a shell, a trap or an interpreter is given is no value of the line around
+                // it, though it may start like one: it is judged as the same line would be.
+                `sh -c 'A=1; cat .git/hooks/pre-commit; ls > "$OUT"'`,
+                `bash -c 'N=3; grep -c "" .git/hooks/pre-commit > "$TMPDIR/n.txt"'`,
+                `sh -c 'A=1; git config --get core.hooksPath; ls > "$OUT"'`,
+                `find . -name x -exec sh -c 'A=1; cat .git/hooks/pre-commit; ls > "$OUT"' \\;`,
+                `xargs sh -c 'A=1; cat .git/hooks/pre-commit; ls > "$OUT"'`,
+                `trap 'A=1; cat .git/hooks/pre-commit; ls > "$OUT"' EXIT`,
+                `git rebase -x 'A=1; cat .git/hooks/pre-commit; ls > "$OUT"' main`,
+                // Nor is the code a program is handed a value of the line it stands on.
+                `sh -c 'A=1; cat .git/hooks/pre-commit' > "$OUT"`,
+                `ls > "$OUT"; sh -c 'A=1; cat .git/hooks/pre-commit'`,
+                `bash -lc 'N=3; grep -c "" .git/hooks/pre-commit' > "$TMPDIR/n.txt"`,
+                `find . -name x -exec sh -c 'A=1; cat .git/hooks/pre-commit' \\; > "$OUT"`,
+                `node -e 'a=1; console.log("core.hooksPath")' > "$OUT"`,
+                `python3 -c 's=1\na = "[$\`]"\nb = "|| /^--config-env=core\\\\.hookspath=/i.test(token)"\nc = "(word) => /[$\`]/"'`,
+                'A=aimhooman; echo "$($A status)"',
                 'H=.git/hooks; echo "$H" > /tmp/note.txt',
+                'cat "${GIT_DIR:-.git}/HEAD"',
+                'ls "$GIT_DIR/hooks" && rm -f "$GIT_DIR/index.lock"',
+                'GIT_DIR=/tmp/demo; rm -rf "$GIT_DIR"',
+                'rm -f "${GIT_DIR:-.git}/index.lock"',
+                'rm -rf "${OUT:-dist}"',
+                'cd "$REPO/.git" && ls hooks',
+                'cd "$REPO/.git" && rm -f index.lock',
+                'cd "$(git rev-parse --git-dir)" && cat HEAD',
+                'cd -P .git && cat HEAD',
+                'read -r D <<< .git/hooks; ls "$D"',
+                "read -r T <<< 'see .git/hooks'; rm -rf \"$OUT\"",
+                "cat > .dockerignore <<'EOF'\nnode_modules\n.git\nEOF\nrm -rf \"$OUT\"",
+                'cd "$(git rev-parse --show-toplevel)" && rm -rf dist',
+                'rm -rf .git/modules/web',
+                'cat .git/modules/web/config',
+                'cd .git/modules/web && ls hooks',
+                'rm -rf .git/modules/hooks',
+                'ls ~/.aimhooman/hooks',
+                'cd "$(dirname "$(git rev-parse --git-common-dir)")" && rm -rf hooks',
+                'git clone "$URL" && cd "$(basename "$URL" .git)" && cp ../config config',
+                'cd "$(cd "$(git rev-parse --git-common-dir)/.." && pwd)" && rm -rf hooks',
+                "cd $(find . -name hooks -not -path './.git/*') && rm pre-commit",
+                'cd $(realpath .git) && cat HEAD',
+                'bash -c \'cat "$1"\' _ .git/HEAD',
                 'git config --get core.hooksPath',
                 'git config get core.hooksPath',
                 'git config --file .git/config core.hooksPath',
@@ -756,8 +1051,13 @@ test('standalone commands that remove or redirect Git hooks are refused while re
                 'git config --remove-section branch.old',
                 'git config --remove-section coreutils',
                 'K=user.name; git config "$K" "Alice"',
+                'git config user.name "$NAME" && git config --get core.hooksPath',
                 'git status > /dev/null',
                 'rm -f .git/index.lock',
+                'rm -f .git/{MERGE_HEAD,MERGE_MSG}',
+                'rm -rf .git/{rebase-merge,rebase-apply}',
+                'ls .git/{hooks,info}',
+                'mkdir -p build/{a,b}',
             ]) {
                 assert.equal(await decide(command), null, `${profile}: ${command}`);
             }

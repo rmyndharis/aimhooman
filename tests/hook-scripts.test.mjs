@@ -122,12 +122,32 @@ test('aimhooman commands that loosen the policy and writes to its state are refu
                 'S=allow; aimhooman $S x',
                 'A=aimhooman; $A allow x',
                 'A=aimhooman; "${A}" uninstall',
+                // And a name that holds the script or the package a launcher runs.
+                'BIN=./bin/aimhooman.mjs; node "$BIN" uninstall',
+                'P=aimhooman; npx "$P" allow x',
+                'BIN="$D/node_modules/.bin/aimhooman"; "$BIN" uninstall',
+                'BIN="$D/node_modules/@rmyndharis/aimhooman/bin/aimhooman.mjs"; node "$BIN" allow x',
+                'BIN=./bin/aimhooman.mjs; node -r ./x.js "$BIN" uninstall',
+                // Where the value is set is not followed, so the name counts as written too.
+                'aimhooman $S; S=status',
+                `aimhooman init --profile $P; P=${profile}`,
+                'BIN=./node_modules/.bin/aimhooman; xargs "$BIN" allow',
+                'BIN=./node_modules/.bin/aimhooman; find . -maxdepth 0 -exec "$BIN" allow x \\;',
+                // A directory of that name before the command is not the program.
+                'npx --prefix /tmp/x aimhooman uninstall',
+                'npm --prefix ../aimhooman exec aimhooman uninstall',
             ]) {
                 assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
             }
             for (const command of [
                 'A=aimhooman; $A status',
                 'PM=npm; $PM uninstall left-pad',
+                'BIN=./bin/aimhooman.mjs; node "$BIN" doctor',
+                'BIN="$D/node_modules/.bin/aimhooman"; "$BIN" status',
+                'S=bin/build.mjs; node "$S" uninstall',
+                'npm --prefix ../aimhooman uninstall left-pad',
+                'REPO=/srv/aimhooman; npm --prefix "$REPO" uninstall left-pad',
+                'make -C ../aimhooman review',
                 // The name as a repository or package among another program's arguments.
                 "gh pr view 84 --repo rmyndharis/aimhooman --jq '.statusCheckRollup[0]'",
                 'gh issue list --repo rmyndharis/aimhooman --label review',
@@ -197,7 +217,10 @@ test('a script the command runs is read for Git that skips the hooks', async () 
             for (const command of ['./setup.sh', './plain.sh', 'bash setup.sh']) {
                 assert.equal(await decide(command), null, `${profile}: ${command}`);
             }
-            for (const command of ['./allow.sh', './lower.sh']) {
+            // A subcommand or a program that the script itself gives a name is in the file.
+            writeFileSync(join(dir, 'named.sh'), '#!/bin/sh\nS=uninstall\naimhooman $S\n', { mode: 0o755 });
+            writeFileSync(join(dir, 'through.sh'), '#!/bin/sh\nBIN=./node_modules/.bin/aimhooman\nnode "$BIN" allow x\n', { mode: 0o755 });
+            for (const command of ['./allow.sh', './lower.sh', './named.sh', './through.sh']) {
                 assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
             }
             // A script run beside a substitution is still a line the strict
@@ -214,8 +237,281 @@ test('a script the command runs is read for Git that skips the hooks', async () 
     }
 });
 
+test('IFS given blanks or put back, and a variable that is unset, are no reason to refuse the Git after them', async () => {
+    const refused = [
+        // A value that splits words where blanks do not, and a name it was not saved under.
+        'IFS=,\ngit commit $OPTS -m x\n',
+        'IFS=:\nfor d in $PATH; do echo "$d"; done\ngit commit -m x\n',
+        'IFS=,\nold=$IFS\nIFS=$old\ngit commit -m x\n',
+        'old=$IFS\nold=,\nIFS=$old\ngit commit -m x\n',
+        'IFS=$SEP\ngit commit -m x\n',
+        // Whether the line that puts it back is sure to run is not followed: the value counts on.
+        'save_IFS=$IFS; IFS=:\nfor d in $PATH; do echo "$d"; done\nIFS=$save_IFS\ngit commit -m x\n',
+        'IFS=,\nread -r a b <<< "$PAIR"\nunset IFS\ngit commit -m x\n',
+        'old=\'$IFS\'\nIFS=$old\ngit commit -m x\n',
+        // Without these Git reads another config, or another program answers to its name.
+        'unset HOME\ngit commit -m x\n',
+        'unset GIT_CONFIG_GLOBAL\ngit commit -m x\n',
+        'unset PATH\ngit commit -m x\n',
+    ];
+    const allowed = [
+        'set -euo pipefail\nIFS=$\'\\n\\t\'\ngit add README.md\ngit commit -m release\ngit push origin main\n',
+        'oldifs="$IFS"\nIFS="\n"\nfor f in $LIST; do echo "$f"; done\nIFS="$oldifs"\ngit commit -m x\n',
+        'save_IFS=$IFS\nIFS=$\'\\n\'\nfor f in $(ls); do echo "$f"; done\nIFS=$save_IFS\nf() { git commit -m x; }\nf\n',
+        'unset IFS\ngit commit -m x\n',
+        'f() { local IFS=$\'\\n\'; git commit -m x; }\nf\n',
+        'IFS=\ngit commit -m x\n',
+        '(unset CDPATH) >/dev/null 2>&1 && unset CDPATH\ngit submodule update --init\ngit commit -m x\n',
+        'unset GIT_EDITOR LD_PRELOAD NODE_OPTIONS\ngit commit -m x\n',
+        'unset GIT_DIR GIT_WORK_TREE\ngit push origin main\n',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-script-ifs-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/bash\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('Git in a function or a loop of a script is judged with the variables that reach it; the rest of the script is not', async () => {
+    const away = 'GIT_CONFIG_GLOBAL=/tmp/evil.cfg';
+    const refused = [
+        `f() { git commit -m x; }\n${away} f\n`,
+        `f() { git commit -m x; }\nexport ${away}\nf\n`,
+        `f()\n{\n  git commit -m x\n}\n${away} f\n`,
+        `f() ( git commit -m x )\nexport ${away}\nf\n`,
+        `f() if true; then git commit -m x; fi\n${away} f\n`,
+        `f() { git commit -m x; }\nHOME=/tmp/h\nf\n`,
+        `f() { git commit -m x; }\nx=$(${away} f)\n`,
+        `f() { git commit -m x; }\n${away} eval f\n`,
+        `f() { git commit -m x; }\nC=f\n${away} $C\n`,
+        `f() { git commit -m x; }\n${away} \\f\n`,
+        `for i in 1 2; do git commit -m x; export ${away}; done\n`,
+        `while read -r l; do\n  git commit -m "$l"\n  export ${away}\ndone < list.txt\n`,
+        // The condition of a loop runs again after its body.
+        `while git commit -m x; do export ${away}; done\n`,
+        `until git commit -m x\ndo\n  export ${away}\ndone\n`,
+        // Set before the command, it reaches it wherever that stands.
+        `export PATH=/opt/bin:$PATH\nusage() { echo usage; }\ngit commit -m x\n`,
+    ];
+    const allowed = [
+        // Set after the command, or for a program that calls no function.
+        'log() { echo "$1"; }\ngit pull --ff-only\nexport PATH="$PWD/bin:$PATH"\nnpm run build\n',
+        'for i in 1 2; do echo "$i"; done\ngit pull --ff-only\nexport PATH="$PWD/bin:$PATH"\n',
+        `for i in 1 2; do git commit -m "$i"; done\nexport ${away}\nnpm test\n`,
+        `while read -r l; do\n  git commit -m "$l"\ndone < list.txt\n${away} npm test\n`,
+        'push_one() { git push origin "$1"; }\nwhile IFS= read -r b; do push_one "$b"; done < branches.txt\n',
+        'f() { git commit -m x; }\nNODE_OPTIONS=--max-old-space-size=4096 npm run build\nf\n',
+        'f() { git commit -m x; }\n./configure --path=/opt --editor=vi\nf\n',
+        // No Git at all: another script, or code that is not read.
+        'IFS=:\nusage() { echo usage; }\n./configure\n',
+        'IFS=:\nfor i in 1 2; do echo "$i"; done\n./configure\n',
+        'PATH=/opt/bin:$PATH\nusage() { echo usage; }\n"$@"\n',
+        'HOME=/tmp/h\nrun() { "$@" | tee log.txt; }\nrun ./configure\n',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-script-env-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            writeFileSync(join(dir, 'configure'), '#!/bin/sh\necho configured\n', { mode: 0o755 });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a name a script gives a path in .git stands for that path where the script expands it', async () => {
+    const refused = [
+        'G=$(git rev-parse --git-dir)\nrm -rf "$G/hooks"\n',
+        'H="$(git rev-parse --git-dir)/hooks"\ncp scripts/pre-commit "$H/pre-commit"\n',
+        'rm -f "$(git rev-parse --git-dir)/hooks/pre-commit"\n',
+        'G=.git\nrm -rf "$G/hooks"\n',
+        'G=.git\nD=$G\nrm -rf "$D/hooks"\n',
+        'G=$(git rev-parse --git-dir)\ncd "$G" && rm -rf hooks\n',
+        'G=$(git rev-parse --git-dir)\necho x >> "${G}"/config\n',
+        'G=$(git rev-parse --git-dir)\nrm -rf "$G"\n',
+        'export G=.git\nsh -c \'rm -rf "$G/hooks"\'\n',
+        'G=.git\nG2=$G\nexport G2\nrm -rf "${G2%/}/hooks"\n',
+        'for h in .git/hooks/*; do rm "$h"; done\n',
+        'for d in .git; do rm -rf "$d/hooks"; done\n',
+        // The name handed on by name: every command that expands anything is suspect again.
+        'H=.git/hooks\nR=H\nrm -rf "${!R}"\n',
+        // What a command prints is what the next one is fed, or what a name is given.
+        'find .git/hooks -type f | xargs rm -f\n',
+        'find .git/hooks -type f -print0 | xargs -0 rm # all of them\n',
+        'find .git/hooks -type f | parallel rm\n',
+        'echo .git/hooks | xargs rm -rf\n',
+        'grep -l aimhooman .git/hooks/* | xargs rm -f\n',
+        'find .git/hooks -type f | while read -r f; do rm "$f"; done\n',
+        'find .git/hooks -type f | sort | while IFS= read -r f\ndo\n  rm "$f"\ndone\n',
+        'while read -r f; do rm "$f"; done < <(find .git/hooks -type f)\n',
+        'read -r f < <(ls -d .git/hooks)\nrm -rf "$f"\n',
+        'HOOK=$(ls -d .git/hooks/pre-commit)\nrm -f "$HOOK"\n',
+        'HOOKS=$(cd .git/hooks && pwd)\nrm -rf "$HOOKS"\n',
+        'files=($(ls -d .git/hooks/*))\nrm -f "${files[@]}"\n',
+        'files=(a .git/hooks/pre-commit)\nrm -f "${files[1]}"\n',
+        'for f in $(find .git/hooks -name "*.sample"); do rm "$f"; done\n',
+        // A substitution that prints a path stands for it where it is a word, too.
+        'rm -f "$(ls -d .git/hooks/pre-commit)"\n',
+        'rm -f `ls -d .git/hooks/pre-commit`\n',
+        'rm -rf "$(realpath .git)/hooks"\n',
+        'rm -rf "$(dirname .git/hooks/pre-commit)"\n',
+        'cp scripts/pre-commit "$(ls -d .git)/hooks/pre-commit"\n',
+        'chmod -x "$(cd .git/hooks && pwd)"/*\n',
+        // The target of a redirect is one word, blanks in its substitution and all.
+        'echo x > $(git rev-parse --show-toplevel)/.git/hooks/pre-commit\n',
+        'cat scripts/pre-commit > $(pwd)/.git/hooks/pre-commit\n',
+        'echo "[core]" >> $(git rev-parse --show-toplevel)/.git/config\n',
+        'echo x > `git rev-parse --show-toplevel`/.git/hooks/pre-commit\n',
+        // A name declared beside others is the same name.
+        'main() {\n  local root gitdir\n  root=$(git rev-parse --show-toplevel)\n  gitdir="$root/.git"\n  rm -rf "$gitdir/hooks"\n}\nmain "$@"\n',
+        'export A B GITDIR\nGITDIR=$(git rev-parse --git-dir)\nrm -rf "$GITDIR/hooks"\n',
+        // What a call gives a function is its $1, and so is what follows the code of sh -c.
+        'install_hooks() {\n  cp scripts/pre-commit "$1/hooks/pre-commit"\n}\ninstall_hooks .git\n',
+        'f() { rm -rf "$1/hooks"; }\nf "$ROOT/.git"\n',
+        'function f { local d=$1; rm -rf "$d/hooks"; }\nf .git\n',
+        'f() { cd "$1" && rm -rf hooks; }\nf .git\n',
+        'wipe() { rm -rf "$@"; }\nwipe "$ROOT/.git"\n',
+        'sh -c \'rm -rf "$1/hooks"\' _ .git\n',
+        // The other ways a shell gives a name its value.
+        ': "${G:=.git}"\nrm -rf "$G/hooks"\n',
+        'printf -v H %s/hooks .git\nrm -rf "$H"\n',
+        'printf -v G %s .git\necho x >> "$G/config"\n',
+    ];
+    const allowed = [
+        'G=$(git rev-parse --git-dir)\nnpm version "$1"\n',
+        'G=$(git rev-parse --git-dir)\n[ -d "$G/rebase-merge" ] && exit 1\nnpm version "$1"\n',
+        'G=${GIT_DIR:-.git}\nmkdir -p "$OUT"\n',
+        'G=$(git rev-parse --git-dir)\ntest -f "$G/MERGE_HEAD" && echo merging\nmytool "$G/rebase-merge/head-name"\nrm -f "$G/index.lock"\n',
+        'info="$(git rev-parse --git-dir --is-inside-git-dir --short HEAD 2>/dev/null)"\ng="${info%%$\'\\n\'*}"\nif [ -d "$g/rebase-merge" ]; then read -r b < "$g/rebase-merge/head-name"; fi\nprintf \'%s\\n\' "$b"\nreturn "$exit"\n',
+        'G=.git\nnpm version "$1"\n',
+        'H=.git/hooks\nls "$H"\nrm -rf "$OUT"\n',
+        'CFG=.git/config\ngrep -q lfs "$CFG" && npm run "$TASK"\n',
+        'for h in .git/hooks/*; do [ -x "$h" ] && echo "$h"; done\nrm -rf "$OUT"\n',
+        'find .git/hooks -type f | sort | head -3\n',
+        'find .git/hooks -type f | xargs ls -la\n',
+        'find .git/hooks -name "*.sample" | while read -r f; do echo "$f"; done\nrm -rf "$OUT"\n',
+        // .git as what find leaves out, and what a file holds, are no names of hooks.
+        'find . -name .git -prune -o -type f -print0 | xargs -0 sed -i.bak s/a/b/\n',
+        'find . -type f -not -path "./.git/*" | xargs rm -f\n',
+        'for f in $(find . -not -path "./.git/*" -name "*.tmp"); do rm "$f"; done\n',
+        'cat .git/config | grep url | xargs echo\n',
+        'URL=$(git config --file .git/config remote.origin.url)\ncurl -s "$URL"\n',
+        'COUNT=$(ls .git/hooks | wc -l)\nnpm run report -- --count="$COUNT"\n',
+        'show() { ls -la "$1/hooks"; }\nshow .git\nrm -rf "$OUT"\n',
+        // The $1 outside the function is the script's own.
+        'check() { [ -d "$1" ] || exit 1; }\ncheck .git\nrm -rf "$1/hooks"\n',
+        'clean() { rm -rf "$1"; }\nclean build\nls .git/hooks\n',
+        'bash -c \'ls "$1/hooks"\' _ .git\n',
+        'date > $(git rev-parse --show-toplevel)/build/stamp\n',
+        'refs() {\n  local i hash dir track="${2-}"\n  dir="$(git rev-parse --git-dir 2>/dev/null)"\n  mytool "refs/tags/$cur"\n  ls "$dir/refs"\n}\nrefs\n',
+        'main() {\n  local root gitdir\n  root=$(git rev-parse --show-toplevel)\n  gitdir="$root/.git"\n  npm run build -- --out "$OUT"\n  ls "$gitdir/hooks"\n}\nmain "$@"\n',
+        'export A B GITDIR\nGITDIR=$(git rev-parse --git-dir)\nmake -C "$SRC" all\nls "$GITDIR/hooks"\n',
+        'typeset -r one two gitdir=.git\nmake -C "$SRC" all\nls "$gitdir/hooks"\n',
+        'git log -1 > $(mktemp -d)/last.txt\n',
+        'cat "$(ls -d .git/hooks/pre-commit)"\n',
+        'wc -l $(find .git/hooks -type f)\nrm -rf "$OUT"\n',
+        'for h in $(ls .git/hooks); do cp "templates/$h" "$OUT/$h"; done\n',
+        'SUM=$(shasum .git/hooks/pre-commit | cut -d" " -f1)\ncurl -s -d "sum=$SUM" "$URL"\n',
+        'cp -r "$(realpath .git/hooks)" "$OUT/hooks-backup"\n',
+        'echo "hooks: $(ls .git/hooks | wc -l)"\nrm -rf "$OUT"\n',
+        'rm -f "$OUT/$(basename .git/hooks/pre-commit)"\n',
+        'rm -f "$(git rev-parse --show-toplevel)/.git/index.lock"\n',
+        ': "${G:=.git}"\n[ -d "$G" ] || exit 0\nrm -f "$G/index.lock"\nnpm version "$1"\n',
+        'printf -v MSG "%s has %s hooks" .git "$N"\necho "$MSG"\nrm -rf "$OUT"\n',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-script-names-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 // ( a; b ) runs b like a command of its own, and the ) that ends the subshell is glued to
 // the last word of its last command. Each command in one is read as it is outside it.
+test('a word a script expands beside push, merge or pull is --no-verify where the script spells the option, as on a line', async () => {
+    const refused = [
+        'FLAGS="--no-verify"\ngit push $FLAGS origin main\n',
+        'git push ${SKIP:+--no-verify} origin main\n',
+        'if [ -n "$CI" ]; then NV=--no-verify; fi\ngit push $NV origin main\n',
+        'NV=--no-verify\ngit pull $NV origin main\n',
+        'NV=--no-verify\ngit merge $NV feature\n',
+        'git merge --no-verify feature\n',
+        'git pull --no-verify origin "$BRANCH"\n',
+        // So does Git in a substitution, and a word in place of Git.
+        'V=--no-verify\necho "$(git push $V)"\n',
+        '${GIT:-git} push --no-verify origin main\n',
+        // Git given the option skips a hook whatever its subcommand turns out to be.
+        'V=push\ngit $V --no-verify\n',
+        'git "$@" --no-verify\n',
+        'git p --no-verify origin main\n',
+    ];
+    const allowed = [
+        'git push origin "$BRANCH"\n',
+        'git pull --no-rebase --log --stat --commit --no-edit "$1" "$branch"\n',
+        'git merge "$1"\n',
+        'git fetch origin && git merge "origin/$BRANCH"\n',
+        '# never pass --no-verify here\ngit push origin "$BRANCH"\n',
+        'run() { echo "+ $*"; "$@"; }\nrun npm test\nrun git push origin "$BRANCH"\n',
+        'echo "$(git push origin "$BRANCH")"\n',
+        'exec "$@"\n',
+        'git "$@"\n',
+        // Other options begin the same way, and are not this one.
+        'git push origin "$BRANCH"\nsupabase functions deploy api --no-verify-jwt\n',
+        'git pull --no-verify-signatures origin "$BRANCH"\n',
+        'git fetch --no-verbose origin\ngit merge "origin/$BRANCH"\n',
+        'git "$cmd" --no-verify-signatures origin main\n',
+        // A script that holds such lines as text runs none of them.
+        'LINES=("git push --no-verify origin main" "git -c core.hooksPath=/dev/null commit -m x")\nnode decide.mjs "$tree" "${LINES[@]}"\n',
+        'printf "#!/bin/sh\\ngit -c core.hooksPath=/dev/null commit -m x\\n" > "$OUT/evil.sh"\nnode "$cli" init "$@"\n',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-spelled-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('every command of a subshell is read like the same command outside it', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-subshell-${profile}-`);
@@ -378,6 +674,87 @@ test('a recipe line that starts with @, - or + is read like the line without it'
     }
 });
 
+test('each line of a makefile is read as the shell of its own it is, wherever the makefile comes from', async () => {
+    const push = 'git push --no-verify origin main';
+    const skips = [
+        'all:\n\tgit push origin main \\\n\t  --no-verify\n',
+        'all:\n\t@if true; then \\\n\t  git push \\\n\t    --no-verify; \\\n\tfi\n',
+        // make takes the tab off a continued line, so the option is one word.
+        'all:\n\tgit push --no-\\\n\tverify\n',
+        `NOTE = don't\nall:\n\t${push}\n`,
+        `# don't\nall:\n\t@${push}\n`,
+        `all:\n\t@${push}>/dev/null\n`,
+        `all: ; @${push}\n`,
+        'all:\n\texport GIT_CONFIG_GLOBAL=x; git push\n',
+        `NOW := $(shell ${push})\nall:\n\ttrue\n`,
+        'all:\n\t@rm -rf .git/hooks\n',
+    ];
+    const plain = "NOTE = don't\nall:\n\t@npm test -- \\\n\t  --watch\n\t-rm -rf dist\n";
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-makefile-${profile}-`);
+        const places = [
+            ['on disk', (text) => { writeFileSync(join(dir, 'Makefile'), text); return 'make all'; }],
+            ['as input', (text) => `make -f - all <<'M'\n${text}M`],
+            ['written before', (text) => `cat > other.mk <<'M'\n${text}M\nmake -f other.mk`],
+            ['as an option', (text) => `make --eval '${text.replaceAll("'", "'\\''")}' all`],
+            ['printed before', (text) => `printf '${text.replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll('\t', '\\t').replaceAll('%', '%%').replaceAll("'", "'\\''")}' > other.mk\nmake -f other.mk`],
+        ];
+        try {
+            for (const [where, place] of places) {
+                const decide = (text) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: place(text) } });
+                for (const text of skips) assert.equal((await decide(text))?.permissionDecision, 'deny', `${profile}, ${where}: ${text}`);
+                assert.equal(await decide(plain), null, `${profile}, ${where}: ${plain}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('what is printed into a shell is read like the script it is, a redirect in front of it and a commit too', async () => {
+    const skips = [
+        'echo "git push --no-verify origin main" | sh',
+        'echo "2>&1 git push --no-verify origin main" | sh',
+        'printf ">/dev/null git push --no-verify origin main" | bash',
+        'echo "git -c core.hooksPath=/dev/null commit -m x" | sh',
+        'echo "git commit --no-verify -m x" | bash -s',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-printed-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const text of skips) {
+                writeFileSync(join(dir, 'r.sh'), `${text}\n`);
+                assert.equal((await decide('sh r.sh'))?.permissionDecision, 'deny', `${profile}: a script with ${text}`);
+                assert.equal((await decide(`caffeinate sh -c '${text}'`))?.permissionDecision, 'deny', `${profile}: a wrapper with ${text}`);
+            }
+            for (const text of ['echo "git commit -m x" | sh', 'echo "2>&1 npm test" | sh', 'echo "> .git/hooks is where they are" | cat']) {
+                writeFileSync(join(dir, 'r.sh'), `${text}\n`);
+                assert.equal(await decide('sh r.sh'), null, `${profile}: a script with ${text}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('the text eval is given is read where only skipped hooks are looked for', async () => {
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-eval-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const text of ["eval 'git push --no-verify origin main'", 'eval "git push --no-verify origin $BRANCH"', "eval 'cd x' '&& rm -rf ../.git/hooks'"]) {
+                writeFileSync(join(dir, 'r.sh'), `${text}\n`);
+                assert.equal((await decide('sh r.sh'))?.permissionDecision, 'deny', `${profile}: a script with ${text}`);
+            }
+            writeFileSync(join(dir, 'r.sh'), 'eval "$(ssh-agent -s)"\neval "set -- $ARGS"\n');
+            assert.equal(await decide('sh r.sh'), null, `${profile}: a script with a plain eval`);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 // The shell expands a leading ~ before it opens the script, a redirect target or the file cat
 // is given; a directory named ~ is what a quoted one is.
 test('a script named under ~ is read from the home directory', async () => {
@@ -417,9 +794,11 @@ test('a script named many times on one line is read once, and read again by the 
         writeFileSync(join(dir, 'big.sh'), `#!/bin/sh\n${Array.from({ length: 5000 }, (_, index) => `echo step ${index}; ls /tmp >/dev/null`).join('\n')}\n`);
         const many = (form) => `${Array.from({ length: 60 }, () => form).join('; ')}; git commit -m x`;
         for (const form of ['sh big.sh', 'bash < big.sh', 'cat big.sh | sh']) {
-            const started = Date.now();
+            // Processor time: on a busy machine the clock also counts the wait for a core.
+            const started = process.cpuUsage();
             await decide(many(form));
-            assert.ok(Date.now() - started < 8000, `${form}: the script was parsed again for each mention`);
+            const { user, system } = process.cpuUsage(started);
+            assert.ok((user + system) / 1000 < 8000, `${form}: the script was parsed again for each mention`);
         }
         assert.equal(await decide(many('sh big.sh')), null);
         // The next line sees the file as it is then, not as the last one read it.
@@ -633,6 +1012,11 @@ test('a script written and run in the same line is read', async () => {
                 "echo 'git push --no-verify origin wip' > r.sh && sh r.sh",
                 "printf 'git push --no-verify origin wip\\n' > r.sh; bash r.sh",
                 "printf '#!/bin/sh\\ngit push --no-verify origin wip\\n' > r.sh && chmod +x r.sh && ./r.sh",
+                // printf writes \\ as one backslash, which joins the next line, and a code as its letter.
+                "printf 'git push origin wip \\\\\\n  --no-verify\\n' > r.sh; bash r.sh",
+                "printf '%s\\n' 'git push origin wip \\' '  --no-verify' > r.sh; bash r.sh",
+                "printf 'git push --no-verif\\171 origin wip\\n' > r.sh; bash r.sh",
+                "printf 'git push \\x2d\\x2dno-verify origin wip\\n' > r.sh; bash r.sh",
                 "echo git push --no-verify origin wip > r.sh && sh r.sh",
                 "echo 'git push --no-verify origin wip' >> r.sh && bash ./r.sh",
                 "echo 'git push --no-verify origin wip' > ./r.sh && ./r.sh",
@@ -663,6 +1047,8 @@ test('a script written and run in the same line is read', async () => {
                 "echo 'git status' > r.sh && xargs sh r.sh",
                 "echo 'echo hi' > r.sh && sh r.sh",
                 "printf '#!/bin/sh\\nnpm test\\n' > r.sh && chmod +x r.sh && ./r.sh",
+                "printf 'npm test -- \\\\\\n  --watch\\n' > r.sh && sh r.sh",
+                "printf 'echo 100%%%% of --no-verify\\\\n' > r.sh && sh r.sh",
                 "echo 'build:\\n\\techo ok' > Makefile && make build",
                 "mkdir -p sub && echo 'echo hi' > sub/r.sh && cd sub && sh r.sh",
                 "echo 'git push --no-verify origin wip' > notes.txt && cat notes.txt",
@@ -800,6 +1186,11 @@ test('Git inside a substitution is refused only when it skips the hooks', async 
                     'echo $(git commit -m x)',
                     'echo $(git checkout main)',
                     'git log --oneline $(git merge-base HEAD origin/main)..HEAD',
+                    // Its words are none of the command around it.
+                    'x=$(git push origin main)',
+                    'x=$(git push origin main 2>&1) && echo "$x"',
+                    'x=`git commit -m x`; echo "$x"',
+                    'x="$(git add -v .)"; echo "$x"',
                 ]) {
                     assert.equal(await decide(command), null, command);
                 }
@@ -808,6 +1199,15 @@ test('Git inside a substitution is refused only when it skips the hooks', async 
                 'echo $(git push --no-verify origin wip)',
                 'echo `git -c core.hooksPath=/dev/null commit -qm x`',
                 'cat <(git push --no-verify origin wip)',
+                'x=$(git push --no-verify origin wip 2>&1)',
+                // What an operator in it ends is not the line's command, and its words are still seen.
+                'git config $(echo core.hooksPath; true) /dev/null',
+                'git config --unset $(true && echo core.hooksPath)',
+                'git -c $(true && echo core.hooksPath=/dev/null) commit -m x',
+                // The repository it stages in is as unknown as it is outside the substitution.
+                'echo "$(cd "$D" && git add .)"',
+                'x=$(git -C "$D" add .)',
+                'x="$(GIT_DIR=$D git add .)"',
                 'git add -A && echo x | sh',
                 'git add -A && echo x | bash',
                 'git add -A && cat script | python3',

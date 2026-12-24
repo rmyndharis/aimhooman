@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-    chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, mkdtempSync, unlinkSync, writeFileSync,
+    chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -154,12 +154,11 @@ test('a prefix that names the hooks path still stops the commit', async () => {
         ]) {
             const out = await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
             assert.equal(out?.permissionDecision, 'deny', command);
-            // A commit-bearing prefix names the staged snapshot; a pure pipeline
-            // into a shell (cat script.sh | bash) is refused for being opaque.
-            // Both stop the commit; the reason text reflects which shape it was.
+            // A command that writes there is refused for that; a pipeline into a shell
+            // (cat script.sh | bash) and a hooks path in the environment for what they may hide.
             assert.match(
                 out.permissionDecisionReason,
-                /earlier unmodelled command|cannot prove this pipeline is read-only/,
+                /through Git hooks and Git config|earlier unmodelled command|cannot prove this pipeline is read-only/,
                 command,
             );
         }
@@ -369,8 +368,7 @@ test('subcommands that an alias can shadow stay on the unknown path', async () =
     const dir = makeHookRepo('clean', 'aim-hook-external-verbs-');
     try {
         for (const command of [
-            'git lfs pull',
-            'git subtree pull --prefix vendor origin main',
+            'git not-installed pull',
             'git svn rebase',
             'git filter-branch --tree-filter true HEAD',
         ]) {
@@ -381,6 +379,90 @@ test('subcommands that an alias can shadow stay on the unknown path', async () =
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+// An older Git lacks some commands of a newer one, and there an alias of that name runs.
+test('a command that only some versions of Git ship is known where the installed one has it', { skip: process.platform === 'win32' }, () => {
+    const dir = makeHookRepo('clean', 'aim-hook-older-git-');
+    const bin = mkdtempSync(join(tmpdir(), 'aim-hook-older-git-bin-'));
+    try {
+        execFileSync('git', ['config', 'alias.subtree', '!git push --no-verify'], { cwd: dir });
+        const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+        for (const [ships, decision] of [['printf "status\\nsubtree\\n"', 'allow'], ['echo status', 'deny'], ['exit 1', 'deny']]) {
+            writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1" = --list-cmds=main ]; then ${ships}; else exec ${shellQuote(real)} "$@"; fi\n`, { mode: 0o755 });
+            const said = execFileSync(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
+                cwd: dir,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+                input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git subtree split --prefix=src' } }),
+            });
+            assert.equal(said ? JSON.parse(said).permissionDecision : 'allow', decision, ships);
+        }
+    } finally {
+        rmSync(bin, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// Each look starts git, and a line can hold the same command hundreds of times.
+test('an alias is looked up once for a line', { skip: process.platform === 'win32' }, () => {
+    const dir = makeHookRepo('clean', 'aim-hook-alias-once-');
+    const bin = mkdtempSync(join(tmpdir(), 'aim-hook-alias-once-bin-'));
+    const log = join(bin, 'log');
+    try {
+        const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+        writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> ${shellQuote(log)}\nexec ${shellQuote(real)} "$@"\n`, { mode: 0o755 });
+        for (const command of ['git nope', 'caffeinate git nope', 'echo "$(git nope)"']) {
+            writeFileSync(log, '');
+            execFileSync(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
+                cwd: dir,
+                env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+                input: JSON.stringify({ tool_name: 'Bash', tool_input: { command: Array(5).fill(command).join('; ') } }),
+            });
+            assert.equal(readFileSync(log, 'utf8').match(/alias\.nope/g)?.length, 1, command);
+        }
+    } finally {
+        rmSync(bin, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// Git runs the program git-<name> from PATH before it looks for an alias of that name, so
+// an extension such as git lfs is that program, which is a program like any other.
+test('an installed extension of Git is judged as the program it is', { skip: process.platform === 'win32' }, async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'aim-hook-extension-'));
+    writeFileSync(join(bin, 'git-tool'), '#!/bin/sh\necho "the program: $*"\n', { mode: 0o755 });
+    // Git puts its own programs on the PATH of what it starts, and an agent can be one of those.
+    writeFileSync(join(bin, 'git-send-pack'), '#!/bin/sh\n', { mode: 0o755 });
+    const path = process.env.PATH;
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-extension-${profile}-`);
+        try {
+            execFileSync('git', ['config', 'alias.tool', '!echo the alias'], { cwd: dir });
+            execFileSync('git', ['config', 'alias.t', 'tool pull'], { cwd: dir });
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            const commands = ['git tool pull', 'git t', 'git add README.md && git tool status'];
+            for (const command of commands) assert.notEqual(await decide(command), null, `${profile}: ${command}`);
+
+            process.env.PATH = `${bin}:${path}`;
+            assert.equal(gitValue(dir, 'tool', 'pull'), 'the program: pull');
+            assert.equal(gitValue(dir, 't'), 'the program: pull');
+            for (const command of commands) assert.equal(await decide(command), null, `${profile}: ${command}`);
+            for (const command of [
+                'git send-pack origin main',
+                'git other pull',
+                'git -c core.hooksPath=/dev/null tool pull',
+                `GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git tool pull`,
+                'git tool pull && git push origin main',
+            ]) {
+                assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+        } finally {
+            process.env.PATH = path;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+    rmSync(bin, { recursive: true, force: true });
 });
 
 // What makes the safe list safe for these verbs is that Git resolves a builtin
@@ -659,7 +741,7 @@ test('strict PreToolUse blocks explicit editors before they can remove the messa
             spawnSync('git', ['-c', `core.editor=${editor}`, 'commit'], { cwd: dir, encoding: 'utf8' });
         }
         assert.equal(decision?.permissionDecision, 'deny');
-        assert.match(decision.permissionDecisionReason, /forbids bypassing/);
+        assert.match(decision.permissionDecisionReason, /message-editor\.sh run: it removes or redirects the managed Git hooks/);
         assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim(), before);
         assert.equal(existsSync(commitMessageHook), true);
 
@@ -1001,6 +1083,9 @@ test('literal indirection into a strict target is denied from a clean repository
         const target = shellQuote(strict);
         for (const command of [
             `(cd ${target}; printf '%s\\n' 'git commit --no-verify -m unsafe' | sh)`,
+            `(cd ${target} && git commit --no-verify -m unsafe)`,
+            `cd ${target} && git commit --no-verify -m unsafe | cat`,
+            `cd ${target}; git commit --no-verify -m unsafe`,
             `D=${target}; eval 'git -C "$D" commit --no-verify -m unsafe'`,
             `CMD="git -C ${target} commit --no-verify -m unsafe"; eval "$CMD"`,
             `CMD="git -C ${target} commit --no-verify -m unsafe"; sh -c "$CMD"`,
@@ -1018,7 +1103,7 @@ test('literal indirection into a strict target is denied from a clean repository
             assert.equal(decision?.permissionDecision, 'deny', command);
             assert.match(
                 decision.permissionDecisionReason,
-                /strict Git commit|dynamic execution|environment assignments|shell expansion|policy hooks/,
+                /strict Git commit|dynamic execution|environment assignments|shell expansion|policy hooks|runs code the guard does not read/,
                 command,
             );
             assert.equal(
@@ -1299,24 +1384,24 @@ test('clean denies a staged secret-category file when an earlier command may dis
         execFileSync('git', ['config', 'alias.unsafe-commit', '!git commit --no-verify -m leak'], { cwd: dir });
         stageLocalSecretContent(dir);
         const before = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
-        for (const command of [
-            'git config core.hooksPath empty-hooks && git commit -m leak',
-            'git disable-hooks && git commit -m leak',
+        for (const [command, reason] of [
+            ['git config core.hooksPath empty-hooks && git commit -m leak', /through Git hooks and Git config/],
+            ['git disable-hooks && git commit -m leak', /through Git hooks and Git config/],
+            ['npm test && git commit -m leak', /earlier command may have changed.*local\.blocked-secret/],
         ]) {
             const out = await invokePreToolUse(dir, {
                 tool_name: 'Bash',
                 tool_input: { command },
             });
-            assert.equal(out.permissionDecision, 'deny', command);
-            assert.match(out.permissionDecisionReason, /earlier command may have changed/, command);
-            assert.match(out.permissionDecisionReason, /local\.blocked-secret/, command);
+            assert.equal(out?.permissionDecision, 'deny', command);
+            assert.match(out.permissionDecisionReason, reason, command);
         }
         const shellAlias = await invokePreToolUse(dir, {
             tool_name: 'Bash',
             tool_input: { command: 'git shell-disable-hooks && git commit -m leak' },
         });
         assert.equal(shellAlias.permissionDecision, 'deny');
-        assert.match(shellAlias.permissionDecisionReason, /cannot (?:prove|verify).*reference/);
+        assert.match(shellAlias.permissionDecisionReason, /through Git hooks and Git config/);
         const shellCommit = await invokePreToolUse(dir, {
             tool_name: 'Bash',
             tool_input: { command: 'git unsafe-commit' },
@@ -1484,13 +1569,16 @@ test('a push that skips pre-push is refused on every profile', async () => {
             }
             // -n is --dry-run for push, not --no-verify.
             assert.equal(await decide('git push -n origin main'), null, profile);
-            assert.equal(await decide('git push origin main'), null, profile);
+            const pushes = ['git push origin main', 'git subtree push --prefix=dist origin pages'];
+            for (const command of pushes) assert.equal(await decide(command), null, `${profile}: ${command}`);
 
             // pre-push is the only check a push gets, so it has to be there.
             rmSync(join(dir, '.git', 'hooks', 'pre-push'));
-            const missing = await decide('git push origin main');
-            assert.equal(missing?.permissionDecision, 'deny', profile);
-            assert.match(missing.permissionDecisionReason, /pre-push/, profile);
+            for (const command of pushes) {
+                const missing = await decide(command);
+                assert.equal(missing?.permissionDecision, 'deny', `${profile}: ${command}`);
+                assert.match(missing.permissionDecisionReason, /pre-push/, `${profile}: ${command}`);
+            }
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -1545,16 +1633,115 @@ test('clean denies a commit that removes the managed guards, in every override f
             'git --config-env=core.hooksPath=EVIL commit -m x',
             'git --config-env include.path=EVIL commit -m x',
             'git --config-env=include.path=EVIL commit -m x',
+            // A nested shell and a function get the variables that stand in front of them.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null sh -c 'git commit -m x'",
+            "GIT_CONFIG_GLOBAL=/tmp/evil.cfg sh -c 'git commit -m x'",
+            "export GIT_CONFIG_GLOBAL=/tmp/evil.cfg; bash -c 'git commit -m x'",
+            'f() { git commit -m x; }; GIT_CONFIG_GLOBAL=/tmp/evil.cfg f',
+            'function f { git commit -m x; }; GIT_CONFIG_GLOBAL=/tmp/evil.cfg f',
+            'f() ( git commit -m x ); GIT_CONFIG_GLOBAL=/tmp/evil.cfg f',
+            'f() { git commit -m x; }; GIT_INDEX_FILE=/tmp/index f',
+            'f() { git push origin main; }; GIT_DIR=/tmp/other f',
         ];
         for (const command of commands) {
             const out = await invokePreToolUse(dir, {
                 tool_name: 'Bash',
                 tool_input: { command },
             });
-            assert.equal(out.permissionDecision, 'deny', `allowed a guardless commit: ${command}`);
+            assert.equal(out?.permissionDecision, 'deny', `allowed a guardless commit: ${command}`);
         }
     } finally {
         rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The same setting handed to a program: the Git it runs has no hooks at all, and an
+// exported one stays for the next command of a shell the host keeps open.
+test('a hooks path set through the environment is refused whatever runs with it', async () => {
+    const count = (key, value) => `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=${key} GIT_CONFIG_VALUE_0=${value}`;
+    for (const profile of ['clean', 'strict', 'compliance']) {
+        const dir = makeHookRepo(profile, `aim-hook-environment-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const command of [
+                `${count('core.hooksPath', '/dev/null')} npm version patch`,
+                `env ${count('core.hookspath', '/dev/null')} make release`,
+                `export ${count('core.hooksPath', '/dev/null')}`,
+                `export ${count('include.path', '/tmp/evil.cfg')}; npm run release`,
+                `declare -x ${count('core.hooksPath', '/dev/null')}; npm run release`,
+                `(export ${count('core.hooksPath', '/dev/null')}; npm run release)`,
+                `GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" npm version patch`,
+                `GIT_CONFIG_PARAMETERS="'user.name'='x' 'core.hooksPath'='/dev/null'" npm version patch`,
+            ]) {
+                assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            for (const command of [
+                `${count('safe.directory', "'*'")} npm test`,
+                `export ${count('url.https://github.com/.insteadOf', 'git@github.com:')}; npm test`,
+                `GIT_CONFIG_PARAMETERS="'user.name=x'" npm test`,
+                'GIT_CONFIG_GLOBAL=/dev/null npm test',
+                'grep -rn GIT_CONFIG_KEY_0=core.hooksPath docs',
+                // An ordinary variable in front of a nested shell or a function changes nothing.
+                ...(profile === 'strict' ? [] : [
+                    "CI=1 sh -c 'git commit -m x'",
+                    'f() { git commit -m x; }; CI=1 f',
+                    'f() { npm test; }; GIT_CONFIG_GLOBAL=/dev/null f',
+                ]),
+            ]) {
+                assert.equal(await decide(command), null, `${profile}: ${command}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('Git that something else runs is judged with the variables set around it', async () => {
+    const away = 'GIT_CONFIG_GLOBAL=/tmp/evil.cfg';
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-around-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const command of [
+                // A wrapper, a pipe into a shell and a shell a variable names.
+                `${away} caffeinate git push`,
+                `export ${away}; caffeinate git push`,
+                `${away} find . -maxdepth 0 -exec git push \\;`,
+                `${away} sh -c 'caffeinate git push'`,
+                `${away} $SHELL -c 'git push'`,
+                `echo 'git push' | ${away} sh; git commit -m x`,
+                // What runs later than it is written, or again, gets what is set after it.
+                `f() { git commit -m x; }\nx=$(${away} f)`,
+                `f() { git commit -m x; }\nexport ${away}\nf`,
+                `(f() {\ngit commit -m x\n}\n${away} f)`,
+                `{ f() { git commit -m x; }; ${away} f; }`,
+                `if true; then f ( ) { { export ${away}; }; git commit -m x; }; f; fi`,
+                `if true; then function f { git commit -m x; }; ${away} f; fi`,
+                `{ function f { command git commit -m x; }\nx=$(${away} f); }`,
+                `trap 'git push' EXIT; export ${away}`,
+                `for i in 1 2; do git commit -m x; export ${away}; done`,
+            ]) {
+                assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+            }
+            for (const command of [
+                `${away} caffeinate npm test`,
+                `${away} find . -maxdepth 0 -exec git status \\;`,
+                'GIT_PAGER=cat caffeinate git push',
+                ...(profile === 'strict' ? [] : [
+                    `git commit -m x; export ${away}; npm test`,
+                    `for i in 1 2; do ${away} npm test; done; git commit -m x`,
+                    `f() { npm test; }; export ${away}; f`,
+                    'f() { git commit -m x; }; GIT_EDITOR=true f',
+                    // What looks like a function in quotes or in an argument defines none.
+                    `python3 -c 'def main(): pass'; ${away} npm test; git commit -m x`,
+                    `grep -rn function src; ${away} npm test; git commit -m x`,
+                ]),
+            ]) {
+                assert.equal(await decide(command), null, `${profile}: ${command}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     }
 });
 
@@ -2019,6 +2206,8 @@ test('output redirects, nested shells, stored pagers and values in a push are no
                 'X=--no-verify git push origin main "$X"',
                 "bash -c 'X=--no-verify; git push origin \"$X\"'",
                 'git push origin {--no-verify,$X} main',
+                'A=--no-ver; git push origin "${A}ify"',
+                'git push origin --no-ver"$X"',
                 '$EDITOR',
             ]) {
                 assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
@@ -2031,8 +2220,20 @@ test('output redirects, nested shells, stored pagers and values in a push are no
                 'git push "$REMOTE" HEAD:"$B"',
                 'git merge "$BRANCH"',
                 'echo x > notes.txt && git commit -m y',
+                // --no-verify-jwt and --no-verbose are other options.
+                'git push origin "$BRANCH" && supabase functions deploy api --no-verify-jwt',
+                'git fetch --no-verbose origin && git push origin "$BRANCH"',
+                'git push origin "$BRANCH" && npx tool --no-version-check',
             ]) {
                 assert.equal((await decide(command))?.permissionDecision ?? null, profile === 'strict' ? 'deny' : null, `${profile}: ${command}`);
+            }
+            // The reason names what strict cannot read, not an option the line does not hold.
+            for (const verb of profile === 'strict' ? ['push', 'merge', 'pull'] : []) {
+                assert.match(
+                    (await decide(`git ${verb} origin "$BRANCH"`)).permissionDecisionReason,
+                    new RegExp(`cannot verify git ${verb} when a word the shell expands could become --no-verify`),
+                    verb,
+                );
             }
         } finally {
             rmSync(dir, { recursive: true, force: true });
