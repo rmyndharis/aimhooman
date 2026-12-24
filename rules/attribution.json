@@ -96,6 +96,61 @@
         ]
     },
     {
+        "id": "attribution.tool-coauthor",
+        "version": 1,
+        "provider": "generic",
+        "category": "ai-attribution",
+        "confidence": "high",
+        "kind": "message",
+        "match": {
+            "content": [
+                "(?i)^\\s*co-authored-by\\s*:[^<>]+<aider@aider\\.chat>.*$",
+                "(?i)^\\s*co-authored-by\\s*:[^<>]+<amp@ampcode\\.com>.*$",
+                "(?i)^\\s*co-authored-by\\s*:[^<>]+<crush@charm\\.land>.*$",
+                "(?i)^\\s*co-authored-by\\s*:[^<>]+<qwen-coder@alibabacloud\\.com>.*$"
+            ]
+        },
+        "actions": {
+            "clean": "block",
+            "strict": "block",
+            "compliance": "allow"
+        },
+        "reason": "Unwanted AI co-author attribution (aider, Amp, Crush, Qwen Code).",
+        "autofix": "remove-whole-line",
+        "remediation": [
+            "remove the Co-authored-by line",
+            "or run: aimhooman fix --message <file>"
+        ]
+    },
+    {
+        "id": "attribution.tool-trailer",
+        "version": 1,
+        "provider": "generic",
+        "category": "ai-attribution",
+        "confidence": "high",
+        "kind": "message",
+        "match": {
+            "content": [
+                "(?i)^\\s*claude-session\\s*:.*$",
+                "(?i)^\\s*amp-thread-id\\s*:.*$",
+                "(?i)^\\s*(?:assisted-by|generated-by|made-with)\\s*:\\s*<?(?:(?:github|openai|google|anthropic)[\\s-]+)?(?:claude|copilot|chatgpt|gpt|codex|cursor|gemini|aider|amp|crush|qwen|opencode|llm)(?=v?[0-9]|[^a-z]|$)(?!.*<[^<>]*@).*$",
+                "(?i)^\\s*(?:assisted-by|generated-by|made-with)\\s*:[^<>]+<(?:noreply@(?:anthropic|openai)\\.com|cursoragent@cursor\\.com|aider@aider\\.chat|amp@ampcode\\.com|crush@charm\\.land|qwen-coder@alibabacloud\\.com|copilot@github\\.com|(?:[0-9]+\\+)?copilot(?:\\[bot\\])?@users\\.noreply\\.github\\.com)>.*$"
+            ]
+        },
+        "actions": {
+            "clean": "block",
+            "strict": "block",
+            "compliance": "allow"
+        },
+        "reason": "Unwanted AI tool trailer in the message.",
+        "autofix": "remove-whole-line",
+        "remediation": [
+            "remove the trailer line",
+            "or run: aimhooman fix --message <file>",
+            "or, for a person, add their email address after the name"
+        ]
+    },
+    {
         "id": "attribution.bot-coauthor",
         "version": 2,
         "provider": "generic",
@@ -119,7 +174,7 @@
     },
     {
         "id": "attribution.generated-with",
-        "version": 5,
+        "version": 6,
         "provider": "generic",
         "category": "ai-attribution",
         "confidence": "high",
@@ -127,7 +182,8 @@
         "match": {
             "content": [
                 "(?i)^\\s*(?:[-*>+]\\s+)*(?:🤖\\s*)?[*_]{0,2}generated\\s+(?:with|by)\\s+(?:claude|(?:github\\s+)?copilot|chatgpt|gpt(?:-[0-9]+(?:\\.[0-9]+)?)?|(?:openai\\s+)?codex|cursor|(?:google\\s+)?gemini)(?:\\s+[A-Za-z0-9.]+){0,3}[.!]?[*_]{0,2}(?:\\s*\\(https?://[^)\\s]*\\))?\\s*(?:🤖\\s*)?$",
-                "(?i)^\\s*(?:[-*>+]\\s+)*(?:🤖\\s*)?[*_]{0,2}generated\\s+with\\s+\\[(?:claude|(?:github\\s+)?copilot|chatgpt|gpt(?:-[0-9]+(?:\\.[0-9]+)?)?|(?:openai\\s+)?codex|cursor|(?:google\\s+)?gemini)(?:\\s+[A-Za-z0-9.]+){0,3}\\]\\([^)]*\\)[*_]{0,2}\\s*(?:🤖\\s*)?$"
+                "(?i)^\\s*(?:[-*>+]\\s+)*(?:🤖\\s*)?[*_]{0,2}generated\\s+with\\s+\\[(?:claude|(?:github\\s+)?copilot|chatgpt|gpt(?:-[0-9]+(?:\\.[0-9]+)?)?|(?:openai\\s+)?codex|cursor|(?:google\\s+)?gemini)(?:\\s+[A-Za-z0-9.]+){0,3}\\]\\([^)]*\\)[*_]{0,2}\\s*(?:🤖\\s*)?$",
+                "(?i)^\\s*(?:💘\\s*)?generated\\s+with\\s+crush\\s*$"
             ]
         },
         "actions": {

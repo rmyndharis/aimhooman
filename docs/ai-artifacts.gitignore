@@ -34,6 +34,9 @@
 **/.codex/sessions/**
 **/.continue/sessions/**
 **/.copilot/**
+**/.crush/crush.db*
+**/.crush/logs/**
+**/.crush/plans/**
 **/.cursor/chats/**
 **/.cursor/logs/**
 **/.cursor/session*

@@ -15,11 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `cmd` or PowerShell line inside `$(...)` that writes `.aimhooman.json` and adds it is refused.
 - A line whose heredoc has no end is refused beside a commit.
 
+### Added
+
+- `attribution.tool-coauthor` removes the co-author lines of aider, Amp, Crush and Qwen Code.
+- `attribution.tool-trailer` removes `Claude-Session` and `Amp-Thread-ID` trailers, and `Assisted-by`, `Generated-by` and `Made-with` lines that start with the name of an AI tool. A person's email address after the name keeps the line, and the `compliance` profile keeps them all.
+- `crush.session-state` keeps the database, logs and plans under `.crush/` out of commits.
+
 ### Changed
 
+- Run `aimhooman init` in each clone after this upgrade: until then a commit with an Amp, Crush or Qwen Code co-author line, or one such as `Assisted-by: LLM`, is refused, not repaired.
 - On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. `strict` still refuses them.
 - A heredoc is read as the text it gives, on every profile: `cat > notes.txt <<'EOF'` is allowed, and code that a shell or an interpreter takes from one is judged like the same code on the line.
 - On `clean` and `compliance`, `< file` is allowed for programs that take text and for a `while read` loop.
+- `attribution.generated-with` covers "Generated with Crush".
+- `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
 
 ### Removed

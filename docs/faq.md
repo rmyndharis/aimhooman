@@ -113,11 +113,22 @@ A submodule is a separate repository with separate state and hooks; run `aimhoom
 inside each submodule that needs local enforcement.
 
 **Which tools does attribution detection cover?** The ones the rule catalog names
-([docs/catalog.md](catalog.md)): `Co-authored-by:` trailers for Claude, Copilot, Codex
-and Cursor, and "generated with" lines (Gemini included), which are blocks, and AI
-service noreply addresses and bot co-authors, which are reviews. A trailer that names a
+([docs/catalog.md](catalog.md)). Blocks are `Co-authored-by:` trailers for Claude,
+Copilot, Codex, Cursor, aider, Amp, Crush and Qwen Code, the lines `Claude-Session:` and
+`Amp-Thread-ID:`, "generated with" lines (Gemini included), and `Assisted-by:`,
+`Generated-by:` and `Made-with:` lines that start with the name of such a tool or with
+`LLM`. AI service noreply addresses and bot co-authors are reviews. A trailer that names a
 tool the catalog does not list is not matched. Add a message rule for it in a local rule
 pack (see [docs/policy.md](policy.md)), or open a pull request to extend the catalog.
+
+An `Assisted-by: Claude Dupont` line reads as the tool's. Write the person's email address
+after the name, as in `Co-authored-by:`, and the line stays. Some projects ask for a line
+about the tool, as the [OpenInfra policy](https://openinfra.org/legal/ai-policy/) does with
+`Assisted-By:` and `Generated-By:`. The `compliance` profile keeps it.
+
+aider commits with `--no-verify` by default, which skips the hook that strips its
+trailer, so the final ref guard stops the commit. Run it with `--git-commit-verify`, or
+with `--no-attribute-co-authored-by` so that it writes no trailer.
 
 **What about secrets?** aimhooman does not scan for secrets since v0.3.0 and never
 did history cleanup. A committed credential is exposed: rotate it, then run a

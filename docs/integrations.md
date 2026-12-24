@@ -73,7 +73,8 @@ absent or says `clean`, and `compliance` only where the committed
 and names the profile the repository uses.
 
 Under `strict`, a pull request that adds or changes an agent instruction file
-(`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`) or
+(`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/`
+and the others the [README](../README.md#what-it-catches) lists) or
 `.aimhooman.json` fails the check, and the action has no step that approves
 it. Under `clean` those changes are notices and the check passes; under
 `compliance` they exit 11 and fail it. aimhooman's own repository accepts them

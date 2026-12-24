@@ -36,8 +36,9 @@ export const MANAGED_HOOKS = Object.freeze(Object.keys(MANAGED));
 // message with no anchor cannot match any attribution rule, so skipping the
 // spawn cannot let attribution through. Pinned by a test that walks
 // rules/attribution.json; a new message rule must carry one of these anchors
-// or the fast path would silently bypass it.
-export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|\\[bot\\]|bot@users';
+// or the fast path would silently bypass it. A letter before amp makes it part of a
+// word such as example, not the tool.
+export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|aider|ampcode|amp-thread|[^a-z]amp|crush|qwen|opencode|llm|\\[bot\\]|bot@users';
 const LEGACY_MANAGED = {
     'pre-commit': 'precommit',
     'commit-msg': 'commitmsg "$1"',
