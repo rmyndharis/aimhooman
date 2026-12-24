@@ -87,6 +87,8 @@ const SOURCED_COMMAND = /(?:^|[\n;&|(])[^\S\n]*(?:eval|source|\.)\s/;
 
 // name () { and function name {, the two ways a shell defines a function. A
 // word before {, as in echo {} > f.json, is an ordinary command.
+// A function's name in front of its body: f() { ls; }, my-f () (ls), function f { ls; }.
+const FUNCTION_NAME = /^\s*(?:function\s+[^\s(){};&|<>"'$`=]+(?:\s*\(\s*\))?|[^\s(){};&|<>"'$`=]+\s*\(\s*\))\s*/;
 const SHELL_FUNCTION = /(?:^|[;&\n])[^\S\n]*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{/;
 
 // A payload the parser cannot read in full: substitution, a subshell, brace
@@ -130,26 +132,15 @@ export function normalizeAnsiCQuotes(command) {
     const text = joinOpenerContinuations(String(command ?? ''));
     if (!text.includes("$'")) return text;
     let out = '';
-    let quote = '';
     for (let i = 0; i < text.length; i += 1) {
         const char = text[i];
-        if (quote) {
-            // A substitution inside double quotes reads its own quotes: it is passed
-            // on whole, and rewritten where it is parsed.
-            const end = quote === '"' ? nestedConstructEnd(text, i, 0, true) : null;
-            if (end !== null) {
-                if (end < 0) return out + text.slice(i);
-                out += text.slice(i, end + 1);
-                i = end;
-                continue;
-            }
-            out += char;
-            if (quote === '"' && char === '\\' && i + 1 < text.length) out += text[++i];
-            else if (char === quote) quote = '';
-            continue;
-        }
-        if (char === '\\' && i + 1 < text.length) {
-            out += char + text[++i];
+        // A substitution inside double quotes is passed on whole, and rewritten where it
+        // is parsed.
+        const quoted = quotedEnd(text, i);
+        if (quoted !== null) {
+            if (quoted < 0) return out + text.slice(i);
+            out += text.slice(i, quoted + 1);
+            i = quoted;
             continue;
         }
         // A comment holds quotes that open nothing; it is cut later, with the rest.
@@ -185,15 +176,51 @@ export function normalizeAnsiCQuotes(command) {
                 continue;
             }
         }
-        if (char === "'" || char === '"') quote = char;
         out += char;
     }
     return out;
 }
 
+// How quotes read each character of a text: BARE outside them, SINGLE or DOUBLE for a quote
+// mark and what is between two of them, ESCAPED for a backslash and the character after it.
+// A substitution inside "..." is text here. Every splitter below reads quotes through this.
+const BARE = 0;
+const SINGLE = 1;
+const DOUBLE = 2;
+const ESCAPED = 3;
+
+function quoting(text, escape = true) {
+    const marks = new Uint8Array(text.length);
+    let quote = BARE;
+    for (let i = 0; i < text.length; i += 1) {
+        const char = text[i];
+        if (escape && char === '\\' && quote !== SINGLE) {
+            marks[i] = ESCAPED;
+            i += 1;
+            if (i < text.length) marks[i] = ESCAPED;
+            continue;
+        }
+        const mark = char === "'" ? SINGLE : char === '"' ? DOUBLE : BARE;
+        marks[i] = quote || mark;
+        if (!quote) quote = mark;
+        else if (mark === quote) quote = BARE;
+    }
+    return marks;
+}
+
+// Whether "..." holds a substitution that starts at text[at], whose marks are given.
+function substitutesInQuotes(text, at, marks) {
+    return marks[at] === DOUBLE && (text[at] === '`' || (text[at] === '$' && text[at + 1] === '('));
+}
+
+// Whether the | at text[at] belongs to >|, a redirect that overrides noclobber.
+function isNoclobber(text, at, marks) {
+    return text[at] === '|' && text[at - 1] === '>' && !marks[at - 1];
+}
+
 // A # that starts a word begins a comment, which the shell ends at the newline,
-// and whatever quotes it holds open nothing. The splitters in this module track
-// quotes on their own, so "# don't hurry" ahead of a command made them read the
+// and whatever quotes it holds open nothing. The splitters in this module know
+// quotes but no comments, so "# don't hurry" ahead of a command made them read the
 // next line as inside a quote and never see the command on it. The comment is
 // cut here, with the shell's quote and escape rules, before anything reads the
 // line. $#, ${#x}, a#b and "x"#y hold a # that is not a comment. Run after the
@@ -201,34 +228,22 @@ export function normalizeAnsiCQuotes(command) {
 export function stripShellComments(text) {
     if (!text.includes('#')) return text;
     let out = '';
-    let quote = '';
     // A construct that never closes costs a read to the end of the text. The reads that fail
     // share a budget, and once it is spent a # is no longer taken for a comment: the rest of
     // the line is read as code, so more is read and never less.
     let budget = 8 * text.length + 256;
     for (let i = 0; i < text.length; i += 1) {
         const char = text[i];
-        if (quote) {
-            // A substitution inside double quotes is a context of its own, with
-            // comments of its own: it is passed on whole, and cut where it is parsed.
-            const end = quote === '"' ? nestedConstructEnd(text, i, 0, true) : null;
-            if (end !== null) {
-                if (end < 0) return out + text.slice(i);
-                out += text.slice(i, end + 1);
-                i = end;
-                continue;
-            }
-            out += char;
-            if (char === '\\' && quote === '"' && i + 1 < text.length) out += text[++i];
-            else if (char === quote) quote = '';
+        // A substitution inside double quotes is a context of its own, with
+        // comments of its own: it is passed on whole, and cut where it is parsed.
+        const quoted = quotedEnd(text, i);
+        if (quoted !== null) {
+            if (quoted < 0) return out + text.slice(i);
+            out += text.slice(i, quoted + 1);
+            i = quoted;
             continue;
         }
-        if (char === '\\' && i + 1 < text.length) {
-            out += char + text[++i];
-            continue;
-        }
-        if (char === "'" || char === '"') quote = char;
-        else if ((char === '$' && (text[i + 1] === '{' || (text[i + 1] === '(' && text[i + 2] === '(')))
+        if ((char === '$' && (text[i + 1] === '{' || (text[i + 1] === '(' && text[i + 2] === '(')))
             || (char === '(' && text[i + 1] === '(' && (i === 0 || /[\s;&|(){]/.test(text[i - 1])))) {
             // ${x:- #}, ${(#)x} and an arithmetic body such as $((##A)) hold a # that is
             // not a comment (zsh reads ##A as a character code): what follows is code.
@@ -307,11 +322,19 @@ export function configuredGitRisk(listing, cwd) {
     return null;
 }
 
+// The line as every check reads it: $'...' decoded, and a heredoc in the place of a word.
+export function normalizeShellLine(command) {
+    return normalizeAnsiCQuotes(inlineHeredocs(joinOpenerContinuations(String(command ?? ''))));
+}
+
+// That line without its comments, and with $((1 + 2)) as the number it is.
+function readableLine(command, posix) {
+    const normalized = normalizeShellLine(command);
+    return posix ? maskPlainArithmetic(stripShellComments(normalized)) : normalized;
+}
+
 function parseGitLine(command, initialCwd, posix = true) {
-    const normalized = normalizeAnsiCQuotes(command);
-    const cmd = posix
-        ? maskPlainArithmetic(calledFunctionBody(stripShellComments(normalized)))
-        : calledFunctionBody(normalized);
+    const cmd = calledFunctionBody(readableLine(command, posix));
     let commit = false;
     let noVerify = false;
     let bypassHooks = false;
@@ -346,7 +369,7 @@ function parseGitLine(command, initialCwd, posix = true) {
     // own below, and must not change where the line around it splits or what is
     // inside a quote.
     const unitCmd = maskHazardousSubstitutions(cmd, substitutions);
-    const substitutionRuns = substitutions.map(({ inner }) => (inner === null ? null : parseGit(dropDataHeredocs(inner), initialCwd)));
+    const substitutionRuns = substitutions.map(({ inner }) => (inner === null ? null : parseGit(inner, initialCwd)));
     // A substitution that was read, runs nothing that moves a ref or touches the
     // hooks, and feeds a program that takes data, as gh pr create --body "$(cat
     // file)" or kill $(pgrep node), only supplies text. It is set aside, like a
@@ -358,46 +381,36 @@ function parseGitLine(command, initialCwd, posix = true) {
     // hides nothing. The line stays uncertain for the checks around a commit, but
     // only the rest of what makes it uncertain can make it opaque. A redirect
     // that lands on the hooks or the index is caught at the return below.
-    const redirectOnly = uncertainShell && !hasUnquotedPipe(unitCmd) && !hasUncertainShellSyntax(unitCmd, { payload: true });
-    let opaqueShell = uncertainShell && !redirectOnly;
+    const uncertain = hasUncertainShellSyntax(looseCmd) || substitutions.length > settled.size;
+    const redirectOnly = uncertain && !hasUnquotedPipe(looseCmd) && !hasUncertainShellSyntax(looseCmd, { payload: true });
     // What can run a command this parser never reads: a pipe into a program that
-    // is not a text filter or tee, a script fed to one, a background job, eval. A
-    // substitution it did read is not one, so a line that only holds git add
-    // $(git ls-files -m), or pipes npm test into tail or tee, is not opaque; nor
-    // is a group or a loop, whose commands are read one by one.
-    let opaqueSink = opaqueShell && hasUncertainShellSyntax(blankGroups(maskSubstitutions(cmd, substitutions)), {
+    // is not a text filter or tee, a script fed to one, eval. A substitution it did
+    // read is not one, so a line that only holds git add $(git ls-files -m), or pipes
+    // npm test into tail or tee, is not opaque; nor is a group or a loop, whose commands
+    // are read one by one. A background job or a file handed over with < hides nothing
+    // either, but a commit beside a job may take what the job is still writing.
+    const feedsCode = (onlyCode) => hasUncertainShellSyntax(blankGroups(maskSubstitutions(looseCmd, substitutionSpans(looseCmd, posix))), {
         payload: true,
         safePipes: PIPE_SINKS_THAT_ONLY_STORE,
         controlFlow: false,
         programFilters: true,
+        onlyCode,
     });
-    // The same three, for the line with the settled substitutions set aside. What
-    // the units go on to find marks both.
-    const loose = { uncertain: uncertainShell, redirectOnly, opaque: opaqueShell, sink: opaqueSink };
-    if (settled.size) {
-        loose.uncertain = hasUncertainShellSyntax(looseCmd) || substitutions.length > settled.size;
-        loose.redirectOnly = loose.uncertain && !hasUnquotedPipe(looseCmd) && !hasUncertainShellSyntax(looseCmd, { payload: true });
-        loose.opaque = loose.uncertain && !loose.redirectOnly;
-        loose.sink = loose.opaque && hasUncertainShellSyntax(blankGroups(maskSubstitutions(looseCmd, substitutionSpans(looseCmd, posix))), {
-            payload: true,
-            safePipes: PIPE_SINKS_THAT_ONLY_STORE,
-            controlFlow: false,
-            programFilters: true,
-        });
-    }
+    const loose = { uncertain, redirectOnly, opaque: uncertain && !redirectOnly, sink: false, code: false };
+    loose.sink = loose.opaque && feedsCode(false);
+    loose.code = loose.sink && feedsCode(true);
     // Uncertain, and opaque to the checks that ask for any command at all, but
     // not a place for code to hide: a loop, a group or an env flag whose
     // commands are read like the rest.
     const markRead = () => {
         uncertainShell = true;
-        opaqueShell = true;
         loose.uncertain = true;
         loose.opaque = true;
     };
     const markUncertain = () => {
         markRead();
-        opaqueSink = true;
         loose.sink = true;
+        loose.code = true;
     };
     let unreadable = payloadUnreadable(cmd);
     let setNames;
@@ -406,6 +419,7 @@ function parseGitLine(command, initialCwd, posix = true) {
     // Whether a unit reads its own input as code (a bare sh, python -), for the
     // >( ) that holds one; and the text echo and printf units write to files.
     let stdinCode = false;
+    let namesGitDirectory = substitutionRuns.some((run, index) => !settled.has(index) && run?.namesGitDirectory);
     const writtenFiles = writtenInLine;
     let echoedBefore = null;
     let filesBefore = null;
@@ -456,6 +470,8 @@ function parseGitLine(command, initialCwd, posix = true) {
         expandedCwd: false,
     };
     let subshellDepth = 0;
+    const startsIn = directoryScopes(initialCwd);
+    let closesGroup = false;
     let substitutionOpen = false;
     let previousOperator = null;
     const definesShellFunction = SHELL_FUNCTION.test(cmd);
@@ -499,6 +515,7 @@ function parseGitLine(command, initialCwd, posix = true) {
             continue;
         }
         const ran = substitutionRuns[index];
+        loose.code ||= !settled.has(index) && (!movesNothing(ran) || (ran.opaqueCommitHiding && !ran.shapeOnly));
         nestedMutations.push(
             ...ran.commands.filter((candidate) => (
                 !runsBeyondTheLine(candidate)
@@ -511,10 +528,6 @@ function parseGitLine(command, initialCwd, posix = true) {
         // tee >(sh) writes text into a shell: the substitution that was read is
         // the program that runs it.
         if (kind === 'process' && ran.stdinCode) markUncertain();
-    }
-    if (posix && heredocBodyLeaksQuote(unitCmd)) {
-        markUncertain();
-        commands.push(unreadableCommand(initialCwd));
     }
     const inspectUnitRedirects = (text, cwd) => {
         const targets = redirectTargets(text, Infinity, { escape: posix });
@@ -556,11 +569,16 @@ function parseGitLine(command, initialCwd, posix = true) {
         }
         return { targets, pushedHooks, pushedState };
     };
-    for (const unit of shellUnits(unitCmd, { escape: posix })) {
+    const units = commandUnits(unitCmd, posix);
+    for (const unit of units) {
         const precedingOperator = previousOperator;
         previousOperator = unit.operator;
+        dirState.cwd = startsIn(unit, dirState.cwd);
+        // Where a group or a loop that ran as a job began is not kept.
+        if (precedingOperator === '&' && closesGroup && changedDirectory) markUncertain();
+        closesGroup = /^\s*(?:\}|(?:done|fi|esac)(?![\w-]))/.test(unit.text);
         const subshellState = shellSubshellState(unit.text);
-        const unitInSubshell = subshellDepth > 0 || subshellState.opensSubshell;
+        const unitInSubshell = subshellDepth > 0 || subshellState.opens > 0;
         const directoryExecutionUncertain = unitInSubshell
             || uncertainShell
             || precedingOperator === '&&'
@@ -570,10 +588,14 @@ function parseGitLine(command, initialCwd, posix = true) {
         // own separators: the unit that ends it carries the closing backtick.
         const endsSubstitution = substitutionOpen && subshellState.ticks % 2 === 1;
         if (subshellState.ticks % 2 === 1) substitutionOpen = !substitutionOpen;
-        const outer = unwrapShellControl(shellWords(withoutRedirections(unit.text.trim(), posix), Infinity, { escape: posix }));
-        const control = unwrapShellControl(posix ? groupedWords(outer.tokens, unit.text, endsSubstitution) : stripCommandGrouping(outer.tokens));
-        const words = control.tokens;
-        if (outer.uncertain || control.uncertain) markRead();
+        const control = commandWords(shellWords(withoutRedirections(unit.text.trim(), posix), Infinity, { escape: posix }), unit.text, { posix, endsSubstitution });
+        const { texts: hereTexts, rest: withoutTexts, at: textsAt } = takeHereStrings(posix ? unit.text : '');
+        // A } on its own runs nothing, but what is fed to it goes to the group it closes.
+        // The < of a command in a substitution is not this command's.
+        const readsFile = unit.text.includes('<')
+            && inputRedirectTargets(maskSubstitutions(unit.text, substitutionSpans(unit.text, posix)), { escape: posix }).some((path) => path !== '/dev/null');
+        const words = !control.tokens.length && (hereTexts.length || readsFile) ? ['}'] : control.tokens;
+        if (control.uncertain) markRead();
         const redirectInfo = inspectUnitRedirects(unit.text, dirState.cwd);
         const unitRedirects = redirectInfo.targets;
         if (updatePersistentEnvironment(words, persistentEnvironmentRisk)) {
@@ -605,14 +627,41 @@ function parseGitLine(command, initialCwd, posix = true) {
                 explicitTargetOption: unwrapped.explicitTargetOption || inner.explicitTargetOption,
             };
         }
-        const toks = dashedGitInvocation(unwrapped.tokens) ?? unwrapped.tokens;
+        let toks = dashedGitInvocation(unwrapped.tokens) ?? unwrapped.tokens;
         if (unwrapped.uncertain) markRead();
+        // The text of a here-string is read where the command line would hold it. What only
+        // prints or stores it runs none of it, and the names in it are no paths of the command.
+        let source = unit.text;
+        let passedOn = null;
+        if (hereTexts.length) {
+            const text = hereTexts.join('\n');
+            if (!toks.length || toks[0] === '}' || SHELL_CONTROL_DECLARATIONS.has(toks[0])) {
+                // } and done feed the whole group: a read in it, or a shell.
+                if (stdinCode) markUncertain();
+                toks = ['read', '-c', text];
+            } else if (shellSubshellState(unit.text.slice(0, textsAt)).delta < 0) {
+                // ( ... ) <<< text feeds the subshell, whichever command in it reads.
+                markUncertain();
+            } else if (isGitExecutable(toks[0]) || takesInputAsData(toks)) {
+                source = withoutTexts;
+                passedOn = text;
+            } else {
+                const fed = wordsWithInput(toks, text);
+                if (fed) toks = fed;
+                else markUncertain();
+            }
+        }
+        // What a < hands over is not on the line to read, so it counts as what a pipe does: fine for
+        // a program that takes data and for a loop that reads it, unless something before took code.
+        if (readsFile && !(toks[0] === 'done' || takesInputAsData(toks))) markUncertain();
+        if (readsFile && stdinCode && (toks[0] === 'done' || subshellState.delta < 0)) markUncertain();
+        namesGitDirectory ||= GIT_DIRECTORY.test(source.replace(SKIPPED_PATHS, ' '));
         const dynamicAimhoomanState = !FILE_READERS.has(shellExecutable(toks[0]))
-            && (/[$`]/.test(unit.text) || dirState.expandedCwd)
+            && (/[$`]/.test(source) || dirState.expandedCwd)
             && (assignedProtectedPath(), assignedState);
         let unitPushedState = redirectInfo.pushedState;
         if (!unitPushedState
-            && (mayChangeAimhoomanState(toks, unit.text, unwrapped.cwd, posix) || dynamicAimhoomanState)) {
+            && (mayChangeAimhoomanState(toks, source, unwrapped.cwd, posix) || dynamicAimhoomanState)) {
             commands.push({ verb: 'aimhooman-state', cwd: unwrapped.cwd });
             unitPushedState = true;
         }
@@ -639,10 +688,10 @@ function parseGitLine(command, initialCwd, posix = true) {
             bypassHooks ||= parsed.bypassHooks || outerEnvironmentRisk.length > 0;
             uncertainShell = true;
             loose.uncertain = true;
-            opaqueShell ||= parsed.opaqueCommitHiding || Boolean(parsed.unreadable);
-            opaqueSink ||= parsed.opaqueSink || Boolean(parsed.unreadable);
             loose.opaque ||= parsed.opaqueCommitHiding || Boolean(parsed.unreadable);
             loose.sink ||= parsed.opaqueSink || Boolean(parsed.unreadable);
+            loose.code ||= Boolean(parsed.opaqueCommitHiding && !parsed.shapeOnly) || Boolean(parsed.unreadable);
+            namesGitDirectory ||= parsed.namesGitDirectory;
             for (const path of parsed.addPaths) addPaths.push(path);
             const inherit = (candidate) => ({
                 ...candidate,
@@ -726,14 +775,14 @@ function parseGitLine(command, initialCwd, posix = true) {
         // A shell or interpreter that takes its code from a file made by a process
         // substitution, bash <(...), or reads it from its own input, runs text this
         // parser cannot see.
-        if (isCodeReader(shellExecutable(toks[0]))
-            && toks.slice(1).some((word) => /^[<>]\(/.test(word))) markUncertain();
+        if (toks.some((word) => /^[<>]\(/.test(word))
+            && toks.some((word) => isCodeReader(shellExecutable(word)))) markUncertain();
         if (readsStdinAsCode(toks)) stdinCode = true;
         // echo 'git push --no-verify' > r.sh writes a script that a later unit may
         // run: the file is not there yet for the guard to read, but its text is here.
         const pipedText = precedingOperator === '|' ? echoedBefore : null;
         const pipedFiles = precedingOperator === '|' ? filesBefore : null;
-        const written = writtenScript(toks, unit.text, unwrapped.cwd, pipedText, posix);
+        const written = writtenScript(toks, source, unwrapped.cwd, passedOn ?? pipedText, posix);
         if (written) {
             for (const path of written.paths) writtenFiles.set(path, `${writtenFiles.get(path) ?? ''}\n${written.text}`);
         }
@@ -748,50 +797,17 @@ function parseGitLine(command, initialCwd, posix = true) {
                 )),
             }, unwrapped.cwd);
         }
-        const fed = stdinScript(toks, unit.text, pipedFiles, posix);
+        const fed = stdinScript(toks, source, pipedFiles, posix);
         if (fed) {
             // The shell opens a < file where it stands, before env -C or the like moves the command.
             const paths = unwrapped.cwd === dirState.cwd ? fed.paths : fed.paths.map((path) => resolveShellPath(dirState.cwd, path));
             commands.push({ verb: 'script', ...fed, paths, cwd: unwrapped.cwd });
         }
-        const hereString = hereStringPayload(toks, unit.text, posix);
-        if (hereString !== null) {
-            const ran = parseGit(hereString, unwrapped.cwd);
-            mergeGitRun({
-                ...ran,
-                unreadable: false,
-                commands: ran.commands.filter((candidate) => (
-                    (skipsGitHooks(candidate) || NOTE_VERBS.has(candidate.verb)) && !candidate.dynamic
-                )),
-            }, unwrapped.cwd);
-        } else if (posix && toks.length && isCodeReader(shellExecutable(toks[0])) && unit.text.includes('<<<')) {
-            const codeHere = hereStringTargets(unit.text, true).join('\n');
-            if (codeHere) {
-                const normalizedCode = codeHere.replace(/\\/g, '/');
-                if (/(?:^|[\s"'=/(`])\.git\/aimhooman\b/i.test(normalizedCode)) {
-                    commands.push({ verb: 'aimhooman-state', cwd: unwrapped.cwd });
-                }
-                if (/(?:^|[\s"'=/(`])\.git\/h(?!ead\b)/i.test(normalizedCode)
-                    || /(?:^|[\s"'=/(`])\.git\/config\b/i.test(normalizedCode)
-                    || /(?:^|[\s"'=/(`])(?:\.gitconfig|\.config\/git\/config|\/etc\/gitconfig)\b/i.test(normalizedCode)) {
-                    prefixRisk = true;
-                    prefixHooksRisk = true;
-                    commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
-                }
-            }
-        }
         const unitExec = shellExecutable(toks[0]);
-        if (unitExec === 'cat' && posix && unit.text.includes('<<<')) {
-            const catHere = hereStringTargets(unit.text, true);
-            echoedBefore = catHere.length ? catHere.join('\n') : null;
-        } else if (pipedText !== null && (unitExec === 'cat' || unitExec === 'tee')) {
-            echoedBefore = pipedText;
-        } else {
-            echoedBefore = printedText(toks);
-        }
+        echoedBefore = printedText(toks) ?? passedOn ?? (unitExec === 'cat' || unitExec === 'tee' ? pipedText : null);
         // The files cat passes on, or what a < hands any program that relays its input
         // (tee x < r.sh), and a tee after it, for a shell the pipe ends in.
-        const relayed = STDIN_RELAYS.has(unitExec) ? inputRedirectTargets(unit.text, { escape: posix }) : [];
+        const relayed = STDIN_RELAYS.has(unitExec) ? inputRedirectTargets(source, { escape: posix }) : [];
         const catFiles = unitExec === 'cat'
             ? [...toks.slice(1).filter((word) => !word.startsWith('-')), ...relayed]
             : relayed;
@@ -806,9 +822,9 @@ function parseGitLine(command, initialCwd, posix = true) {
                 commands.push({ verb: 'script', ...scriptInfo, cwd: scriptCwd });
             }
             if (toks.length && (!READ_ONLY_SHELL_COMMANDS.has(basename(toks[0])) || unitRedirects.length > 0)) {
-                prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, unit.text);
-                prefixHooksRisk ||= prefixTouchesHooks(toks, unit.text, unwrapped.cwd);
-                if (!redirectInfo.pushedHooks && directlyTampersHooks(toks, unit.text, unwrapped.cwd)) {
+                prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, source);
+                prefixHooksRisk ||= prefixTouchesHooks(toks, source, unwrapped.cwd);
+                if (!redirectInfo.pushedHooks && directlyTampersHooks(toks, source, unwrapped.cwd)) {
                     commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
                 }
                 prefixRisk = true;
@@ -878,9 +894,15 @@ function parseGitLine(command, initialCwd, posix = true) {
                 // is no reason to refuse, nor is a loop the wrapper's shell
                 // runs, or grep -l "git push" under find.
                 const args = toks.slice(1);
-                const wholeLine = ['parallel', 'watch'].includes(shellExecutable(g0));
-                const texts = args.filter((word, index) => /\s/.test(word)
-                    && (wholeLine || args[index - 1] === '-c' || args[index - 1] === '--command'));
+                // pnpm in shell mode makes one shell line of all its words, as parallel, trap and watch do.
+                const wholeLine = ['parallel', 'trap', 'watch'].includes(shellExecutable(g0))
+                    || (/^pnp[mx]$/.test(shellExecutable(g0)) && args.some((word) => /^(?:-c$|--(?:config\.)?shell-(?:mode|emulator)\b)/.test(word)));
+                const texts = args.flatMap((word, index) => {
+                    if (!/\s/.test(word)) return [];
+                    if (wholeLine || SHELL_LINE_OPTION.test(args[index - 1] ?? '')) return [word];
+                    const attached = /^(?:-\w*c=?|--(?:call|command)=)/.exec(word);
+                    return attached ? [word.slice(attached[0].length)] : [];
+                });
                 // parallel gives its command the inputs after :::.
                 const rest = shellExecutable(g0) === 'parallel' ? args.filter((word) => !/^::::?\+?$/.test(word)) : args;
                 const at = rest.findIndex((word) => (
@@ -892,7 +914,7 @@ function parseGitLine(command, initialCwd, posix = true) {
                 // The wrapper passes its input on to the shell it runs: caffeinate sh < r.sh.
                 // xargs and parallel read that input themselves.
                 const fedByWrapper = at >= 0 && WRAPPED_SHELLS.has(shellExecutable(rest[at])) && !['parallel', 'xargs'].includes(shellExecutable(g0))
-                    ? stdinScript(rest.slice(at), unit.text, pipedFiles, posix)
+                    ? stdinScript(rest.slice(at), source, pipedFiles, posix)
                     : null;
                 if (fedByWrapper) commands.push({ verb: 'script', ...fedByWrapper, cwd: unwrapped.cwd });
                 // aimhooman among the words is a command of its own, up to the
@@ -908,6 +930,15 @@ function parseGitLine(command, initialCwd, posix = true) {
                     if (admin) commands.push({ verb: 'aimhooman', ...admin, cwd: unwrapped.cwd });
                 });
                 for (const command of wrappedCommands(shellExecutable(g0), args)) texts.push(command.map(quoteShellWord).join(' '));
+                // A word the shell expands can be Git here too: xargs $(which git) push --no-verify.
+                const expands = args.findIndex((word) => /[$`]/.test(word));
+                if (expands >= 0) {
+                    const [, ...after] = wholeCommandWord(args.slice(expands));
+                    const ran = parseGit(['git', ...after].map(quoteShellWord).join(' '), unwrapped.cwd);
+                    mergeGitRun({
+                        commands: ran.commands.filter((candidate) => skipsGitHooks(candidate) && candidate.verb !== 'unknown' && !candidate.dynamic),
+                    }, unwrapped.cwd);
+                }
                 const winPayload = windowsShellPayload(shellExecutable(g0), args);
                 if (winPayload) {
                     const ran = parseGit(winPayload, unwrapped.cwd, { posix: false });
@@ -918,8 +949,7 @@ function parseGitLine(command, initialCwd, posix = true) {
                     }, unwrapped.cwd);
                 }
                 const program = interpreterCode(toks);
-                if (program && (program.shell || SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) || CODE_RUNS_COMMANDS.test(program.code))) {
-                    if (program.shell) texts.push(program.code);
+                if (program && (SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) || CODE_RUNS_COMMANDS.test(program.code))) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
                 }
                 const script = executedScript(toks);
@@ -960,9 +990,9 @@ function parseGitLine(command, initialCwd, posix = true) {
             // to a file: `echo ... >> .git/config` repoints the hooks.
             if ((!READ_ONLY_SHELL_COMMANDS.has(basename(g0)) || unitRedirects.length > 0)
                 && !PASSTHROUGH_PREFIX_EXECUTORS.has(shellExecutable(g0))) {
-                prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, unit.text);
-                prefixHooksRisk ||= prefixTouchesHooks(toks, unit.text, unwrapped.cwd);
-                if (!redirectInfo.pushedHooks && directlyTampersHooks(toks, unit.text, unwrapped.cwd)) {
+                prefixIndexMutationRisk ||= commandMayReplaceIndex(toks, source);
+                prefixHooksRisk ||= prefixTouchesHooks(toks, source, unwrapped.cwd);
+                if (!redirectInfo.pushedHooks && directlyTampersHooks(toks, source, unwrapped.cwd)) {
                     commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
                 }
                 prefixRisk = true;
@@ -1134,6 +1164,10 @@ function parseGitLine(command, initialCwd, posix = true) {
         // receive-pack invocation whose hook path is outside the command we
         // inspected. Treat that explicit indirection like a hook override.
         commandBypass ||= gitCommandMayBypassRefGuard(verb, verbArgs);
+        // The input of git tag -F - is a message. That of another command that moves refs may
+        // tell it which, as update-ref --stdin does.
+        if (passedOn !== null && verb !== 'commit' && (GIT_REF_MUTATION_COMMANDS.has(verb) || verb === 'fast-import')
+            && !/(?:^| )(?:-F ?|--file[ =])-(?: |$)/.test(verbArgs.join(' '))) markUncertain();
         // These commands can change the index before a later commit in the same
         // shell command. The current staged snapshot is therefore not the index
         // the commit will use, even when no literal `git add` appeared.
@@ -1226,7 +1260,7 @@ function parseGitLine(command, initialCwd, posix = true) {
         } else if (verb === 'config') {
             if (gitConfigMayMutate(verbArgs)) {
                 prefixRisk = true;
-                const risk = gitConfigHookRisk(verbArgs, toks, unit.text, cwd, posix);
+                const risk = gitConfigHookRisk(verbArgs, toks, source, cwd, posix);
                 const dynamicHookConfig = verbArgs.some((arg) => /[$`]/.test(arg))
                     && (assignedProtectedPath(), assignedHooks);
                 prefixHooksRisk ||= risk.touches || dynamicHookConfig;
@@ -1289,6 +1323,9 @@ function parseGitLine(command, initialCwd, posix = true) {
                 : ran, cwd);
         }
     }
+    // A function runs where it is called, and was read where it is written.
+    if (changedDirectory && units.some((unit) => unit.inFunction)) loose.code = true;
+    if (posix && loose.opaque && !loose.code) loose.code = opensGroupLater(maskSubstitutions(cmd, substitutions));
     const indirectCommits = [
         ...pipedShellCommitInvocations(unitCmd, initialCwd),
         ...dynamicLiteralCommitInvocations(cmd, initialCwd),
@@ -1342,13 +1379,14 @@ function parseGitLine(command, initialCwd, posix = true) {
         // would not parse. A redirect, a pipe into a text filter, a group, a loop
         // and a substitution that was read are not.
         hiddenCode: loose.sink,
-        // Opaque only because ordinary programs are piped into text filters: no
-        // substitution, group, loop, background job or hidden code. A pipe lends the
-        // programs in it nothing they lack alone, so it is not a reason to refuse
-        // a line that holds no Git command. A line that names the hooks or may
-        // replace the index is not one of those.
-        pipelineOnly: loose.opaque && !loose.sink && !prefixHooksRisk && !prefixIndexMutationRisk
-            && !containsOpaquePipeLexeme(looseCmd) && !hasShellControlWord(looseCmd) && !pipesIntoGitViaXargs(looseCmd),
+        // Opaque only in its shape: programs piped into text filters, a group, a loop, a
+        // background job or a substitution, each of whose commands was read. That lends
+        // them nothing they lack alone, so it is not a reason to refuse a line that holds no
+        // Git command. A loop or a substitution can also hand a path to a command that
+        // does not name it, so beyond a plain pipeline no word may name the .git directory.
+        shapeOnly: loose.opaque && !loose.code && !prefixHooksRisk && !prefixIndexMutationRisk && !pipesIntoGitViaXargs(looseCmd)
+            && (!namesGitDirectory || (!loose.sink && !containsOpaquePipeLexeme(looseCmd) && !hasShellControlWord(looseCmd))),
+        namesGitDirectory,
         opaqueCommitHiding,
         opaqueSink: opaqueCommitHiding && (loose.sink || (loose.redirectOnly && (prefixHooksRisk || prefixIndexMutationRisk))),
         stdinCode,
@@ -1412,6 +1450,8 @@ export function unwrapShellControl(input) {
         } else if (tokens.length > 1 && /^\(?[^()]*\)$/.test(tokens[0])) {
             // A case pattern such as a), *) or x|y) ahead of its command.
             tokens.shift();
+        } else if (tokens[0] === 'time' && /^[({]/.test(tokens[tokens[1] === '-p' ? 2 : 1] ?? '')) {
+            tokens.splice(0, tokens[1] === '-p' ? 2 : 1);
         } else break;
         uncertain = true;
     }
@@ -1439,9 +1479,9 @@ function runsBeyondTheLine(candidate) {
 
 // <<WORD, <<-WORD, <<'WORD' and <<"WORD" at text[at]: the delimiter, whether it
 // was quoted (a quoted delimiter keeps the body from being expanded), and where
-// the operator ends. <<< is a here-string, not a heredoc.
+// the operator ends. <<< is a here-string, not a heredoc. null when the shells read the
+// delimiter in more than one way, as <<$'E'.
 function heredocOperator(text, at) {
-    if (text[at] !== '<' || text[at + 1] !== '<') return null;
     if (text[at + 2] === '<') return { hereString: true, end: at + 3 };
     let i = at + 2;
     const dash = text[i] === '-';
@@ -1449,11 +1489,12 @@ function heredocOperator(text, at) {
     while (text[i] === ' ' || text[i] === '\t') i += 1;
     let delimiter = '';
     let quoted = false;
-    for (; i < text.length && !/[\s;&|<>()]/.test(text[i]); i += 1) {
+    for (; i < text.length && !/[ \t\n;&|<>()]/.test(text[i]); i += 1) {
         const char = text[i];
+        if (char === '`' || (char === '$' && /['"({]/.test(text[i + 1] ?? ''))) return null;
         if (char === "'" || char === '"') {
             const close = text.indexOf(char, i + 1);
-            if (close < 0 || text.slice(i + 1, close).includes('\n')) return null;
+            if (close < 0 || (char === '"' ? /[\n\\$`]/ : /\n/).test(text.slice(i + 1, close))) return null;
             delimiter += text.slice(i + 1, close);
             quoted = true;
             i = close;
@@ -1468,19 +1509,94 @@ function heredocOperator(text, at) {
 }
 
 // Where the body of a heredoc that starts at `from`, just after a newline, ends:
-// the start of the line that is the delimiter, and the index past that line. A
-// body with no such line runs to the end of the text, as the shell reads it.
-function heredocBody(text, from, { delimiter, dash }) {
+// the start of the line that is the delimiter, and the index past that line. null for a
+// body with no such line. Where the body expands, bash and zsh join a line that ends in a
+// backslash to the next before they look for the delimiter; dash does not.
+function heredocBody(text, from, { delimiter, dash, quoted }) {
+    let joined = '';
     for (let line = from; line < text.length;) {
         let end = text.indexOf('\n', line);
         if (end < 0) end = text.length;
-        const content = text.slice(line, end);
-        if ((dash ? content.replace(/^\t+/, '') : content) === delimiter) {
+        const content = dash ? text.slice(line, end).replace(/^\t+/, '') : text.slice(line, end);
+        joined += content;
+        if (content === delimiter || (!quoted && joined === delimiter)) {
             return { end: line, after: Math.min(end + 1, text.length) };
         }
+        joined = content.endsWith('\\') && joined.length <= delimiter.length ? joined.slice(0, -1) : '';
         line = end + 1;
     }
-    return { end: text.length, after: text.length };
+    return null;
+}
+
+// The line with each heredoc as the here-string that says the same: cat <<'E' > f, its body
+// and E become cat <<<'body' > f. A quote or a command in the body then opens and runs nothing,
+// and one reader serves both. A heredoc whose end cannot be told leaves an open $( in its
+// place, which every reader takes for a line it cannot read.
+function inlineHeredocs(text) {
+    if (!text.includes('<<')) return text;
+    const closing = arithmeticReader(text);
+    const pending = [];
+    let out = '';
+    let copied = 0;
+    // a[1<<2]=x and $[1<<2] shift a number: an open [ in the word the << is in.
+    let subscript = false;
+    const unreadable = (at) => `${out}${text.slice(copied, at)}\n$(`;
+    for (let i = 0; i < text.length; i += 1) {
+        const char = text[i];
+        const before = i === 0 ? ' ' : text[i - 1];
+        let end = quotedEnd(text, i) ?? nestedConstructEnd(text, i);
+        if (char === '$' && text[i + 1] === "'") end = closingAnsiC(text, i + 2);
+        else if ((char === '<' || char === '>') && text[i + 1] === '(') end = closingParen(text, i + 2);
+        else if (char === '(' && text[i + 1] === '(' && /[\s;&|(){]/.test(before)) end = Math.max(closing(i + 2), i);
+        else if (char === '#' && /[\s;&|()<>]/.test(before)) end = (text.indexOf('\n', i) + 1 || text.length + 1) - 2;
+        // Past an opener that is never closed, no heredoc can be told from text.
+        if (end !== null && end < i) return pending.length || text.includes('<<', i) ? unreadable(i) : out + text.slice(copied);
+        if (end !== null) {
+            i = end;
+        } else if (char === '<' && text[i + 1] === '<') {
+            const operator = heredocOperator(text, i);
+            if (!operator || subscript) return unreadable(i);
+            if (!operator.hereString) pending.push({ ...operator, start: i });
+            i = operator.end - 1;
+        } else if (char === '\n' && pending.length) {
+            let at = i + 1;
+            for (const operator of pending.splice(0)) {
+                const body = heredocBody(text, at, operator);
+                const word = body && heredocWord(text.slice(at, body.end), operator);
+                if (!word) return unreadable(operator.start);
+                out += `${text.slice(copied, operator.start)}<<<${word}`;
+                copied = operator.end;
+                at = body.after;
+            }
+            out += text.slice(copied, i + 1);
+            copied = at;
+            i = at - 1;
+        }
+        subscript = char === '[' || (subscript && !/[\]\s]/.test(char));
+    }
+    return pending.length ? unreadable(pending[0].start) : out + text.slice(copied);
+}
+
+// A heredoc's body as one word. Where it expands it reads as text in double quotes does, except
+// that a " is a character of it.
+function heredocWord(body, { quoted, dash }) {
+    const text = (dash ? body.replace(/^\t+/gm, '') : body).replace(/\n$/, '');
+    if (quoted) return `'${text.replaceAll("'", "'\\''")}'`;
+    let out = '';
+    for (let i = 0; i < text.length; i += 1) {
+        const char = text[i];
+        const end = nestedConstructEnd(text, i, 0, true);
+        if (end !== null && end < 0) return null;
+        if (end !== null) {
+            out += text.slice(i, end + 1);
+            i = end;
+        } else if (char === '\\' && /[$`\\\n]/.test(text[i + 1] ?? '')) {
+            out += char + text[++i];
+        } else {
+            out += char === '"' || char === '\\' ? `\\${char}` : char;
+        }
+    }
+    return `"${out}"`;
 }
 
 // How deep substitutions and expansions may nest inside quotes before the text
@@ -1520,6 +1636,15 @@ function nestedConstructEnd(text, at, nesting = 0, inDouble = false) {
     return text[at + 2] === '(' ? closingArithmetic(text, at + 3, nesting + 1) : closingParen(text, at + 2, nesting + 1);
 }
 
+// The index where what a quote mark or a backslash at text[at] opens ends: the mark that
+// closes it, or the character the backslash escapes. -1 when it never closes, null for any
+// other character. What is inside "..." is read with the substitutions in it.
+function quotedEnd(text, at, nesting = 0) {
+    if (text[at] === '\\') return at + 1;
+    if (text[at] === "'") return text.indexOf("'", at + 1);
+    return text[at] === '"' ? closingQuote(text, at + 1, nesting) : null;
+}
+
 // The index of the " that closes a double-quoted string whose text starts at
 // `from`, or -1. "$(echo "it's")" is one string, not a string, a word and an open
 // single quote.
@@ -1548,17 +1673,10 @@ function closingBrace(text, from, inDouble, nesting = 0) {
     if (nesting > MAX_NESTING) return -1;
     for (let i = from; i < text.length; i += 1) {
         const char = text[i];
-        if (char === '\\') {
-            i += 1;
-            continue;
-        }
         if (char === '}') return i;
-        let end = nestedConstructEnd(text, i, nesting, inDouble);
+        if (inDouble && (char === "'" || char === '"')) return -1;
+        let end = quotedEnd(text, i, nesting + 1) ?? nestedConstructEnd(text, i, nesting, inDouble);
         if (char === '$' && text[i + 1] === "'" && !inDouble) end = closingAnsiC(text, i + 2);
-        if (char === "'" || char === '"') {
-            if (inDouble) return -1;
-            end = char === "'" ? text.indexOf("'", i + 1) : closingQuote(text, i + 1, nesting + 1);
-        }
         if (end === null) continue;
         if (end < 0) return -1;
         i = end;
@@ -1569,19 +1687,13 @@ function closingBrace(text, from, inDouble, nesting = 0) {
 // The index of the last ) of a $(( )) or (( )) whose text starts at `from`, just
 // after the two opening parentheses, or -1. Arithmetic holds no heredoc (1 << 2 is
 // a shift), and a line break in it is given up on: it may be two subshells.
-function closingArithmetic(text, from, nesting = 0) {
+function closingArithmetic(text, from, nesting = 0, depth = 2) {
     if (nesting > MAX_NESTING) return -1;
-    let depth = 2;
     for (let i = from; i < text.length; i += 1) {
         const char = text[i];
-        if (char === '\\') {
-            i += 1;
-            continue;
-        }
         if (char === '\n') return -1;
-        let end = nestedConstructEnd(text, i, nesting, false);
+        let end = quotedEnd(text, i, nesting + 1) ?? nestedConstructEnd(text, i, nesting, false);
         if (char === '$' && text[i + 1] === "'") end = closingAnsiC(text, i + 2);
-        if (char === "'" || char === '"') end = char === "'" ? text.indexOf("'", i + 1) : closingQuote(text, i + 1, nesting + 1);
         if (end === null) {
             if (char === '(') depth += 1;
             else if (char === ')') {
@@ -1600,11 +1712,11 @@ function closingArithmetic(text, from, nesting = 0) {
 // end of the text from each of them without finding a close, so the reads that fail share a
 // budget, and past it an opener counts as one that never closes: the text is read as it
 // stands, with more of it taken for code and less for arithmetic.
-function arithmeticReader(text) {
+function arithmeticReader(text, closing = closingArithmetic) {
     let budget = 8 * text.length + 256;
     return (from) => {
         if (budget <= 0) return -1;
-        const end = closingArithmetic(text, from);
+        const end = closing(text, from);
         if (end < 0) budget -= text.length - from;
         return end;
     };
@@ -1660,8 +1772,10 @@ function isPlainArithmetic(body) {
 // read from (git -C g$((0)) is not the directory g000000). A single-quoted one is
 // text and is left alone.
 function maskPlainArithmetic(text) {
-    if (!text.includes('$((')) return text;
+    if (!text.includes('((')) return text;
+    let doubled = MAX_NESTING;
     const closing = arithmeticReader(text);
+    const closingCommand = arithmeticReader(text, closingParen);
     let masked = '';
     let copied = 0;
     let quote = null;
@@ -1676,12 +1790,31 @@ function maskPlainArithmetic(text) {
         } else if (char === "'") {
             if (quote === null) quote = "'";
         } else if (char === '$' && text[i + 1] === '(' && text[i + 2] === '(') {
-            // $((1>2) ) is a subshell: its first ) is not followed by the second, so it stays in the body.
             const end = closing(i + 3);
-            if (end > 0 && isPlainArithmetic(text.slice(i + 3, end - 1))) {
+            const inner = end > 0 ? closingArithmetic(text, i + 3, 0, 1) : closingCommand(i + 3);
+            if (end > 0 && inner === end - 1 && isPlainArithmetic(text.slice(i + 3, inner))) {
                 masked += `${text.slice(copied, i)}$AIMHNUM`;
                 copied = end + 1;
                 i = end;
+            } else if (inner > 0 && text[inner + 1] !== ')' && closingCommand(i + 2) > 0) {
+                // $((ls) 2>&1): the inner ( ) closes before the end, so it is a subshell in a
+                // substitution. A blank says so to every check after this one.
+                masked += `${text.slice(copied, i)}$( `;
+                copied = i + 2;
+                i += 1;
+            }
+        } else if (char === '(' && text[i + 1] === '(' && quote === null && doubled > 0 && (i === 0 || /[\s;&|(){]/.test(text[i - 1]))) {
+            const end = closing(i + 2);
+            const inner = end > 0 ? closingArithmetic(text, i + 2, 0, 1) : closingCommand(i + 2);
+            if (end > 0 && inner === end - 1) {
+                i = end;
+                continue;
+            }
+            // ((ls); pwd) is a subshell in a subshell too.
+            doubled -= 1;
+            if (inner > 0 && closingCommand(i + 1) > 0) {
+                masked += `${text.slice(copied, i)}( `;
+                copied = i + 1;
             }
         }
     }
@@ -1699,12 +1832,10 @@ function closingParen(text, from, nesting = 0) {
     const pending = [];
     for (let i = from; i < text.length; i += 1) {
         const char = text[i];
-        if (char === '\\') {
-            i += 1;
-        } else if (char === "'" || char === '"') {
-            const close = char === "'" ? text.indexOf("'", i + 1) : closingQuote(text, i + 1, nesting + 1);
-            if (close < 0) return -1;
-            i = close;
+        const quoted = quotedEnd(text, i, nesting + 1);
+        if (quoted !== null) {
+            if (quoted < 0) return -1;
+            i = quoted;
         } else if (char === '$' && text[i + 1] === "'") {
             const close = closingAnsiC(text, i + 2);
             if (close < 0) return -1;
@@ -1719,13 +1850,12 @@ function closingParen(text, from, nesting = 0) {
             i = close;
         } else if (char === '<' && text[i + 1] === '<') {
             const operator = heredocOperator(text, i);
-            if (operator) {
-                if (!operator.hereString) pending.push(operator);
-                i = operator.end - 1;
-            }
+            if (!operator) return -1;
+            if (!operator.hereString) pending.push(operator);
+            i = operator.end - 1;
         } else if (char === '\n' && pending.length) {
             let at = i + 1;
-            for (const operator of pending.splice(0)) at = heredocBody(text, at, operator).after;
+            for (const operator of pending.splice(0)) at = heredocBody(text, at, operator)?.after ?? text.length;
             i = at - 1;
         } else if (char === '#' && (i === from || /[\s;&|()<>]/.test(text[i - 1]))) {
             const end = text.indexOf('\n', i);
@@ -1758,11 +1888,10 @@ const ZSH_EVAL_FLAG = /^\([^)]*e[^)]*\)/;
 // The substitutions a line runs, $(...), `...`, <(...) and >(...), outermost
 // only: parsing each finds the ones inside it. A single quote keeps them text, a
 // double quote does not. Each is {start, end, inner} in the text, with inner null
-// when its end cannot be found. The expanded body of a heredoc runs them too.
+// when its end cannot be found.
 // Backticks are substitutions only to a POSIX shell: PowerShell escapes with them.
 function substitutionSpans(text, backticks = true) {
     const spans = [];
-    const pending = [];
     let quote = '';
     let arithmeticEnd = -1;
     const closing = arithmeticReader(text);
@@ -1784,28 +1913,6 @@ function substitutionSpans(text, backticks = true) {
             quote = "'";
             continue;
         }
-        if (char === '<' && text[i + 1] === '<' && !quote) {
-            const operator = heredocOperator(text, i);
-            if (operator) {
-                if (!operator.hereString) pending.push(operator);
-                i = operator.end - 1;
-                continue;
-            }
-        }
-        if (char === '\n' && pending.length && !quote) {
-            let at = i + 1;
-            for (const operator of pending.splice(0)) {
-                const body = heredocBody(text, at, operator);
-                if (!operator.quoted) {
-                    for (const span of substitutionSpans(text.slice(at, body.end), backticks)) {
-                        spans.push({ ...span, start: span.start + at, end: span.end + at });
-                    }
-                }
-                at = body.after;
-            }
-            i = at - 1;
-            continue;
-        }
         if (char === '`' && backticks) {
             let end = i + 1;
             while (end < text.length && text[end] !== '`') end += text[end] === '\\' ? 2 : 1;
@@ -1825,7 +1932,7 @@ function substitutionSpans(text, backticks = true) {
         }
         // Arithmetic is read for the substitutions in it, but 2*(e+1) in it is no
         // glob qualifier.
-        if (!quote && ((char === '$' && text[i + 1] === '(' && text[i + 2] === '(')
+        if (!quote && i > arithmeticEnd && ((char === '$' && text[i + 1] === '(' && text[i + 2] === '(')
             || (char === '(' && text[i + 1] === '(' && (i === 0 || /[\s;&|(){]/.test(text[i - 1]))))) {
             arithmeticEnd = closing(i + (char === '$' ? 3 : 2));
         }
@@ -1838,9 +1945,8 @@ function substitutionSpans(text, backticks = true) {
             break;
         }
         // =( ) at the start of a word is zsh's process substitution into a file.
-        const opens = text[i + 1] === '(' && text[i + 2] !== '('
-            && (char === '$' || (!quote && (char === '<' || char === '>'
-                || (char === '=' && (i === 0 || /[\s;&|(){]/.test(text[i - 1]))))));
+        const opens = text[i + 1] === '(' && (char === '$' ? text[i + 2] !== '('
+            : !quote && (char === '<' || char === '>' || (char === '=' && (i === 0 || /[\s;&|(){]/.test(text[i - 1])))));
         if (!opens) continue;
         // $( ) and backticks hand their output to the line as text; <( ) and >( )
         // hand a file, or a pipe into a program.
@@ -1859,25 +1965,11 @@ function substitutionSpans(text, backticks = true) {
 // The line with the ( ) and { } blanked: the guard reads what a group holds, so
 // the group itself hides nothing.
 function blankGroups(text) {
-    let out = '';
-    let quote = '';
-    for (let i = 0; i < text.length; i += 1) {
-        const char = text[i];
-        if (quote) {
-            out += char;
-            if (char === '\\' && quote === '"' && i + 1 < text.length) out += text[++i];
-            else if (char === quote) quote = '';
-            continue;
-        }
-        if (char === '\\' && i + 1 < text.length) {
-            out += char + text[++i];
-            continue;
-        }
-        if (char === "'" || char === '"') quote = char;
-        // A brace inside a word, as in xargs -I{} or {a,b}, is not a group.
-        out += char === '(' || char === ')' || ((char === '{' || char === '}') && isBraceGroupToken(text, i)) ? ' ' : char;
-    }
-    return out;
+    const marks = quoting(text);
+    // A brace inside a word, as in xargs -I{} or {a,b}, is not a group.
+    return text.replace(/[(){}]/g, (char, i) => (
+        !marks[i] && (char === '(' || char === ')' || isBraceGroupToken(text, i)) ? ' ' : char
+    ));
 }
 
 // The line with each substitution whose text holds a quote, a backslash, a #
@@ -1915,16 +2007,23 @@ function looseLine(text, spans, settled) {
 
 // The units of a line as parseGit cuts them.
 export function lineUnits(command, posix = true) {
-    const normalized = normalizeAnsiCQuotes(command);
-    const text = posix ? stripShellComments(normalized) : normalized;
-    return shellUnits(maskHazardousSubstitutions(text, substitutionSpans(text, posix)), { escape: posix });
+    const text = readableLine(command, posix);
+    return commandUnits(maskHazardousSubstitutions(text, substitutionSpans(text, posix)), posix);
+}
+
+// The units of a line without the name of a function in front of its body, which is read
+// like any other group.
+function commandUnits(text, posix) {
+    return shellUnits(text, { escape: posix }).map((unit) => {
+        const body = unit.text.replace(FUNCTION_NAME, '');
+        return { ...unit, text: body, inFunction: body !== unit.text };
+    });
 }
 
 // The text each substitution of a line runs, outermost only, $( ) and backticks as
 // well as <( ) and >( ): a writer inside one is a command of the line.
 export function substitutionBodies(command, posix = true) {
-    const normalized = normalizeAnsiCQuotes(command);
-    const text = posix ? stripShellComments(normalized) : normalized;
+    const text = readableLine(command, posix);
     return substitutionSpans(text, posix)
         .filter((span) => span.inner !== null)
         .map((span) => span.inner);
@@ -1947,7 +2046,11 @@ function maskSubstitutions(text, spans, word = 'X') {
 // read-only Git command or a note the guard follows up, and no touch of the
 // hooks.
 function readsOnly(run) {
-    return !run.opaqueCommitHiding && !run.prefixHooksRisk
+    return !run.opaqueCommitHiding && movesNothing(run);
+}
+
+function movesNothing(run) {
+    return !run.prefixHooksRisk
         && run.commands.every((candidate) => NOTE_VERBS.has(candidate.verb)
             || (candidate.verb !== 'unknown' && gitReadOnlyRefCommand(candidate.verb, candidate.args || [])));
 }
@@ -1955,7 +2058,7 @@ function readsOnly(run) {
 // Whether a unit hands its words to a program that takes them as data, and
 // writes no file of its own: a redirect can name a path the substitution builds.
 function feedsData(unitText) {
-    const words = unwrapShellControl(stripCommandGrouping(unwrapShellControl(shellWords(unitText.trim())).tokens)).tokens;
+    const words = commandWords(shellWords(unitText.trim()), unitText, { posix: false }).tokens;
     // An assignment in front is an environment the program may act on (LESSOPEN,
     // PAGER), not an argument.
     const program = words[0];
@@ -1990,154 +2093,6 @@ function settledSubstitutions(cmd, spans, runs) {
     return settled;
 }
 
-// A heredoc body is data to the command that reads it, not a command line:
-// $(cat <<'EOF' ... EOF) is how a commit or a pull request message is written,
-// and a line of it such as "Never run git push --no-verify" must not read as one.
-// A body is dropped when what reads it only prints it (cat and the filters that
-// pass text on) and nothing else shares its line; any other body stays, as it is
-// for bash <<EOF. An unquoted delimiter still expands the body, so the
-// substitutions in it stay.
-const HEREDOC_DATA_READERS = new Set([
-    'base64', 'cat', 'column', 'cut', 'fmt', 'fold', 'head', 'nl', 'rev', 'sort', 'tac', 'tail',
-    'tr', 'uniq', 'wc',
-]);
-
-function dataReaderLine(line) {
-    const rest = line.replace(/<<-?[^\S\n]*(?:'[^'\n]*'|"[^"\n]*"|\\?[^\s;&|<>()'"]+)/g, ' ')
-        .replace(/'[^']*'|"[^"]*"/g, "''");
-    if (/[;&`$(){}<>]|\|\|/.test(rest)) return false;
-    // cat <<EOF | fold -w 72: the body may pass through a pipe of text filters.
-    const [reader, ...sinks] = rest.split('|').map((segment) => shellExecutable(shellWords(segment.trim())[0] ?? ''));
-    return HEREDOC_DATA_READERS.has(reader) && sinks.every((sink) => SAFE_PIPE_EXECUTABLES.has(sink));
-}
-
-// Whether a heredoc body that stands in the line itself, not inside a
-// substitution, leaves a quote open. The body is not shell text, but the
-// splitters here read it as such, so "echo it's" in it would turn everything
-// after the terminator into one quoted word and the command there would never be
-// seen. The shell reads the same lines as data; this parser cannot, so a body
-// that would leak a quote is refused.
-function heredocBodyLeaksQuote(text) {
-    if (!text.includes('<<')) return false;
-    const pending = [];
-    let quote = '';
-    for (let i = 0; i < text.length; i += 1) {
-        const char = text[i];
-        if (quote) {
-            if (char === '\\' && quote === '"') i += 1;
-            else if (char === quote) quote = '';
-            continue;
-        }
-        if (char === '\\') {
-            i += 1;
-        } else if (char === "'" || char === '"') {
-            quote = char;
-        } else if (char === '<' && text[i + 1] === '<') {
-            const operator = heredocOperator(text, i);
-            if (operator) {
-                if (!operator.hereString) pending.push(operator);
-                i = operator.end - 1;
-            }
-        } else if (char === '\n' && pending.length) {
-            let at = i + 1;
-            for (const operator of pending.splice(0)) {
-                const body = heredocBody(text, at, operator);
-                if (endsInsideQuote(text.slice(at, body.end))) return true;
-                at = body.after;
-            }
-            i = at - 1;
-        } else if ((char === '$' || char === '<' || char === '>') && text[i + 1] === '(' && text[i + 2] !== '(') {
-            // A substitution is parsed on its own, with its heredocs.
-            const close = closingParen(text, i + 2);
-            if (close < 0) return false;
-            i = close;
-        }
-    }
-    return false;
-}
-
-function endsInsideQuote(text) {
-    let quote = '';
-    for (let i = 0; i < text.length; i += 1) {
-        const char = text[i];
-        if (quote) {
-            if (char === '\\' && quote === '"') i += 1;
-            else if (char === quote) quote = '';
-        } else if (char === '\\') {
-            i += 1;
-        } else if (char === "'" || char === '"') {
-            quote = char;
-        }
-    }
-    return quote !== '';
-}
-
-function dropDataHeredocs(text) {
-    if (!text.includes('<<')) return text;
-    let out = '';
-    let copied = 0;
-    let lineStart = 0;
-    let quote = '';
-    const pending = [];
-    for (let i = 0; i < text.length; i += 1) {
-        const char = text[i];
-        if (quote) {
-            // A substitution inside double quotes reads its own quotes.
-            const end = quote === '"' ? nestedConstructEnd(text, i, 0, true) : null;
-            if (end !== null) {
-                if (end < 0) return text;
-                i = end;
-                continue;
-            }
-            if (char === '\\' && quote === '"') i += 1;
-            else if (char === quote) quote = '';
-            continue;
-        }
-        if (char === '\\') {
-            i += 1;
-        } else if (char === "'" || char === '"') {
-            quote = char;
-        } else if (char === '<' && text[i + 1] === '<') {
-            const operator = heredocOperator(text, i);
-            if (operator) {
-                if (!operator.hereString) pending.push({ ...operator, start: i });
-                i = operator.end - 1;
-            }
-        } else if (char === '\n') {
-            if (pending.length) {
-                const data = dataReaderLine(text.slice(lineStart, i));
-                let at = i + 1;
-                // A reader that only prints its body is left alone on its line: the
-                // operator goes with the body and the terminator.
-                if (data) {
-                    for (const operator of pending) {
-                        out += text.slice(copied, operator.start);
-                        copied = operator.end;
-                    }
-                }
-                out += text.slice(copied, at);
-                for (const operator of pending.splice(0)) {
-                    const body = heredocBody(text, at, operator);
-                    if (data) {
-                        if (!operator.quoted) {
-                            for (const span of substitutionSpans(text.slice(at, body.end))) {
-                                if (span.inner !== null) out += `$(${span.inner})\n`;
-                            }
-                        }
-                    } else {
-                        out += text.slice(at, body.after);
-                    }
-                    at = body.after;
-                }
-                copied = at;
-                i = at - 1;
-            }
-            lineStart = i + 1;
-        }
-    }
-    return out + text.slice(copied);
-}
-
 // ( and { group commands without changing what the words inside run, so
 // (git -c core.hooksPath=/dev/null commit) is that commit. The shell splits a
 // parenthesis off a word and this tokenizer does not, so one glued to the first
@@ -2147,7 +2102,7 @@ function dropDataHeredocs(text) {
 // and the ) a unit holds beyond its own, which ends a subshell an earlier unit opened. It
 // is glued to the last word, so the subcommand of aimhooman uninstall) is uninstall) unless
 // it is taken off. So is the backtick that ends a substitution an earlier unit opened.
-export function groupedWords(tokens, text, endsSubstitution = false) {
+function groupedWords(tokens, text, endsSubstitution = false) {
     const words = stripCommandGrouping(tokens, Math.max(0, -shellSubshellState(text).delta));
     const last = words.length - 1;
     if (endsSubstitution && last >= 0 && words[last].endsWith('`') && /[^\\]`\s*$/.test(text)) {
@@ -2155,6 +2110,32 @@ export function groupedWords(tokens, text, endsSubstitution = false) {
         else words[last] = words[last].slice(0, -1);
     }
     return words;
+}
+
+// The words of the command a unit runs, without the keywords and the openers in front of it: both
+// ( if { ls and time (ls) run ls. uncertain says that a keyword was there.
+export function commandWords(input, text, { posix = true, endsSubstitution = false } = {}) {
+    let { tokens, uncertain } = unwrapShellControl(input);
+    tokens = posix ? groupedWords(tokens, text, endsSubstitution) : stripCommandGrouping(tokens);
+    for (let round = 0; round < MAX_NESTING; round += 1) {
+        const control = unwrapShellControl(tokens);
+        if (!control.uncertain) break;
+        uncertain = true;
+        tokens = stripCommandGrouping(control.tokens);
+    }
+    return { tokens, uncertain };
+}
+
+// Whether a group opens in the middle of a command of the line, as in if [[ x ]] { ls } or
+// (f() { ls; }): what is in it was read as arguments. ((n++)) is a number.
+function opensGroupLater(line) {
+    const marks = quoting(line);
+    const bare = line.replace(/[^]/g, (char, i) => (marks[i] ? 'X' : char));
+    return commandUnits(bare, true).some((unit) => {
+        const words = commandWords(shellWords(unit.text), unit.text).tokens;
+        if (words[0]?.startsWith('((') && isPlainArithmetic(words.join(' ').replace(/^\(\(|\)\)$/g, ''))) return false;
+        return words[0] === 'function' || words.some((word) => /^\{$|^\(|(?<!=)\(\)/.test(word));
+    });
 }
 
 function stripCommandGrouping(tokens, closers = 0) {
@@ -2199,6 +2180,33 @@ function stripCommandGrouping(tokens, closers = 0) {
     return words;
 }
 
+// Where each unit of a POSIX line starts, given where the one before it ended. A cd in a ( ) or a
+// job ends with it: outside holds where the line was before each ( still open, listStart where
+// the list began that a & would end.
+export function directoryScopes(start) {
+    const outside = [];
+    let listStart = start;
+    let depth = 0;
+    let operator = null;
+    return (unit, cwd) => {
+        while (outside.length > depth) [cwd, listStart] = outside.pop();
+        if (operator === '&') cwd = listStart;
+        if (!['&&', '||', '|'].includes(operator)) listStart = cwd;
+        operator = unit.operator;
+        const { delta, opens } = shellSubshellState(unit.text);
+        for (let opened = 0; opened < opens; opened += 1) outside.push([cwd, listStart]);
+        depth = Math.max(0, depth + delta);
+        return cwd;
+    };
+}
+
+// Where cd leads. A path longer than any system takes names no directory, and following it
+// would cost more with every cd of the line.
+function directoryAfter(cwd, path) {
+    const next = resolveShellPath(cwd, path);
+    return next?.length > 4096 ? cwd : next;
+}
+
 function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecutionUncertain, unitInSubshell) {
     const directoryTokens = directoryCommandTokens(tokens);
     if (String(directoryTokens[0]).replace(/^[({]+/, '') === 'cd') {
@@ -2213,13 +2221,15 @@ function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecu
         if (unitInSubshell || unwrapped.targetUncertain) {
             state.targetUncertain = true;
             state.pathDialectUncertain ||= shellPathIsAmbiguous(path);
+            // Git run in there is not answered for, but a script is still read.
+            if (unitInSubshell && positionals.length === 1 && path !== '-' && !hasExpansion) state.cwd = directoryAfter(state.cwd, path);
         } else if (positionals.length !== 1
             || (!hasEndOfOptions && path?.startsWith('-'))
             || path === '-'
             || hasExpansion) {
             state.targetUncertain = true;
         } else {
-            state.cwd = resolveShellPath(state.cwd, path);
+            state.cwd = directoryAfter(state.cwd, path);
             state.expandedCwd = false;
             state.targetUncertain ||= directoryExecutionUncertain
                 || directoryEnvironmentRisk
@@ -2362,7 +2372,7 @@ const FIND_PATTERN_OPTIONS = new Set([
     '-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex',
 ]);
 const PATTERN_LONG_OPTIONS = new Set([
-    '--exclude', '--exclude-dir', '--exclude-from', '--include', '--ignore',
+    '--exclude', '--exclude-dir', '--exclude-from', '--include', '--ignore', '--ignore-pattern',
 ]);
 const PATH_DESTROYERS = new Set([
     'mv', 'rm', 'rmdir', 'shred', 'unlink',
@@ -2892,23 +2902,9 @@ function scanShellWordAt(text, start, escape = true) {
 // a here-string, <(...) and <&N name none.
 function inputRedirectTargets(text, { escape = true } = {}) {
     const targets = [];
-    let quote = '';
+    const marks = quoting(text, escape);
     for (let i = 0; i < text.length; i += 1) {
-        const char = text[i];
-        if (quote) {
-            if (char === quote) quote = '';
-            else if (escape && char === '\\' && quote === '"') i += 1;
-            continue;
-        }
-        if (escape && char === '\\') {
-            i += 1;
-            continue;
-        }
-        if (char === "'" || char === '"') {
-            quote = char;
-            continue;
-        }
-        if (char !== '<') continue;
+        if (marks[i] || text[i] !== '<') continue;
         const next = text[i + 1];
         if (next === '<') {
             i += text[i + 2] === '<' ? 2 : 1;
@@ -2939,23 +2935,9 @@ function stdinScript(tokens, source, pipedFiles, posix) {
 // made a run of >&2 quadratic.
 export function redirectTargets(text, limit = Infinity, { escape = true } = {}) {
     const targets = [];
-    let quote = '';
+    const marks = quoting(text, escape);
     for (let i = 0; i < text.length && targets.length < limit; i += 1) {
-        const char = text[i];
-        if (quote) {
-            if (char === quote) quote = '';
-            else if (escape && char === '\\' && quote === '"') i += 1;
-            continue;
-        }
-        if (escape && char === '\\') {
-            i += 1;
-            continue;
-        }
-        if (char === "'" || char === '"') {
-            quote = char;
-            continue;
-        }
-        if (char !== '>' || text[i + 1] === '(' || (text[i + 1] === '&' && /[0-9-]/.test(text[i + 2] ?? ''))) continue;
+        if (marks[i] || text[i] !== '>' || text[i + 1] === '(' || (text[i + 1] === '&' && /[0-9-]/.test(text[i + 2] ?? ''))) continue;
         let at = i + 1;
         while (text[at] === '>' || text[at] === '|' || text[at] === '&') at += 1;
         while (at < text.length && /\s/.test(text[at])) at += 1;
@@ -3060,42 +3042,28 @@ export function withoutRedirections(text, escape = true) {
     return out;
 }
 
-function hereStringTargets(source, isPosix = true) {
-    if (!isPosix || !source || !source.includes('<<<')) return [];
-    const payloads = [];
-    let quote = '';
-    for (let i = 0; i < source.length; i += 1) {
-        const char = source[i];
-        if (quote) {
-            if (char === quote) quote = '';
-            else if (char === '\\' && quote === '"') i += 1;
-            continue;
-        }
-        if (char === '\\') {
+// The here-strings of a command, heredocs among them: their texts, and the command without them.
+function takeHereStrings(source) {
+    const texts = [];
+    let first = -1;
+    let rest = '';
+    let copied = 0;
+    const marks = quoting(source);
+    for (let i = source.indexOf('<<<'); i >= 0; i = source.indexOf('<<<', i)) {
+        if (marks[i]) {
             i += 1;
             continue;
         }
-        if (char === "'" || char === '"') {
-            quote = char;
-            continue;
-        }
-        if (char === '<' && source[i + 1] === '<' && source[i + 2] === '<') {
-            let at = i + 3;
-            while (at < source.length && /\s/.test(source[at])) at += 1;
-            const { word, end } = scanShellWordAt(source, at, true);
-            if (word) payloads.push(word);
-            i = Math.max(i + 2, end - 1);
-        }
+        let at = i + 3;
+        while (source[at] === ' ' || source[at] === '\t') at += 1;
+        const { word, end } = scanShellWordAt(source, at, true);
+        if (!texts.length) first = i;
+        texts.push(word);
+        rest += `${source.slice(copied, i)} `;
+        copied = end;
+        i = end;
     }
-    return payloads;
-}
-
-function hereStringPayload(tokens, source, isPosix = true) {
-    if (!isPosix || !tokens.length || !WRAPPED_SHELLS.has(shellExecutable(tokens[0])) || !source.includes('<<<')) {
-        return null;
-    }
-    const payloads = hereStringTargets(source, true);
-    return payloads.length ? payloads.join('\n') : null;
+    return { texts, rest: rest + source.slice(copied), at: first };
 }
 
 // aimhooman's own commands that loosen what this guard enforces: allow and
@@ -3201,6 +3169,18 @@ export function gitConfigStateRisk(verbArgs, cwd = '') {
 // commits it refused, the overrides, the profile. Only a path word counts, so a
 // commit message that mentions the directory is not a path. A reader changes it
 // only through a redirect.
+// The words of a command that are patterns, not paths it changes: what tar --exclude leaves
+// out, and what find looks for or, once it deletes or runs a command, leaves out.
+function patternWords(executable, tokens) {
+    if (executable !== 'find') {
+        return PATH_DESTROYERS.has(executable) ? () => false
+            : (at) => PATTERN_LONG_OPTIONS.has(tokens[at].includes('=') ? tokens[at].split('=', 1)[0] : tokens[at - 1]);
+    }
+    const acts = tokens.some((word) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(word));
+    return (at) => FIND_PATTERN_OPTIONS.has(tokens[at - 1])
+        && (!acts || tokens[at - 2] === '!' || tokens[at - 2] === '-not' || tokens[at + 1] === '-prune');
+}
+
 function mayChangeAimhoomanState(tokens, source, cwd, isPosix = true) {
     const inState = /(?:^|\/)\.git\/aimhooman(?:\/|$)/i.test(String(cwd || '').replace(/\\/g, '/'));
     const inGit = insideGitDirectory(cwd);
@@ -3232,8 +3212,10 @@ function mayChangeAimhoomanState(tokens, source, cwd, isPosix = true) {
         if (gitConfigArgs) {
             for (const target of parseGitConfigArgs(gitConfigArgs).fileTargets) argPaths.push(target);
         }
+        const isPattern = patternWords(executable, tokens);
         for (let i = 1; i < tokens.length; i += 1) {
             const word = tokens[i];
+            if (isPattern(i)) continue;
             const cleanWord = unescapeNonPosix(word, isPosix);
             argPaths.push(word);
             const eq = cleanWord.indexOf('=');
@@ -4258,6 +4240,7 @@ function scanPosixShellOptions(tokens) {
         sawDashS,
         startupUncertain,
         operand: i < tokens.length ? tokens[i] : null,
+        end: Math.min(i, tokens.length),
     };
 }
 
@@ -4447,34 +4430,13 @@ function hasUncertainShellSyntax(command, {
     safePipes = SAFE_PIPE_EXECUTABLES,
     controlFlow = true,
     programFilters = false,
+    onlyCode = false,
 } = {}) {
-    let quote = '';
-    let escaped = false;
-    // >| is a redirect that overrides noclobber, not a pipe after a >.
-    let afterRedirect = false;
+    const marks = quoting(command);
     for (let i = 0; i < command.length; i++) {
         const char = command[i];
-        const noclobber = afterRedirect && char === '|';
-        afterRedirect = false;
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (char === '\\' && quote !== "'") {
-            escaped = true;
-            continue;
-        }
-        if (quote) {
-            if (quote === '"' && (char === '`' || (char === '$' && command[i + 1] === '('))) {
-                return true;
-            }
-            if (char === quote) quote = '';
-            continue;
-        }
-        if (char === "'" || char === '"') {
-            quote = char;
-            continue;
-        }
+        if (substitutesInQuotes(command, i, marks)) return true;
+        if (marks[i]) continue;
         // `{`/`}` are ambiguous: brace expansion (`{a,b}`, `{owner}`, `x.{js,ts}`)
         // is argument-level and cannot hide a commit or feed code into a pipe
         // sink, while a brace group (`{ list; }`) is control flow and can. Brace
@@ -4491,12 +4453,16 @@ function hasUncertainShellSyntax(command, {
             i += 1;
             continue;
         }
-        if (payload && char === '>' && command[i + 1] !== '(') {
-            afterRedirect = true;
+        if (payload && char === '>' && command[i + 1] !== '(') continue;
+        if (payload && isNoclobber(command, i, marks)) continue;
+        // What reads a here-string is asked where the words of its command are known.
+        if (payload && command.startsWith('<<<', i)) {
+            i += 2;
             continue;
         }
-        if (payload && noclobber) continue;
         if (payload && char === '&' && (command[i - 1] === '>' || command[i + 1] === '>')) continue;
+        // What reads the file after a < is asked where the words of its command are known too.
+        if (onlyCode && (char === '&' || (char === '<' && !/[(&<]/.test(command[i + 1] ?? '')))) continue;
         // The program a pipe feeds, cut at the next shell metacharacter (| head; ls
         // feeds head) and read from a short window, which a longer name is not.
         if (payload && char === '|') {
@@ -4513,6 +4479,11 @@ function hasUncertainShellSyntax(command, {
     }
     return controlFlow && hasShellControlWord(command);
 }
+
+// The .git directory as a path, or Git asked where it is.
+const GIT_DIRECTORY = /(?:^|[^\w.-])\.git(?![\w.-])|--(?:absolute-)?git-(?:common-)?(?:dir|path)\b/i;
+// A path a search is told to leave out: find -not -path './.git/*', grep --exclude-dir=.git.
+const SKIPPED_PATHS = /\s(?:(?:-not|\\?!)\s+-i?(?:name|path|wholename)\s+\S+|--(?:exclude|ignore)(?:-dir)?(?:=|\s+)\S+|(?:-g|--i?glob)(?:=|\s*)['"]?!\S+)/g;
 
 // Whether a command of the line opens with a word such as if, for or while.
 function hasShellControlWord(command) {
@@ -4645,72 +4616,34 @@ function isBraceGroupToken(command, i) {
 // message should mention a pipe at all — the original message always named
 // `| bash` even for commands with no pipe.
 export function hasUnquotedPipe(command) {
-    let quote = '';
-    let escaped = false;
-    // >| is a redirect that overrides noclobber, not a pipe after a >.
-    let afterRedirect = false;
+    const marks = quoting(command);
     for (let i = 0; i < command.length; i += 1) {
-        const char = command[i];
-        const noclobber = afterRedirect && char === '|';
-        afterRedirect = false;
-        if (escaped) { escaped = false; continue; }
-        if (char === '\\' && quote !== "'") { escaped = true; continue; }
-        if (quote) {
-            if (char === quote) quote = '';
-            continue;
-        }
-        if (char === "'" || char === '"') { quote = char; continue; }
-        if (char === '>') { afterRedirect = true; continue; }
-        if (noclobber) continue;
-        if (char === '|' && command[i + 1] === '|') { i += 1; continue; }
-        if (char === '|') return true;
+        if (marks[i] || command[i] !== '|' || isNoclobber(command, i, marks)) continue;
+        if (command[i + 1] !== '|') return true;
+        i += 1;
     }
     return false;
 }
 
 export function shellUnits(s, { escape = true } = {}) {
     const out = [];
-    let segment = '';
-    let quote = '';
-    let escaped = false;
-    const push = (operator) => {
-        if (segment.trim()) out.push({ text: segment, operator });
-        segment = '';
+    const marks = quoting(s, escape);
+    let from = 0;
+    const push = (end, operator) => {
+        const text = s.slice(from, end);
+        if (text.trim()) out.push({ text, operator });
     };
-    // >| is a redirect that overrides noclobber, not a pipe after a >.
-    let afterRedirect = false;
     for (let i = 0; i < s.length; i++) {
         const c = s[i];
-        const noclobber = escape && afterRedirect && c === '|';
-        afterRedirect = false;
-        if (escaped) {
-            segment += c;
-            escaped = false;
-        } else if (escape && c === '\\' && quote !== "'") {
-            segment += c;
-            escaped = true;
-        } else if (quote) {
-            segment += c;
-            if (c === quote) quote = '';
-        } else if (c === "'" || c === '"') {
-            segment += c;
-            quote = c;
-        } else if (c === '&' && (s[i - 1] === '>' || s[i - 1] === '<' || s[i + 1] === '>')) {
-            segment += c;
-        } else if (noclobber) {
-            segment += c;
-        } else if (c === ';' || c === '\n' || c === '|' || c === '&') {
-            let operator = c;
-            if ((c === '|' && s[i + 1] === '|') || (c === '&' && s[i + 1] === '&')) {
-                operator += s[++i];
-            }
-            push(operator);
-        } else {
-            segment += c;
-            afterRedirect = c === '>';
-        }
+        if (marks[i] || (c !== ';' && c !== '\n' && c !== '|' && c !== '&')) continue;
+        if (c === '&' && (s[i - 1] === '>' || s[i - 1] === '<' || s[i + 1] === '>')) continue;
+        if (escape && isNoclobber(s, i, marks)) continue;
+        const operator = (c === '|' || c === '&') && s[i + 1] === c ? c + c : c;
+        push(i, operator);
+        i += operator.length - 1;
+        from = i + 1;
     }
-    push(null);
+    push(s.length, null);
     return out;
 }
 
@@ -4767,7 +4700,7 @@ const SAFE_BUILD_PIPE_EXECUTABLES = new Set([
     'stylelint', 'ruff', 'flake8', 'pylint', 'mypy', 'black', 'isort', 'rubocop',
     'golangci-lint', 'staticcheck', 'revive', 'clippy', 'shellcheck',
     'hadolint', 'actionlint', 'markdownlint', 'remark', 'knip',
-    // language runtimes used as direct tools (eval flags excluded in safeBuildPipeSource)
+    // language runtimes used as direct tools (safeBuildPipeSource leaves out inline code)
     'node', 'python', 'python3', 'ruby', 'php', 'java', 'javac',
 ]);
 
@@ -4894,20 +4827,13 @@ function gitPipeSourceSubcommand(segment) {
 // cannot feed code into a pipe sink. A bare & (background) is opaque unless it
 // is part of an fd-dup (>& / <&) or &&.
 function containsOpaquePipeLexeme(command) {
-    let quote = '';
-    let escaped = false;
+    const marks = quoting(command);
     for (let i = 0; i < command.length; i += 1) {
         const char = command[i];
         const prev = command[i - 1];
         const next = command[i + 1];
-        if (escaped) { escaped = false; continue; }
-        if (char === '\\' && quote !== "'") { escaped = true; continue; }
-        if (quote) {
-            if (quote === '"' && (char === '`' || (char === '$' && next === '('))) return true;
-            if (char === quote) quote = '';
-            continue;
-        }
-        if (char === "'" || char === '"') { quote = char; continue; }
+        if (substitutesInQuotes(command, i, marks)) return true;
+        if (marks[i]) continue;
         // Brace expansion (`{a,b}`, `{owner}`) is not opaque: it only expands to
         // arguments for the same command and cannot feed code into a pipe sink.
         // Brace groups (`{ list; }`) are opaque. See isBraceGroupToken.
@@ -4917,6 +4843,10 @@ function containsOpaquePipeLexeme(command) {
         }
         if (char === '`' || char === '(' || char === ')') return true;
         if (char === '$' && (next === '(' || next === '{')) return true;
+        if (command.startsWith('<<<', i)) {
+            i += 2;
+            continue;
+        }
         if (char === '<') return true;
         if (char === '&' && next !== '&' && prev !== '&' && prev !== '>' && prev !== '<') return true;
     }
@@ -4928,23 +4858,14 @@ function containsOpaquePipeLexeme(command) {
 // segment.
 function splitPipeSegments(command) {
     const segments = [];
-    let segment = '';
-    let quote = '';
-    let escaped = false;
-    let afterRedirect = false;
+    const marks = quoting(command);
+    let from = 0;
     for (let i = 0; i < command.length; i += 1) {
-        const char = command[i];
-        const noclobber = afterRedirect && char === '|';
-        afterRedirect = false;
-        if (escaped) { segment += char; escaped = false; continue; }
-        if (char === '\\' && quote !== "'") { segment += char; escaped = true; continue; }
-        if (quote) { segment += char; if (char === quote) quote = ''; continue; }
-        if (char === "'" || char === '"') { segment += char; quote = char; continue; }
-        if (char === '|' && command[i + 1] !== '|' && !noclobber) { segments.push(segment); segment = ''; continue; }
-        segment += char;
-        afterRedirect = char === '>';
+        if (marks[i] || command[i] !== '|' || command[i + 1] === '|' || isNoclobber(command, i, marks)) continue;
+        segments.push(command.slice(from, i));
+        from = i + 1;
     }
-    segments.push(segment);
+    segments.push(command.slice(from));
     return segments;
 }
 
@@ -4957,1562 +4878,24 @@ function pipelineSegmentWords(segment) {
     const assignments = [];
     while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) assignments.push(words.shift());
     if (assignmentRiskNames(assignments).length > 0) return null;
-    return words;
+    return withHereStrings(words, segment);
 }
 
-const PYTHON_BOOLEAN_LONG_OPTIONS = new Set([
-    '--help', '--help-env', '--help-xoptions', '--help-all', '--version',
-]);
-const PYTHON_VALUE_LONG_OPTIONS = new Set(['--check-hash-based-pycs']);
-const PYTHON_OPAQUE_MODULES = new Set([
-    'timeit', 'code', 'pdb', 'asyncio', 'idlelib', 'idlelib.idle', 'idlelib.pyshell', 'runpy',
-]);
-const PYTHON_DELEGATED_MODULES = new Set([
-    'uv', 'poetry', 'pdm', 'rye', 'pipx',
-]);
-const PYTHON_PROFILE_SPEC = {
-    boolFlags: new Set(['-h', '--help', '-m']),
-    boolShortChars: 'hm',
-    valueFlags: new Set(['-o', '--outfile', '-s', '--sort']),
-    allowShortValueAttach: true,
-    allowLongPrefix: true,
-};
-const PYTHON_TRACE_SPEC = {
-    boolFlags: new Set([
-        '-h', '--help', '--version', '-c', '--count', '-t', '--trace',
-        '-l', '--listfuncs', '-T', '--trackcalls', '-r', '--report',
-        '-R', '--no-report', '-m', '--missing', '-s', '--summary',
-        '-g', '--timing', '--module',
-    ]),
-    boolShortChars: 'hctlTrRmsg',
-    valueFlags: new Set([
-        '-f', '--file', '-C', '--coverdir', '--ignore-module', '--ignore-dir',
-    ]),
-    allowShortValueAttach: true,
-    allowLongPrefix: true,
-};
-const NODE_BOOLEAN_OPTIONS = new Set([
-    '-c', '--check', '-h', '--help', '-v', '--version',
-    '--test', '--test-only', '--test-force-exit', '--test-update-snapshots',
-    '--experimental-test-coverage', '--experimental-test-module-mocks',
-    '--watch', '--watch-preserve-output',
-    '--inspect', '--inspect-brk', '--inspect-wait',
-    '--no-warnings', '--no-deprecation', '--throw-deprecation', '--trace-deprecation',
-    '--trace-warnings', '--pending-deprecation', '--enable-source-maps',
-    '--preserve-symlinks', '--preserve-symlinks-main', '--experimental-vm-modules',
-    '--experimental-strip-types', '--experimental-transform-types',
-    '--experimental-require-module', '--no-experimental-detect-module',
-    '--no-experimental-strip-types', '--no-experimental-require-module',
-    '--experimental-default-config-file', '--expose-gc', '--zero-fill-buffers',
-    '--prof', '--cpu-prof', '--heap-prof', '--permission', '--experimental-permission',
-    '--allow-addons', '--allow-child-process', '--allow-wasi', '--allow-worker',
-    '--abort-on-uncaught-exception', '--frozen-intrinsics', '--jitless', '--no-addons',
-    '--use-system-ca', '--use-bundled-ca', '--use-openssl-ca', '--use-env-proxy',
-    '--trace-uncaught', '--trace-exit', '--trace-promises', '--trace-sigint',
-    '--trace-sync-io', '--trace-tls', '--trace-env', '--trace-env-js-stack',
-    '--trace-env-native-stack', '--track-heap-objects', '--report-compact',
-    '--report-exclude-env', '--report-exclude-network', '--report-on-fatalerror',
-    '--report-on-signal', '--report-uncaught-exception', '--insecure-http-parser',
-    '--enable-fips', '--force-fips', '--entry-url', '--completion-bash',
-    '--v8-options', '--build-snapshot', '--disable-sigusr1',
-    '--disable-wasm-trap-handler', '--disallow-code-generation-from-strings',
-    '--huge-max-old-generation-size', '--interpreted-frames-native-stack',
-    '--openssl-shared-config', '--force-context-aware',
-    '--force-node-api-uncaught-exceptions-policy', '--prof-process',
-    '--openssl-legacy-provider',
-]);
-const BUN_BOOLEAN_OPTIONS = new Set([
-    '-b', '--bun', '-v', '--version', '-h', '--help',
-    '--smol', '--watch', '--hot', '--silent', '--no-install',
-    '--prefer-offline', '--prefer-latest', '--no-clear-screen',
-    '--expose-gc', '--no-macros', '--no-deprecation', '--zero-fill-buffers',
-    '--inspect', '--inspect-brk', '--inspect-wait', '--frozen-lockfile',
-]);
-const BUN_VALUE_OPTIONS = new Set([
-    '--config', '--cwd', '--env-file', '--filter', '--preload', '--require',
-    '--import', '--loader', '--define', '--port', '--conditions',
-    '--main-fields', '--extension-order', '--tsconfig-override',
-]);
-const BUN_OPAQUE_SUBCOMMANDS = new Set(['eval', 'repl', 'x', 'exec', 'run']);
-const RUBY_BOOLEAN_LONG_OPTIONS = new Set([
-    '--debug', '--verbose', '--version', '--help', '--copyright',
-    '--jit', '--yjit', '--rjit', '--mjit', '--prism',
-    '--jit-warnings', '--jit-debug', '--jit-wait', '--jit-save-temps',
-]);
-const PHP_BOOLEAN_LONG_OPTIONS = new Set([
-    '--no-php-ini', '--syntax-highlight', '--strip', '--version', '--help',
-    '--info', '--modules', '--ini', '--syntax-check', '--extended-info', '--hide-args',
-]);
-const DENO_VALUE_OPTIONS = new Set([
-    '-c', '--config', '--import-map', '--ext', '--location', '--seed',
-    '-L', '--log-level', '--cert', '--v8-flags', '--inspect-port',
-    '--preload', '--watch-exclude',
-]);
-const DENO_BOOLEAN_OPTIONS = new Set([
-    '-q', '--quiet', '-h', '--help', '-V', '--version', '-A',
-    '--cached-only', '--check', '--watch', '--vendor', '--reload', '-r', '--frozen',
-    '--inspect', '--inspect-brk', '--inspect-wait', '--node-modules-dir',
-]);
-const DENO_OPAQUE_SUBCOMMANDS = new Set(['eval', 'repl', 'run', 'x', 'jupyter']);
-const SWIFT_BOOLEAN_OPTIONS = new Set([
-    '-v', '--version', '-h', '--help', '-g', '-O', '-Onone', '-Osize',
-    '-suppress-warnings', '-warnings-as-errors',
-]);
-const NPM_OPTIONAL_BOOL_VALUES = new Set(['true', 'false', 'null', 'always']);
-const BOOL_LITERAL_VALUES = new Set(['true', 'false']);
-const NPX_WRAPPER_SPEC = {
-    rejectFlags: new Set(['-c', '--call']),
-    boolFlags: new Set([
-        '-y', '--yes', '-q', '--quiet', '-n', '--no', '--no-install',
-        '--prefer-offline', '--prefer-online', '--offline', '--ignore-existing',
-        '--workspaces', '--include-workspace-root', '-b', '--bun',
-    ]),
-    boolShortChars: 'yqnb',
-    valueFlags: new Set([
-        '-p', '--package', '--cache', '--userconfig', '--prefix',
-        '--registry', '--workspace', '-w', '--cwd',
-    ]),
-    optionalBoolValues: NPM_OPTIONAL_BOOL_VALUES,
-};
-const RUNNER_SPECS = {
-    poetry: {
-        global: {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '-n', '--no-interaction',
-                '--no-ansi', '--ansi', '--no-cache', '--no-plugins',
-            ]),
-            boolShortChars: 'qvn',
-            valueFlags: new Set(['-C', '--directory', '-P', '--project']),
-        },
-        run: {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '-n', '--no-interaction',
-                '--no-ansi', '--ansi', '--no-cache', '--no-plugins',
-            ]),
-            boolShortChars: 'qvn',
-            valueFlags: new Set(['-C', '--directory', '-P', '--project']),
-        },
-    },
-    pdm: {
-        global: {
-            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '-I', '--ignore-python']),
-            boolShortChars: 'qvI',
-            valueFlags: new Set(['-p', '--project', '-c', '--config']),
-        },
-        run: {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '-l', '--list', '--site-packages',
-            ]),
-            boolShortChars: 'qvl',
-            valueFlags: new Set(['-p', '--project', '-c', '--config']),
-        },
-    },
-    rye: {
-        global: { boolFlags: new Set(), boolShortChars: '', valueFlags: new Set() },
-        run: {
-            boolFlags: new Set(['-l', '--list']),
-            boolShortChars: 'l',
-            valueFlags: new Set(['--pyproject']),
-        },
-    },
-    pipx: {
-        global: {
-            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '--global']),
-            boolShortChars: 'qv',
-            valueFlags: new Set(),
-        },
-        run: {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '--no-cache',
-                '--system-site-packages', '--fetch-missing-python',
-            ]),
-            boolShortChars: 'qv',
-            valueFlags: new Set(['--spec', '--index-url', '--python']),
-        },
-    },
-    conda: {
-        global: {
-            boolFlags: new Set(['-q', '--quiet', '-v', '--verbose', '--offline', '--json', '--no-plugins']),
-            boolShortChars: 'qv',
-            valueFlags: new Set(),
-        },
-        run: {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '--live-stream',
-                '--no-capture-output', '--debug-wrapper-scripts',
-            ]),
-            boolShortChars: 'qv',
-            valueFlags: new Set(['-n', '--name', '-p', '--prefix', '--cwd']),
-        },
-    },
-};
-RUNNER_SPECS.mamba = RUNNER_SPECS.conda;
-
-function scanWrapperArgs(args, spec = {}) {
-    const rejectFlags = spec.rejectFlags || new Set();
-    const boolFlags = spec.boolFlags || new Set();
-    const boolShortChars = spec.boolShortChars || '';
-    const valueFlags = spec.valueFlags || new Set();
-    const optionalBoolValues = spec.optionalBoolValues || null;
-    const shellModeReject = spec.shellModeReject === true;
-    const allowNoPrefix = spec.allowNoPrefix === true;
-    const allowShortValueAttach = spec.allowShortValueAttach === true;
-    const allowLongPrefix = spec.allowLongPrefix === true;
-    const resolveLongFlag = (flag) => {
-        if (!allowLongPrefix || !flag.startsWith('--') || flag.length <= 2
-            || rejectFlags.has(flag) || boolFlags.has(flag) || valueFlags.has(flag)) return flag;
-        const matches = [];
-        for (const set of [rejectFlags, boolFlags, valueFlags]) {
-            for (const candidate of set) {
-                if (candidate.startsWith('--') && candidate.startsWith(flag)) matches.push(candidate);
-            }
-        }
-        return matches.length === 1 ? matches[0] : flag;
-    };
-    const seenFlags = [];
-    for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i];
-        if (arg === '--') return { opaque: false, eval: null, rest: args.slice(i + 1), seenFlags };
-        if (!arg.startsWith('-')) return { opaque: false, eval: null, rest: args.slice(i), seenFlags };
-        const eq = arg.indexOf('=');
-        const rawFlag = eq >= 0 ? arg.slice(0, eq) : arg;
-        const flag = resolveLongFlag(rawFlag);
-        if (rejectFlags.has(flag)) {
-            if (shellModeReject) {
-                return { opaque: true, eval: { code: args.slice(i + 1).join(' '), rest: [], shell: true }, rest: [], seenFlags };
-            }
-            const code = eq >= 0 ? arg.slice(eq + 1) : (args[i + 1] ?? '');
-            const rest = eq >= 0 ? args.slice(i + 1) : args.slice(i + 2);
-            return { opaque: true, eval: { code, rest, shell: true }, rest: [], seenFlags };
-        }
-        if (!arg.startsWith('--') && arg.length > 2) {
-            const chars = arg.slice(1);
-            for (let k = 0; k < chars.length; k += 1) {
-                const ch = chars[k];
-                if (rejectFlags.has(`-${ch}`)) {
-                    const attached = k < chars.length - 1;
-                    const tail = attached ? chars.slice(k + 1) : '';
-                    const cleaned = attached && tail.startsWith('=') ? tail.slice(1) : tail;
-                    if (shellModeReject) {
-                        const pieces = attached ? [cleaned, ...args.slice(i + 1)] : args.slice(i + 1);
-                        return {
-                            opaque: true,
-                            eval: { code: pieces.filter(Boolean).join(' '), rest: [], shell: true },
-                            rest: [],
-                            seenFlags,
-                        };
-                    }
-                    return {
-                        opaque: true,
-                        eval: {
-                            code: attached ? cleaned : (args[i + 1] ?? ''),
-                            rest: attached ? args.slice(i + 1) : args.slice(i + 2),
-                            shell: true,
-                        },
-                        rest: [],
-                        seenFlags,
-                    };
-                }
-                if (!boolShortChars.includes(ch)) break;
-            }
-        }
-        if (allowShortValueAttach && !arg.startsWith('--') && arg.length > 2) {
-            const chars = arg.slice(1);
-            const clusterFlags = [];
-            let valid = true;
-            for (let k = 0; k < chars.length; k += 1) {
-                const ch = chars[k];
-                if (boolShortChars.includes(ch)) {
-                    clusterFlags.push(`-${ch}`);
-                    continue;
-                }
-                if (valueFlags.has(`-${ch}`)) {
-                    clusterFlags.push(`-${ch}`);
-                    if (k === chars.length - 1) i += 1;
-                    break;
-                }
-                valid = false;
-                break;
-            }
-            if (valid) {
-                seenFlags.push(...clusterFlags);
-                continue;
-            }
-            return { opaque: true, eval: null, rest: [], seenFlags };
-        }
-        if (eq >= 0) {
-            const knownEq = valueFlags.has(flag)
-                || boolFlags.has(flag)
-                || (allowNoPrefix && /^--no-[a-z0-9-]+$/.test(flag));
-            if (!knownEq || ((!arg.startsWith('--') || allowLongPrefix) && !valueFlags.has(flag))) {
-                return { opaque: true, eval: null, rest: [], seenFlags };
-            }
-            seenFlags.push(flag);
-            continue;
-        }
-        if (valueFlags.has(flag)) {
-            seenFlags.push(flag);
-            i += 1;
-            continue;
-        }
-        if (boolFlags.has(flag) || (allowNoPrefix && /^--no-[a-z0-9-]+$/.test(arg))) {
-            seenFlags.push(flag);
-            if (optionalBoolValues && typeof args[i + 1] === 'string'
-                && optionalBoolValues.has(args[i + 1].toLowerCase())) {
-                i += 1;
-            }
-            continue;
-        }
-        if (!arg.startsWith('--') && arg.length > 2 && boolShortChars
-            && [...arg.slice(1)].every((ch) => boolShortChars.includes(ch))) {
-            seenFlags.push(arg);
-            if (optionalBoolValues && typeof args[i + 1] === 'string'
-                && optionalBoolValues.has(args[i + 1].toLowerCase())) {
-                i += 1;
-            }
-            continue;
-        }
-        return { opaque: true, eval: null, rest: [], seenFlags };
-    }
-    return { opaque: false, eval: null, rest: [], seenFlags };
+// The words of a command with the text its here-strings hand it, where the command line
+// would hold that text: bash <<< 'ls' is bash -c ls. As they are when the text is data, and
+// null when nothing tells what reads it.
+export function withHereStrings(words, source) {
+    const { texts } = takeHereStrings(source);
+    return texts.length && words.length && !takesInputAsData(words) ? wordsWithInput(words, texts.join('\n')) : words;
 }
 
-const BUN_RUN_VALUE_FLAGS = new Set([
-    '-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload',
-    '--require', '--import', '--loader', '--elide-lines',
-]);
-const PNPM_BUILTIN_SUBCOMMANDS = new Set(['env', 'find', 'start', 'test']);
-
-function isDelegatedExecutable(name) {
-    return SAFE_BUILD_PIPE_EXECUTABLES.has(name)
-        || isCodeReader(name)
-        || INDIRECT_EXECUTORS.has(name)
-        || PREFIX_WORDS.has(name);
-}
-
-function shouldDelegateRuntimeTarget(words) {
-    const target = words[0];
-    const targetExec = shellExecutable(target);
-    if (isDelegatedExecutable(targetExec) || isGitExecutable(target) || dashedGitInvocation(words)) {
-        return true;
-    }
-    return target.includes('\\') && isDelegatedExecutable(shellExecutable(target.replace(/\\/g, '/')));
-}
-
-function bunPreloadDataEval(args, limit = args.length) {
-    for (let j = 0; j < limit; j += 1) {
-        const opt = args[j];
-        if (opt === '--' || !opt.startsWith('-')) break;
-        if (/^--(?:import|loader|preload|require)=data:/i.test(opt)) {
-            return { code: opt.slice(opt.indexOf('=') + 1), rest: args.slice(j + 1) };
-        }
-        if (/^-b*r=?data:/i.test(opt)) {
-            const idx = opt.toLowerCase().indexOf('data:');
-            return { code: opt.slice(idx), rest: args.slice(j + 1) };
-        }
-        if ((opt === '--import' || opt === '--loader' || opt === '--preload'
-            || opt === '--require' || /^-b*r$/.test(opt))
-            && /^data:/i.test(args[j + 1] ?? '')) {
-            return { code: args[j + 1], rest: args.slice(j + 2) };
-        }
-        if (!opt.includes('=') && (BUN_RUN_VALUE_FLAGS.has(opt) || /^-b*r$/.test(opt))) j += 1;
-    }
-    return null;
-}
-
-function denoPreloadDataEval(words, index) {
-    const word = words[index];
-    if (/^--preload=data:/i.test(word)) {
-        return { code: word.slice(word.indexOf('=') + 1), rest: words.slice(index + 1) };
-    }
-    if (word === '--preload' && /^data:/i.test(words[index + 1] ?? '')) {
-        return { code: words[index + 1], rest: words.slice(index + 2) };
-    }
-    return null;
-}
-
-function isDenoBool(flag) {
-    return DENO_BOOLEAN_OPTIONS.has(flag)
-        || /^--(?:unstable(?:-[a-z0-9-]+)?|allow-[a-z0-9-]+|deny-[a-z0-9-]+|no-[a-z0-9-]+)$/.test(flag);
-}
-
-function stepDenoOption(words, index) {
-    const word = words[index];
-    if (word.includes('=') || isDenoBool(word)) return index;
-    if (DENO_VALUE_OPTIONS.has(word)) return index + 1;
-    const next = words[index + 1];
-    const nextSkippable = Boolean(
-        next && !next.startsWith('-') && !DENO_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next),
-    );
-    if (!word.startsWith('--')) {
-        for (let j = 1; j < word.length; j += 1) {
-            const ch = word[j];
-            if (ch === 'c' || ch === 'L') return j === word.length - 1 ? index + 1 : index;
-            if (!'qhVAr'.includes(ch)) return j === word.length - 1 && nextSkippable ? index + 1 : index;
-        }
-        return index;
-    }
-    return nextSkippable ? index + 1 : index;
-}
-
-function isPhpDangerousIni(value) {
-    return /^(?:auto_prepend_file|auto_append_file)\s*=\s*["']?(?:data:|php:|expect:|phar:)/i.test(String(value || '').trim());
-}
-
-function isPhpStdinFile(value) {
-    return value === '-' || /^(?:php:\/\/(?:stdin|input|fd\/|filter\/)|data:|expect:|phar:)/i.test(String(value || ''));
-}
-
-function isRakeExecuteLong(word) {
-    if (!word.startsWith('--')) return false;
-    const eq = word.indexOf('=');
-    const name = eq >= 0 ? word.slice(0, eq) : word;
-    return name.length >= 3 && (
-        '--execute'.startsWith(name)
-        || '--execute-continue'.startsWith(name)
-        || '--execute-print'.startsWith(name)
-    );
-}
-
-function inspectPdbArgs(args) {
-    const commands = [];
-    const positional = [];
-    let leadingDoubleDash = false;
-    for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i];
-        if (arg === '--') {
-            if (!positional.length) {
-                leadingDoubleDash = true;
-                positional.push(...args.slice(i + 1));
-            } else {
-                positional.push(...args.slice(i));
-            }
-            break;
-        }
-        if (arg === '-c' || arg === '--command') {
-            if (typeof args[i + 1] === 'string') commands.push(args[++i]);
-            continue;
-        }
-        if (arg.startsWith('--command=')) {
-            commands.push(arg.slice('--command='.length));
-            continue;
-        }
-        if (arg.startsWith('-c') && arg.length > 2) {
-            commands.push(arg.slice(2));
-            continue;
-        }
-        positional.push(arg);
-    }
-    let delegated = null;
-    if (!leadingDoubleDash) {
-        if (positional[0] === '-m' && positional[1]) {
-            delegated = ['python3', '-m', ...positional.slice(1)];
-        } else if (positional[0]?.startsWith('-m') && positional[0].length > 2) {
-            delegated = ['python3', '-m', positional[0].slice(2), ...positional.slice(1)];
-        }
-    }
-    return {
-        eval: commands.length ? { code: commands.join('\n'), rest: positional } : null,
-        delegated,
-    };
-}
-
-// inspectRuntimeInvocation classifies language runtimes, build tools, and
-// delegation runners so both safeBuildPipeSource and interpreterCode share one
-// option grammar. Returns null for executables without specialized handling.
-function inspectRuntimeInvocation(words, executable) {
-    if (/^python(?:\d+(?:\.\d+)*)?$/.test(executable)) {
-        let interactive = false;
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') return { opaque: interactive || words[i + 1] === '-', eval: null, delegated: null };
-            if (word === '-') return { opaque: true, eval: null, delegated: null };
-            if (!word.startsWith('-')) {
-                if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                break;
-            }
-            if (word.startsWith('--')) {
-                if (word.includes('=') || PYTHON_BOOLEAN_LONG_OPTIONS.has(word)) continue;
-                if (PYTHON_VALUE_LONG_OPTIONS.has(word)
-                    || (words[i + 1] && !words[i + 1].startsWith('-'))) {
-                    i += 1;
-                }
-                continue;
-            }
-            for (let j = 1; j < word.length; j += 1) {
-                const ch = word[j];
-                if (ch === 'c') {
-                    const attached = j < word.length - 1;
-                    return {
-                        opaque: true,
-                        eval: {
-                            code: attached ? word.slice(j + 1) : (words[i + 1] ?? ''),
-                            rest: attached ? words.slice(i + 1) : words.slice(i + 2),
-                        },
-                        delegated: null,
-                    };
-                }
-                if (ch === 'm') {
-                    const attached = j < word.length - 1;
-                    const mod = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
-                    const modArgs = attached ? words.slice(i + 1) : words.slice(i + 2);
-                    const baseMod = mod.endsWith('.__main__') ? mod.slice(0, -'.__main__'.length) : mod;
-                    if (!mod || mod.startsWith('-') || PYTHON_OPAQUE_MODULES.has(mod) || PYTHON_OPAQUE_MODULES.has(baseMod)) {
-                        if (baseMod === 'timeit') {
-                            return { opaque: true, eval: { code: modArgs.join(' '), rest: [] }, delegated: null };
-                        }
-                        if (baseMod === 'pdb') {
-                            return { opaque: true, ...inspectPdbArgs(modArgs) };
-                        }
-                        if (baseMod === 'runpy') {
-                            return {
-                                opaque: true,
-                                eval: null,
-                                delegated: modArgs.length ? ['python3', '-m', ...modArgs] : null,
-                            };
-                        }
-                        return { opaque: true, eval: null, delegated: null };
-                    }
-                    if (PYTHON_DELEGATED_MODULES.has(baseMod)) {
-                        return { opaque: interactive, eval: null, delegated: [baseMod, ...modArgs] };
-                    }
-                    if (mod === 'cProfile' || mod === 'profile' || mod === 'trace') {
-                        const isTrace = mod === 'trace';
-                        const scanned = scanWrapperArgs(modArgs, isTrace ? PYTHON_TRACE_SPEC : PYTHON_PROFILE_SPEC);
-                        if (scanned.opaque) return { opaque: true, eval: null, delegated: null };
-                        if (scanned.seenFlags.includes(isTrace ? '--module' : '-m')) {
-                            if (!scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-                            return { opaque: interactive, eval: null, delegated: ['python3', '-m', ...scanned.rest] };
-                        }
-                        return { opaque: interactive || scanned.rest[0] === '-', eval: null, delegated: null };
-                    }
-                    return { opaque: interactive, eval: null, delegated: null };
-                }
-                if (ch === 'i') {
-                    interactive = true;
-                    continue;
-                }
-                if (ch === 'W' || ch === 'X') {
-                    if (j === word.length - 1) i += 1;
-                    break;
-                }
-                if (!'bBdEh?IOPqsSuvVx'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')) i += 1;
-                    break;
-                }
-            }
-        }
-        return { opaque: interactive, eval: null, delegated: null };
-    }
-    if (executable === 'node' || executable === 'nodejs') {
-        let sawInspect = false;
-        let interactive = false;
-        const evalCodes = [];
-        let evalRest = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (!sawInspect && !evalCodes.length && word === 'inspect') {
-                sawInspect = true;
-                continue;
-            }
-            if (word === '--') {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i + 1);
-                    break;
-                }
-                const target = words[i + 1] ?? '';
-                return {
-                    opaque: interactive || target === '-' || /^data:/i.test(target),
-                    eval: /^data:/i.test(target) ? { code: target, rest: words.slice(i + 2) } : null,
-                    delegated: null,
-                };
-            }
-            if (word === '-' && !evalCodes.length) return { opaque: true, eval: null, delegated: null };
-            if (word === '-i' || word === '--interactive') {
-                interactive = true;
-                continue;
-            }
-            if (word === '-e' || word === '--eval' || word === '-p' || word === '--print') {
-                evalCodes.push(words[i + 1] ?? '');
-                i += 1;
-                continue;
-            }
-            if (word.startsWith('--eval=') || word.startsWith('--print=')) {
-                evalCodes.push(word.slice(word.indexOf('=') + 1));
-                continue;
-            }
-            if (/^--(?:import|loader|experimental-loader)=data:/i.test(word)) {
-                evalCodes.push(word.slice(word.indexOf('=') + 1));
-                continue;
-            }
-            if ((word === '--import' || word === '--loader' || word === '--experimental-loader')
-                && /^data:/i.test(words[i + 1] ?? '')) {
-                evalCodes.push(words[i + 1]);
-                i += 1;
-                continue;
-            }
-            if (!word.startsWith('-')) {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i);
-                    break;
-                }
-                if (/^data:/i.test(word)) {
-                    return { opaque: true, eval: { code: word, rest: words.slice(i + 1) }, delegated: null };
-                }
-                if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                break;
-            }
-            if (!word.startsWith('--')) {
-                for (let j = 1; j < word.length; j += 1) {
-                    const ch = word[j];
-                    if (ch === 'e' || ch === 'p') {
-                        const tail = word.slice(j + 1);
-                        const clusteredFlags = tail.length === 0 || /^[A-Za-z]+$/.test(tail);
-                        if (clusteredFlags) {
-                            evalCodes.push(words[i + 1] ?? '');
-                            i += 1;
-                        } else {
-                            evalCodes.push(tail);
-                        }
-                        break;
-                    }
-                    if (ch === 'i') {
-                        interactive = true;
-                        continue;
-                    }
-                    if (ch === 'r' || ch === 'C') {
-                        if (j === word.length - 1) i += 1;
-                        break;
-                    }
-                    if (!'chv'.includes(ch)) {
-                        if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
-                            && words[i + 1] !== 'inspect' && !/^data:/i.test(words[i + 1])) {
-                            i += 1;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            if (word.includes('=') || NODE_BOOLEAN_OPTIONS.has(word)) continue;
-            if (words[i + 1] && !words[i + 1].startsWith('-')
-                && words[i + 1] !== 'inspect' && !/^data:/i.test(words[i + 1])) {
-                i += 1;
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: evalRest }, delegated: null };
-        }
-        return { opaque: interactive, eval: null, delegated: null };
-    }
-    if (executable === 'bun') {
-        const evalCodes = [];
-        let evalRest = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i + 1);
-                    break;
-                }
-                const target = words[i + 1] ?? '';
-                return {
-                    opaque: target === '-' || /^data:/i.test(target),
-                    eval: /^data:/i.test(target) ? { code: target, rest: words.slice(i + 2) } : null,
-                    delegated: null,
-                };
-            }
-            if (word === '-' && !evalCodes.length) return { opaque: true, eval: null, delegated: null };
-            if (word === '-e' || word === '--eval' || word === '-p' || word === '--print') {
-                evalCodes.push(words[i + 1] ?? '');
-                i += 1;
-                continue;
-            }
-            if (word.startsWith('--eval=') || word.startsWith('--print=')) {
-                evalCodes.push(word.slice(word.indexOf('=') + 1));
-                continue;
-            }
-            if (/^--(?:import|loader|preload|require)=data:/i.test(word)) {
-                evalCodes.push(word.slice(word.indexOf('=') + 1));
-                continue;
-            }
-            if ((word === '--import' || word === '--loader' || word === '--preload'
-                || word === '--require' || word === '-r')
-                && /^data:/i.test(words[i + 1] ?? '')) {
-                evalCodes.push(words[i + 1]);
-                i += 1;
-                continue;
-            }
-            if (!word.startsWith('-')) {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i);
-                    break;
-                }
-                if (/^data:/i.test(word)) {
-                    return { opaque: true, eval: { code: word, rest: words.slice(i + 1) }, delegated: null };
-                }
-                if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                if (word === 'eval') {
-                    return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
-                }
-                if (word === 'repl') return { opaque: true, eval: null, delegated: null };
-                if (word === 'x') {
-                    const scanned = scanWrapperArgs(words.slice(i + 1), NPX_WRAPPER_SPEC);
-                    if (scanned.opaque || !scanned.rest.length) {
-                        return { opaque: true, eval: scanned.eval, delegated: null };
-                    }
-                    return { opaque: false, eval: null, delegated: scanned.rest };
-                }
-                if (word === 'exec') {
-                    const execArgs = words.slice(i + 1);
-                    const rest = execArgs[0] === '--' ? execArgs.slice(1) : execArgs;
-                    return {
-                        opaque: true,
-                        eval: rest.length ? { code: rest.join(' '), rest: [], shell: true } : null,
-                        delegated: null,
-                    };
-                }
-                if (word === 'run') {
-                    const runArgs = words.slice(i + 1);
-                    const scanned = scanWrapperArgs(runArgs, {
-                        rejectFlags: new Set(['-e', '--eval', '-p', '--print']),
-                        boolFlags: new Set([
-                            '-b', '--bun', '--watch', '--hot', '--silent', '--smol',
-                            '--if-present', '--workspaces',
-                        ]),
-                        boolShortChars: 'b',
-                        valueFlags: new Set([
-                            '-c', '--config', '--cwd', '-F', '--filter', '-r', '--preload',
-                            '--elide-lines',
-                        ]),
-                    });
-                    if (scanned.opaque || !scanned.rest.length) {
-                        const preloadEval = scanned.eval || bunPreloadDataEval(runArgs);
-                        return { opaque: true, eval: preloadEval, delegated: null };
-                    }
-                    const runOptionCount = runArgs.length - scanned.rest.length;
-                    const preloadEval = bunPreloadDataEval(runArgs, runOptionCount);
-                    if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
-                    const target = scanned.rest[0];
-                    if (target === '-' || /^data:/i.test(target)) {
-                        return { opaque: true, eval: /^data:/i.test(target) ? { code: target, rest: scanned.rest.slice(1) } : null, delegated: null };
-                    }
-                    if (shouldDelegateRuntimeTarget(scanned.rest)) {
-                        return { opaque: false, eval: null, delegated: scanned.rest };
-                    }
-                    return { opaque: false, eval: null, delegated: null };
-                }
-                if (word !== 'test' && word !== 'start' && shouldDelegateRuntimeTarget(words.slice(i))) {
-                    return { opaque: false, eval: null, delegated: words.slice(i) };
-                }
-                break;
-            }
-            if (!word.startsWith('--')) {
-                for (let j = 1; j < word.length; j += 1) {
-                    const ch = word[j];
-                    if (ch === 'e' || ch === 'p') {
-                        const tail = word.slice(j + 1);
-                        const clusteredFlags = tail.length === 0 || /^[A-Za-z]+$/.test(tail);
-                        if (clusteredFlags) {
-                            evalCodes.push(words[i + 1] ?? '');
-                            i += 1;
-                        } else {
-                            evalCodes.push(tail);
-                        }
-                        break;
-                    }
-                    if (ch === 'r') {
-                        const attached = j < word.length - 1;
-                        const raw = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
-                        const value = attached && raw.startsWith('=') ? raw.slice(1) : raw;
-                        if (/^data:/i.test(value)) {
-                            evalCodes.push(value);
-                        }
-                        if (!attached) i += 1;
-                        break;
-                    }
-                    if ('cduF'.includes(ch)) {
-                        if (j === word.length - 1) i += 1;
-                        break;
-                    }
-                    if (!'bvh'.includes(ch)) {
-                        const next = words[i + 1];
-                        if (j === word.length - 1 && next && !next.startsWith('-')
-                            && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
-                            && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
-                            i += 1;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            if (word.includes('=') || BUN_BOOLEAN_OPTIONS.has(word)) continue;
-            const next = words[i + 1];
-            if (BUN_VALUE_OPTIONS.has(word)) {
-                if (next) i += 1;
-            } else if (next && !next.startsWith('-')
-                && !BUN_OPAQUE_SUBCOMMANDS.has(next) && !/^data:/i.test(next)
-                && !shouldDelegateRuntimeTarget(words.slice(i + 1))) {
-                i += 1;
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: evalRest }, delegated: null };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'ruby') {
-        let pathLookup = false;
-        const evalCodes = [];
-        let evalRest = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i + 1);
-                    break;
-                }
-                if (pathLookup) {
-                    return words[i + 1]
-                        ? { opaque: false, eval: null, delegated: words.slice(i + 1) }
-                        : { opaque: true, eval: null, delegated: null };
-                }
-                return { opaque: words[i + 1] === '-', eval: null, delegated: null };
-            }
-            if (word === '-' && !evalCodes.length) return { opaque: true, eval: null, delegated: null };
-            if (!word.startsWith('-')) {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i);
-                    break;
-                }
-                if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                if (pathLookup) return { opaque: false, eval: null, delegated: words.slice(i) };
-                break;
-            }
-            if (word.startsWith('--')) {
-                if (word.includes('=') || RUBY_BOOLEAN_LONG_OPTIONS.has(word)
-                    || /^--(?:enable|disable)-/.test(word)) continue;
-                if (words[i + 1] && !words[i + 1].startsWith('-')
-                    && !(pathLookup && shouldDelegateRuntimeTarget(words.slice(i + 1)))) {
-                    i += 1;
-                }
-                continue;
-            }
-            for (let j = 1; j < word.length; j += 1) {
-                const ch = word[j];
-                if (ch === 'e') {
-                    const attached = j < word.length - 1;
-                    evalCodes.push(attached ? word.slice(j + 1) : (words[i + 1] ?? ''));
-                    if (!attached) i += 1;
-                    break;
-                }
-                if ('CEIr'.includes(ch)) {
-                    if (j === word.length - 1) i += 1;
-                    break;
-                }
-                if (ch === '0') {
-                    while (j + 1 < word.length && /[0-7]/.test(word[j + 1])) j += 1;
-                    continue;
-                }
-                if (ch === 'W') {
-                    if (word[j + 1] === ':') break;
-                    if (j + 1 < word.length && /[012]/.test(word[j + 1])) j += 1;
-                    continue;
-                }
-                if (ch === 'T') {
-                    while (j + 1 < word.length && /[0-9]/.test(word[j + 1])) j += 1;
-                    continue;
-                }
-                if ('FiKx'.includes(ch)) break;
-                if (ch === 'S') {
-                    pathLookup = true;
-                    continue;
-                }
-                if (!'acdhlnsSpUvwy'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
-                        && !(pathLookup && shouldDelegateRuntimeTarget(words.slice(i + 1)))) {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: evalRest }, delegated: null };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'php') {
-        let sawFile = false;
-        let sawOpaque = false;
-        const evalCodes = [];
-        let evalRest = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i + 1);
-                    break;
-                }
-                return { opaque: sawOpaque || !sawFile || words[i + 1] === '-', eval: null, delegated: null };
-            }
-            if (isPhpStdinFile(word)) {
-                sawOpaque = true;
-                if (evalCodes.length) {
-                    evalRest = words.slice(i);
-                    break;
-                }
-                return { opaque: true, eval: null, delegated: null };
-            }
-            if (!word.startsWith('-')) {
-                if (evalCodes.length) {
-                    evalRest = words.slice(i);
-                    break;
-                }
-                if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                break;
-            }
-            if (word.startsWith('--')) {
-                if (word === '--interactive') {
-                    sawOpaque = true;
-                    continue;
-                }
-                const evalLong = ['--run', '--process-begin', '--process-code', '--process-end'].find(
-                    (flag) => word === flag || word.startsWith(`${flag}=`),
-                );
-                if (evalLong) {
-                    const eq = word.indexOf('=');
-                    evalCodes.push(eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''));
-                    if (eq < 0) i += 1;
-                    continue;
-                }
-                if (word === '--file' || word === '--process-file') {
-                    sawFile = true;
-                    if (isPhpStdinFile(words[i + 1])) sawOpaque = true;
-                    i += 1;
-                    continue;
-                }
-                if (word.startsWith('--file=') || word.startsWith('--process-file=')) {
-                    sawFile = true;
-                    if (isPhpStdinFile(word.slice(word.indexOf('=') + 1))) sawOpaque = true;
-                    continue;
-                }
-                if (word === '--define') {
-                    if (isPhpDangerousIni(words[i + 1])) evalCodes.push(words[i + 1]);
-                    i += 1;
-                    continue;
-                }
-                if (word.startsWith('--define=')) {
-                    const val = word.slice(word.indexOf('=') + 1);
-                    if (isPhpDangerousIni(val)) evalCodes.push(val);
-                    continue;
-                }
-                if (word.includes('=') || PHP_BOOLEAN_LONG_OPTIONS.has(word)) continue;
-                if (words[i + 1] && !words[i + 1].startsWith('-') && !isPhpStdinFile(words[i + 1])) i += 1;
-                continue;
-            }
-            for (let j = 1; j < word.length; j += 1) {
-                const ch = word[j];
-                if ('rBRE'.includes(ch)) {
-                    const attached = j < word.length - 1;
-                    evalCodes.push(attached ? word.slice(j + 1) : (words[i + 1] ?? ''));
-                    if (!attached) i += 1;
-                    break;
-                }
-                if (ch === 'a') {
-                    sawOpaque = true;
-                    continue;
-                }
-                if ('cdfFzSt'.includes(ch)) {
-                    const attached = j < word.length - 1;
-                    const val = attached ? word.slice(j + 1) : (words[i + 1] ?? '');
-                    if (ch === 'f' || ch === 'F') {
-                        sawFile = true;
-                        if (isPhpStdinFile(val)) sawOpaque = true;
-                    }
-                    if (ch === 'd' && isPhpDangerousIni(val)) evalCodes.push(val);
-                    if (!attached) i += 1;
-                    break;
-                }
-                if (!'nehilmHsvwqC'.includes(ch)) {
-                    if (j === word.length - 1 && words[i + 1] && !words[i + 1].startsWith('-')
-                        && !isPhpStdinFile(words[i + 1])) {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: evalRest }, delegated: null };
-        }
-        return { opaque: sawOpaque, eval: null, delegated: null };
-    }
-    if (executable === 'deno') {
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') {
-                const target = words[i + 1] ?? '';
-                return {
-                    opaque: target === '-' || /^data:/i.test(target),
-                    eval: /^data:/i.test(target) ? { code: target, rest: words.slice(i + 2) } : null,
-                    delegated: null,
-                };
-            }
-            if (word === '-') return { opaque: true, eval: null, delegated: null };
-            if (word === '--eval' || word.startsWith('--eval=')) {
-                const eq = word.indexOf('=');
-                return {
-                    opaque: true,
-                    eval: {
-                        code: eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''),
-                        rest: eq >= 0 ? words.slice(i + 1) : words.slice(i + 2),
-                    },
-                    delegated: null,
-                };
-            }
-            if (word.startsWith('-')) {
-                const preloadEval = denoPreloadDataEval(words, i);
-                if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
-                i = stepDenoOption(words, i);
-                continue;
-            }
-            if (/^data:/i.test(word)) {
-                return { opaque: true, eval: { code: word, rest: words.slice(i + 1) }, delegated: null };
-            }
-            if (word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-            if (word === 'eval') {
-                let code = null;
-                let rest = [];
-                for (let j = i + 1; j < words.length; j += 1) {
-                    const arg = words[j];
-                    if (arg === '--') {
-                        code = words[j + 1] ?? null;
-                        rest = words.slice(j + 2);
-                        break;
-                    }
-                    if (arg === '-p' || arg === '--print') continue;
-                    if (arg.startsWith('-') && arg !== '-') {
-                        j = stepDenoOption(words, j);
-                        continue;
-                    }
-                    code = arg;
-                    rest = words.slice(j + 1);
-                    break;
-                }
-                return { opaque: true, eval: code !== null ? { code, rest } : null, delegated: null };
-            }
-            if (word === 'repl' || word === 'jupyter') {
-                return { opaque: true, eval: null, delegated: null };
-            }
-            if (word === 'x') {
-                const scanned = scanWrapperArgs(words.slice(i + 1), {
-                    boolFlags: new Set(['-y', '--yes', '-q', '--quiet', '-A']),
-                    boolShortChars: 'yqA',
-                    valueFlags: new Set(['-c', '--config', '--import-map']),
-                    allowNoPrefix: true,
-                });
-                if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-                return { opaque: false, eval: null, delegated: scanned.rest };
-            }
-            if (word === 'run') {
-                for (let j = i + 1; j < words.length; j += 1) {
-                    const arg = words[j];
-                    if (arg === '--') {
-                        const target = words[j + 1] ?? '';
-                        return {
-                            opaque: target === '-' || /^data:/i.test(target),
-                            eval: /^data:/i.test(target) ? { code: target, rest: words.slice(j + 2) } : null,
-                            delegated: null,
-                        };
-                    }
-                    if (arg === '-') return { opaque: true, eval: null, delegated: null };
-                    if (arg === '--eval' || arg.startsWith('--eval=')) {
-                        const eq = arg.indexOf('=');
-                        return {
-                            opaque: true,
-                            eval: {
-                                code: eq >= 0 ? arg.slice(eq + 1) : (words[j + 1] ?? ''),
-                                rest: eq >= 0 ? words.slice(j + 1) : words.slice(j + 2),
-                            },
-                            delegated: null,
-                        };
-                    }
-                    if (/^data:/i.test(arg)) {
-                        return { opaque: true, eval: { code: arg, rest: words.slice(j + 1) }, delegated: null };
-                    }
-                    if (!arg.startsWith('-')) {
-                        if (arg.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                        break;
-                    }
-                    const preloadEval = denoPreloadDataEval(words, j);
-                    if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
-                    j = stepDenoOption(words, j);
-                }
-            }
-            if (word === 'test' || word === 'bench' || word === 'serve') {
-                for (let j = i + 1; j < words.length; j += 1) {
-                    const arg = words[j];
-                    if (arg === '--') break;
-                    if (word === 'serve' && (/^data:/i.test(arg) || arg === '-')) {
-                        return {
-                            opaque: true,
-                            eval: /^data:/i.test(arg) ? { code: arg, rest: words.slice(j + 1) } : null,
-                            delegated: null,
-                        };
-                    }
-                    if (!arg.startsWith('-')) continue;
-                    const preloadEval = denoPreloadDataEval(words, j);
-                    if (preloadEval) return { opaque: true, eval: preloadEval, delegated: null };
-                    j = stepDenoOption(words, j);
-                }
-            }
-            break;
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'make' || executable === 'gmake') {
-        let afterDoubleDash = false;
-        let sawOpaque = false;
-        const evalCodes = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (!afterDoubleDash) {
-                if (word === '--') {
-                    afterDoubleDash = true;
-                    continue;
-                }
-                if (word === '-' || word === '--file=-' || word === '--makefile=-') {
-                    sawOpaque = true;
-                    continue;
-                }
-                if (word === '--eval' || word.startsWith('--eval=')) {
-                    const eq = word.indexOf('=');
-                    evalCodes.push(eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''));
-                    if (eq < 0) i += 1;
-                    continue;
-                }
-                if (word.startsWith('-') && !word.startsWith('--') && word.length > 1) {
-                    for (let j = 1; j < word.length; j += 1) {
-                        const ch = word[j];
-                        if (ch === 'E') {
-                            const attached = j < word.length - 1;
-                            evalCodes.push(attached ? word.slice(j + 1) : (words[i + 1] ?? ''));
-                            if (!attached) i += 1;
-                            break;
-                        }
-                        if (ch === 'f') {
-                            const val = j < word.length - 1 ? word.slice(j + 1) : words[i + 1];
-                            if (val === '-') sawOpaque = true;
-                            if (j === word.length - 1 && typeof words[i + 1] === 'string') i += 1;
-                            break;
-                        }
-                        if ('CIoWO'.includes(ch)) {
-                            if (j === word.length - 1 && typeof words[i + 1] === 'string') i += 1;
-                            break;
-                        }
-                    }
-                    continue;
-                }
-            }
-            if (/^[A-Za-z0-9_.-]+\s*!=/.test(word)) {
-                evalCodes.push(word.slice(word.indexOf('!=') + 2));
-                continue;
-            }
-            if (/\$[({]/.test(word)) {
-                evalCodes.push(word);
-                continue;
-            }
-            if (/^(?:SHELL|\.SHELLFLAGS|MAKESHELL)\s*(?:[:+?]?=|::=)/.test(word)) {
-                sawOpaque = true;
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: [] }, delegated: null };
-        }
-        return { opaque: sawOpaque, eval: null, delegated: null };
-    }
-    if (executable === 'rake') {
-        let sawOpaque = false;
-        const evalCodes = [];
-        let evalRest = [];
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') {
-                evalRest = words.slice(i + 1);
-                break;
-            }
-            if (word === '-') {
-                sawOpaque = true;
-                continue;
-            }
-            if (isRakeExecuteLong(word)) {
-                const eq = word.indexOf('=');
-                evalCodes.push(eq >= 0 ? word.slice(eq + 1) : (words[i + 1] ?? ''));
-                if (eq < 0) i += 1;
-                continue;
-            }
-            if (word.startsWith('-') && !word.startsWith('--') && word.length > 1) {
-                for (let j = 1; j < word.length; j += 1) {
-                    const ch = word[j];
-                    if ('eEp'.includes(ch)) {
-                        const attached = j < word.length - 1;
-                        evalCodes.push(attached ? word.slice(j + 1) : (words[i + 1] ?? ''));
-                        if (!attached) i += 1;
-                        break;
-                    }
-                    if ('fIrRDjtTW'.includes(ch)) {
-                        if (j === word.length - 1 && typeof words[i + 1] === 'string') i += 1;
-                        break;
-                    }
-                }
-            }
-        }
-        if (evalCodes.length) {
-            return { opaque: true, eval: { code: evalCodes.join('\n'), rest: evalRest }, delegated: null };
-        }
-        return { opaque: sawOpaque, eval: null, delegated: null };
-    }
-    if (executable === 'swift') {
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') return { opaque: words[i + 1] === '-', eval: null, delegated: null };
-            if (word === '-') return { opaque: true, eval: null, delegated: null };
-            if (word === '-e') {
-                return { opaque: true, eval: { code: words[i + 1] ?? '', rest: words.slice(i + 2) }, delegated: null };
-            }
-            if (!word.startsWith('-')) {
-                if (word === 'repl' || word.startsWith('$')) return { opaque: true, eval: null, delegated: null };
-                break;
-            }
-            if (word.includes('=') || SWIFT_BOOLEAN_OPTIONS.has(word)) continue;
-            const next = words[i + 1];
-            if (next && !next.startsWith('-') && next !== 'repl') i += 1;
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'go') {
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') break;
-            if (/^--?(?:exec|toolexec)(?:=|$)/.test(word)) {
-                return { opaque: true, eval: null, delegated: null };
-            }
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'cmake') {
-        for (let i = 1; i < words.length; i += 1) {
-            const word = words[i];
-            if (word === '--') break;
-            if (word === '-P' || word === '-E') return { opaque: true, eval: null, delegated: null };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'npx' || executable === 'pnpx' || executable === 'bunx') {
-        const scanned = scanWrapperArgs(words.slice(1), NPX_WRAPPER_SPEC);
-        if (scanned.opaque || !scanned.rest.length) {
-            return { opaque: true, eval: scanned.eval, delegated: null };
-        }
-        return { opaque: false, eval: null, delegated: scanned.rest };
-    }
-    if (executable === 'npm') {
-        const global = scanWrapperArgs(words.slice(1), {
-            rejectFlags: new Set(['-c', '--call']),
-            boolFlags: new Set([
-                '-s', '--silent', '-q', '--quiet', '-d', '-dd', '-ddd', '--verbose',
-                '--workspaces', '--ws', '--include-workspace-root', '--if-present',
-                '--ignore-scripts', '--prefer-offline', '--prefer-online', '--offline',
-                '--json', '--long', '--parseable', '--dry-run', '--legacy-peer-deps',
-                '--force', '--global', '-g', '--production', '--prod', '--fund',
-                '--audit', '--progress', '--color', '--unicode', '--timing',
-                '--foreground-scripts', '--engine-strict', '--yes', '-y',
-            ]),
-            boolShortChars: 'sqdyg',
-            valueFlags: new Set([
-                '--prefix', '-C', '--workspace', '-w', '--loglevel', '--registry',
-                '--userconfig', '--cache', '--omit', '--include', '--location', '--tag',
-            ]),
-            optionalBoolValues: NPM_OPTIONAL_BOOL_VALUES,
-            allowNoPrefix: true,
-        });
-        if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
-        const sub = global.rest[0];
-        if (sub && sub.includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (sub === 'exec' || sub === 'x') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), NPX_WRAPPER_SPEC);
-            if (scanned.opaque || !scanned.rest.length) {
-                return { opaque: true, eval: scanned.eval, delegated: null };
-            }
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        if (sub === 'explore') return { opaque: true, eval: null, delegated: null };
-        for (const arg of global.rest.slice(1)) {
-            if (arg === '--') break;
-            if (/^(?:-c|--call|--script-shell|--shell|--userconfig)(?:=|$)/.test(arg)) {
-                return { opaque: true, eval: null, delegated: null };
-            }
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'pnpm') {
-        const pnpmReject = new Set([
-            '-c', '--shell-mode', '--config.shell-mode', '--shell-emulator', '--config.shell-emulator',
-        ]);
-        const global = scanWrapperArgs(words.slice(1), {
-            rejectFlags: pnpmReject,
-            shellModeReject: true,
-            boolFlags: new Set([
-                '-r', '--recursive', '-w', '--workspace-root', '-s', '--silent', '--verbose',
-                '--stream', '--parallel', '--aggregate-output', '--frozen-lockfile',
-                '--ignore-scripts', '--offline', '--prefer-offline', '--if-present',
-                '--color', '--json', '--long', '--parseable', '--prod', '-P', '--dev', '-D',
-                '--optional', '--force', '--lockfile-only', '--fix-lockfile',
-                '--shamefully-hoist', '--strict-peer-dependencies', '--use-stderr',
-                '--report-summary',
-            ]),
-            boolShortChars: 'rwsPD',
-            valueFlags: new Set([
-                '-C', '--dir', '-F', '--filter', '--filter-prod',
-                '--workspace-concurrency', '--reporter', '--loglevel',
-            ]),
-            optionalBoolValues: BOOL_LITERAL_VALUES,
-            allowNoPrefix: true,
-        });
-        if (global.opaque) return { opaque: true, eval: global.eval, delegated: null };
-        const sub = global.rest[0];
-        if (sub && sub.includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (sub === 'exec' || sub === 'dlx') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), {
-                rejectFlags: pnpmReject,
-                shellModeReject: true,
-                boolFlags: new Set(['-r', '--recursive', '--parallel', '-s', '--silent', '--report-summary']),
-                boolShortChars: 'rs',
-                valueFlags: new Set(['-p', '--package', '-F', '--filter', '-C', '--dir']),
-                optionalBoolValues: BOOL_LITERAL_VALUES,
-            });
-            if (scanned.opaque || !scanned.rest.length) {
-                return { opaque: true, eval: scanned.eval, delegated: null };
-            }
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        if (sub === 'with' && global.rest.length > 2) {
-            return { opaque: false, eval: null, delegated: ['pnpm', ...global.rest.slice(2)] };
-        }
-        if ((sub === 'recursive' || sub === 'multi' || sub === 'm' || sub === 'pm') && global.rest.length > 1) {
-            return { opaque: false, eval: null, delegated: ['pnpm', ...global.rest.slice(1)] };
-        }
-        if (sub && !PNPM_BUILTIN_SUBCOMMANDS.has(sub) && shouldDelegateRuntimeTarget(global.rest)) {
-            return { opaque: false, eval: null, delegated: global.rest };
-        }
-        for (const arg of global.rest.slice(1)) {
-            if (arg === '--') break;
-            const flag = arg.split('=', 1)[0];
-            if (pnpmReject.has(flag) || /^--(?:config\.)?(?:script-shell|userconfig)$/.test(flag)) {
-                return { opaque: true, eval: null, delegated: null };
-            }
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'yarn') {
-        const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set([
-                '-s', '--silent', '--verbose', '--frozen-lockfile', '--immutable',
-                '--immutable-cache', '--check-cache', '--offline', '--prefer-offline',
-                '--non-interactive', '--ignore-scripts', '--ignore-engines',
-                '--ignore-platform', '--ignore-optional', '--check-files', '--flat',
-                '--force', '--har', '--json', '--production', '--prod',
-                '--pure-lockfile', '--emoji', '--enable-pnp', '--disable-pnp',
-                '--inline-builds',
-            ]),
-            boolShortChars: 's',
-            valueFlags: new Set([
-                '--cwd', '--mode', '--modules-folder', '--cache-folder',
-                '--network-timeout', '--network-concurrency', '--registry',
-            ]),
-            optionalBoolValues: BOOL_LITERAL_VALUES,
-            allowNoPrefix: true,
-        });
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
-        const sub = global.rest[0];
-        if (sub && sub.includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (sub === 'exec' || sub === 'dlx') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), {
-                boolFlags: new Set(['-q', '--quiet', '-s', '--silent']),
-                boolShortChars: 'qs',
-                valueFlags: new Set(['-p', '--package']),
-            });
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        if (sub === 'workspace' && global.rest.length > 2) {
-            return { opaque: false, eval: null, delegated: ['yarn', ...global.rest.slice(2)] };
-        }
-        if (sub === 'workspaces' && global.rest[1] === 'foreach') {
-            const scanned = scanWrapperArgs(global.rest.slice(2), {
-                boolFlags: new Set([
-                    '-a', '-A', '--all', '-R', '--recursive', '-W', '--worktree',
-                    '-v', '--verbose', '-p', '--parallel', '-i', '--interlaced',
-                    '-t', '--topological', '--topological-dev', '--no-private',
-                ]),
-                boolShortChars: 'aARWvpit',
-                valueFlags: new Set(['--include', '--exclude', '--from', '-j', '--jobs']),
-            });
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: false, eval: null, delegated: ['yarn', ...scanned.rest] };
-        }
-        if (sub === 'node') return { opaque: false, eval: null, delegated: ['node', ...global.rest.slice(1)] };
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'uv' || executable === 'uvx') {
-        const uvRunSpec = {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '-n', '--no-cache',
-                '--all-extras', '--all-groups', '--all-packages',
-                '--no-dev', '--only-dev', '--no-default-groups', '--no-editable',
-                '--exact', '--no-env-file', '--no-sync', '--no-project',
-                '--isolated', '--active', '--frozen', '--locked', '--offline',
-                '--no-offline', '--no-index', '--no-sources', '--no-build-isolation',
-                '--no-build', '--no-binary', '--no-require-build-hashes',
-                '--refresh', '--preview', '--no-preview', '--native-tls',
-                '--system-certs', '--managed-python', '--no-managed-python',
-                '--no-python-downloads', '--no-progress', '--no-config',
-                '-s', '--script', '--gui-script', '-m', '--module', '--lfs',
-            ]),
-            boolShortChars: 'qvnsm',
-            valueFlags: new Set([
-                '-w', '--with', '--with-editable', '--with-requirements',
-                '-p', '--python', '--python-preference', '--python-platform',
-                '--directory', '--project', '--package', '--group', '--only-group',
-                '--extra', '--no-group', '--no-extra', '--no-editable-package',
-                '--no-sources-package', '--no-build-isolation-package',
-                '--no-build-package', '--no-binary-package', '--env-file', '--from',
-                '--index', '--default-index', '-i', '--index-url', '--extra-index-url',
-                '-f', '--find-links', '-c', '--constraints', '-b', '--build-constraints',
-                '--overrides', '--cache-dir', '--config-file', '--allow-insecure-host',
-                '--color', '--link-mode', '--index-strategy', '--keyring-provider',
-                '--torch-backend',
-            ]),
-        };
-        if (executable === 'uvx') {
-            const scanned = scanWrapperArgs(words.slice(1), uvRunSpec);
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: true, eval: null, delegated: scanned.rest };
-        }
-        const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set([
-                '-q', '--quiet', '-v', '--verbose', '-n', '--no-cache',
-                '--offline', '--no-offline', '--preview', '--no-preview',
-                '--isolated', '--native-tls', '--system-certs',
-                '--managed-python', '--no-managed-python', '--no-python-downloads',
-                '--no-progress', '--no-config',
-            ]),
-            boolShortChars: 'qvn',
-            valueFlags: new Set([
-                '--directory', '--project', '--color', '--cache-dir',
-                '--config-file', '--allow-insecure-host', '--python-preference',
-            ]),
-        });
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
-        const sub = global.rest[0];
-        if (sub && sub.includes('$')) return { opaque: true, eval: null, delegated: null };
-        const runArgs = sub === 'run'
-            ? global.rest.slice(1)
-            : sub === 'tool' && global.rest[1] === 'run'
-                ? global.rest.slice(2)
-                : null;
-        if (runArgs) {
-            const scanned = scanWrapperArgs(runArgs, uvRunSpec);
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            const moduleMode = scanned.seenFlags.some((flag) => flag === '-m' || flag === '--module'
-                || (!flag.startsWith('--') && flag.startsWith('-') && flag.includes('m')));
-            if (moduleMode) return { opaque: false, eval: null, delegated: ['python3', '-m', ...scanned.rest] };
-            if (sub === 'run' && /\.py$/i.test(scanned.rest[0]) && scanned.rest[0] !== '-') {
-                return { opaque: false, eval: null, delegated: null };
-            }
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (Object.hasOwn(RUNNER_SPECS, executable)) {
-        const spec = RUNNER_SPECS[executable];
-        const global = scanWrapperArgs(words.slice(1), spec.global);
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
-        if (global.rest[0] && global.rest[0].includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (global.rest[0] === 'run') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), spec.run);
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'bundle') {
-        const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set(['-V', '--verbose', '--no-color']),
-            boolShortChars: 'V',
-            valueFlags: new Set(),
-        });
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
-        if (global.rest[0] && global.rest[0].includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (['exec', 'exe', 'ex'].includes(global.rest[0])) {
-            const scanned = scanWrapperArgs(global.rest.slice(1), {
-                boolFlags: new Set(['--keep-file-descriptors', '-q', '--quiet']),
-                boolShortChars: 'q',
-                valueFlags: new Set(['--gemfile']),
-            });
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    if (executable === 'gem') {
-        const global = scanWrapperArgs(words.slice(1), {
-            boolFlags: new Set(['-q', '--quiet', '-V', '--verbose', '--silent', '--norc']),
-            boolShortChars: 'qV',
-            valueFlags: new Set(['--config-file']),
-        });
-        if (global.opaque) return { opaque: true, eval: null, delegated: null };
-        if (global.rest[0] && global.rest[0].includes('$')) return { opaque: true, eval: null, delegated: null };
-        if (global.rest[0] === 'exec') {
-            const scanned = scanWrapperArgs(global.rest.slice(1), {
-                boolFlags: new Set(['-q', '--quiet', '-V', '--verbose', '--silent', '--conservative', '--prerelease', '--pre']),
-                boolShortChars: 'qV',
-                valueFlags: new Set(['-v', '--version', '-g', '--gem', '-s', '--source']),
-            });
-            if (scanned.opaque || !scanned.rest.length) return { opaque: true, eval: null, delegated: null };
-            return { opaque: false, eval: null, delegated: scanned.rest };
-        }
-        return { opaque: false, eval: null, delegated: null };
-    }
-    return null;
-}
-
-// Language runtimes and build tools are benign pipe sources when running a
-// project command or script file, never when evaluating inline code from an
-// eval flag (python -c, node -e, ruby -e, php -r/--run, make --eval, bun -e,
-// deno eval/repl, rake -e, swift -e), reading code from stdin (-), or
-// delegating through a wrapper (npx, uv run, bundle exec, etc.) to an unsafe
-// command. Unknown runtime options without '=' fail closed by assuming a
-// following non-flag token may be their value.
-function safeBuildPipeSource(words, executable, depth = 0) {
-    if (depth > 8 || !executable || !SAFE_BUILD_PIPE_EXECUTABLES.has(executable)) return false;
-    const inspected = inspectRuntimeInvocation(words, executable);
-    if (inspected) {
-        if (inspected.opaque) return false;
-        if (inspected.delegated) {
-            const subWords = inspected.delegated;
-            if (!subWords.length) return false;
-            const subExec = shellExecutable(subWords[0]);
-            if (SAFE_PIPE_EXECUTABLES.has(subExec)) return true;
-            return safeBuildPipeSource(subWords, subExec, depth + 1);
-        }
-        return true;
-    }
-    const evalOptions = INTERPRETER_EVAL_OPTIONS.get(executable);
-    if (evalOptions && evalFlagCode(words, evalOptions)) return false;
-    if (words.slice(1).includes('-')) return false;
-    return true;
+// A build tool or a language runtime is a benign pipe source when it runs a
+// project command or a script file, never when its command line carries code
+// (python -c, uv run python -c, npx sh -c).
+function safeBuildPipeSource(words, executable) {
+    return SAFE_BUILD_PIPE_EXECUTABLES.has(executable)
+        && !words.some((word) => WRAPPED_SHELLS.has(shellExecutable(word)))
+        && !optionCode(words);
 }
 
 // splitLogicalUnits splits a command line on unquoted command separators that
@@ -6520,23 +4903,17 @@ function safeBuildPipeSource(words, executable, depth = 0) {
 // separators stays one unit (its internal | is handled by splitPipeSegments).
 function splitLogicalUnits(command) {
     const units = [];
-    let unit = '';
-    let quote = '';
-    let escaped = false;
+    const marks = quoting(command);
+    let from = 0;
     for (let i = 0; i < command.length; i += 1) {
         const char = command[i];
-        const next = command[i + 1];
-        if (escaped) { unit += char; escaped = false; continue; }
-        if (char === '\\' && quote !== "'") { unit += char; escaped = true; continue; }
-        if (quote) { unit += char; if (char === quote) quote = ''; continue; }
-        if (char === "'" || char === '"') { unit += char; quote = char; continue; }
-        if ((char === '&' && next === '&') || (char === '|' && next === '|')) {
-            units.push(unit); unit = ''; i += 1; continue;
-        }
-        if (char === ';' || char === '\n') { units.push(unit); unit = ''; continue; }
-        unit += char;
+        const list = (char === '&' || char === '|') && command[i + 1] === char;
+        if (marks[i] || !(list || char === ';' || char === '\n')) continue;
+        units.push(command.slice(from, i));
+        if (list) i += 1;
+        from = i + 1;
     }
-    units.push(unit);
+    units.push(command.slice(from));
     return units;
 }
 
@@ -6613,7 +4990,7 @@ function pipedShellCommitInvocations(source, initialCwd) {
         const precedingOperator = previousOperator;
         previousOperator = unit.operator;
         const subshellState = shellSubshellState(unit.text);
-        const unitInSubshell = subshellDepth > 0 || subshellState.opensSubshell;
+        const unitInSubshell = subshellDepth > 0 || subshellState.opens > 0;
         const directoryExecutionUncertain = unitInSubshell
             || uncertainSyntax
             || precedingOperator === '&&'
@@ -6750,30 +5127,23 @@ function commandMayChangeShellTarget(command) {
 }
 
 function shellSubshellState(value) {
-    let quote = '';
-    let escaped = false;
+    const text = String(value || '');
+    const marks = quoting(text);
     let depth = 0;
     let ticks = 0;
-    let opensSubshell = false;
-    for (const character of String(value || '')) {
-        if (escaped) {
-            escaped = false;
-        } else if (character === '\\' && quote !== "'") {
-            escaped = true;
-        } else if (quote) {
-            if (character === quote) quote = '';
-        } else if (character === "'" || character === '"') {
-            quote = character;
-        } else if (character === '(') {
+    let opens = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        if (marks[i]) continue;
+        if (text[i] === '(') {
             depth += 1;
-            opensSubshell = true;
-        } else if (character === ')') {
+            opens += 1;
+        } else if (text[i] === ')') {
             depth -= 1;
-        } else if (character === '`') {
+        } else if (text[i] === '`') {
             ticks += 1;
         }
     }
-    return { delta: depth, opensSubshell, ticks };
+    return { delta: depth, opens, ticks };
 }
 
 function literalProducerPayload(tokens) {
@@ -7229,12 +5599,14 @@ function indirectCommitInvocation(words, initialCwd) {
     return details;
 }
 
-// Recognized eval flags per interpreter: flags that take a code string to
-// evaluate. The original set (python/node/perl/ruby/php) is extended with other
-// common interpreters an agent could use to wrap a commit.
+// The options that carry code, per program. A name without a dash is a
+// subcommand: everything after it is code.
 const INTERPRETER_EVAL_OPTIONS = new Map([
-    ['node', ['-e', '--eval', '-p', '--print']],
-    ['nodejs', ['-e', '--eval', '-p', '--print']],
+    ['node', ['-e', '--eval', '-p', '--print', '-pe']],
+    ['nodejs', ['-e', '--eval', '-p', '--print', '-pe']],
+    ['bun', ['-e', '--eval', '-p', '--print']],
+    ['deno', ['eval']],
+    ['python', ['-c']],
     ['perl', ['-e', '-E']],
     ['ruby', ['-e']],
     ['php', ['-r', '-B', '-R', '-E', '--run', '--process-begin', '--process-code', '--process-end']],
@@ -7250,76 +5622,159 @@ const INTERPRETER_EVAL_OPTIONS = new Map([
     ['swipl', ['-g', '-t']],
     ['guile', ['-c']],
     ['sbcl', ['--eval']],
+    ['rake', ['-e', '--execute']],
+    ['swift', ['-e']],
     // GNU make reads --eval as makefile text, whose recipes run in a shell.
     ['make', ['--eval', '-E']],
     ['gmake', ['--eval', '-E']],
 ]);
 
-// evalFlagCode collects all code strings passed via recognized eval-style flags
-// (and the remaining tokens after options), mirroring Git/POSIX short/long/joined
-// option forms. Returns null when no such flag is present.
-function evalFlagCode(words, options, { bundledShort = false, attachedShort = '', separateValueShort = '' } = {}) {
-    const shortChars = new Set(
-        options.filter((candidate) => candidate.length === 2 && candidate.startsWith('-')).map((c) => c[1]),
-    );
+// The runtimes whose options end at the first operand, the script: what follows
+// is the script's own. The letters are the short options that take a value.
+const SCRIPT_RUNTIMES = new Map([
+    ['node', 'Cr'],
+    ['nodejs', 'Cr'],
+    ['bun', 'Fcdlru'],
+    ['deno', 'Lc'],
+    ['python', 'WXm'],
+    ['perl', 'CDFIMVimx'],
+    ['ruby', 'CEFIirx'],
+    ['php', 'cdz'],
+]);
+
+const AWK_PROGRAMS = new Set(['awk', 'gawk', 'mawk', 'nawk']);
+
+// optionCode reads the code an interpreter takes from its command line, with the
+// words after it, or null. Any word can be the interpreter, so a runner in front
+// of it (npx node -e, uv run python -c) needs no list.
+function optionCode(words) {
+    for (let start = 0; start < words.length; start += 1) {
+        const program = shellExecutable(words[start]).replace(/^python[\d.]+$/, 'python');
+        if (AWK_PROGRAMS.has(program)) return awkProgram(words.slice(start));
+        if (!INTERPRETER_EVAL_OPTIONS.has(program)) continue;
+        const { code, end } = interpreterOptions(program, words, start + 1);
+        // A bare word or number is no program: node --no-warnings script.js -p 3000.
+        if (/[^\w.-]/.test(code)) return { code, rest: words.slice(end) };
+        start = end - 1;
+    }
+    return null;
+}
+
+// The code among an interpreter's options, which start at from, and where they end.
+function interpreterOptions(program, words, from) {
+    const options = INTERPRETER_EVAL_OPTIONS.get(program);
+    const letters = SCRIPT_RUNTIMES.get(program);
     const codes = [];
-    let rest = [];
+    let skipped;
+    let end = from;
+    for (; end < words.length; end += 1) {
+        const word = words[end];
+        const next = words[end + 1] ?? '';
+        if (options.includes(word)) {
+            codes.push(word.startsWith('-') ? next : words.slice(end + 1).join('\n'));
+            end = word.startsWith('-') ? end + 1 : words.length;
+        } else if (word === '--') {
+            break;
+        } else if (!word.startsWith('-') || word === '-') {
+            if (letters !== undefined && !(word === 'run' && (program === 'bun' || program === 'deno'))) break;
+        } else if (word.startsWith('--')) {
+            const option = options.find((name) => word.startsWith(`${name}=`));
+            if (option) codes.push(word.slice(option.length + 1));
+            // An option this table does not know may take the next word as its value.
+            else if (letters !== undefined && !word.includes('=') && !next.startsWith('-')) {
+                skipped = next || undefined;
+                end += 1;
+            }
+        } else {
+            // Bundled short options, as in perl -lne or ruby -W0e: the first
+            // letter that takes a value takes the rest of the word or the next one.
+            const at = letters === undefined
+                ? (options.includes(word.slice(0, 2)) ? 1 : -1)
+                : [...word].findIndex((letter) => options.includes(`-${letter}`) || letters.includes(letter));
+            if (at < 0 || /\W/.test(word.slice(1, at))) continue;
+            // python -m hands every word that follows to the module.
+            if (program === 'python' && word[at] === 'm') {
+                end = words.length;
+                break;
+            }
+            const code = options.includes(`-${word[at]}`);
+            if (code) codes.push(word.slice(at + 1) || next);
+            if (at === word.length - 1 && (code || !next.startsWith('-'))) end += 1;
+        }
+    }
+    // Code in any other place: node --import "data:...", python -m timeit "...",
+    // make 'X:=$(shell ...)'. A call with a quoted argument gives it away.
+    const call = codes.length ? undefined : words.slice(from, end).find((word) => /\w\(\[?['"`]|\$\(shell\s/.test(word));
+    return { code: call ?? codes.join('\n'), end, skipped };
+}
+
+// The program of an awk command: every -e or --source script, or else the first
+// operand after the options that take a value.
+function awkProgram(words) {
+    const scripts = [];
+    let sawProgramFile = false;
+    let positionalProgram = null;
     for (let index = 1; index < words.length; index++) {
-        const word = words[index];
-        if (word === '--') {
-            rest = words.slice(index + 1);
+        const arg = words[index];
+        if (arg === '--') {
+            if (!scripts.length && !sawProgramFile && words[index + 1]) {
+                positionalProgram = words[index + 1];
+            }
             break;
         }
-        if (options.includes(word) && typeof words[index + 1] === 'string') {
-            codes.push(words[index + 1]);
-            index += 1;
-            rest = words.slice(index + 1);
-            continue;
-        }
-        const longOption = options.find((candidate) => (
-            candidate.startsWith('--') && word.startsWith(`${candidate}=`)
-        ));
-        if (longOption) {
-            codes.push(word.slice(longOption.length + 1));
-            rest = words.slice(index + 1);
-            continue;
-        }
-        if (bundledShort && word.startsWith('-') && !word.startsWith('--') && word.length > 2) {
-            const chars = word.slice(1);
-            let matched = false;
-            for (let j = 0; j < chars.length; j += 1) {
-                const ch = chars[j];
-                if (shortChars.has(ch)) {
-                    if (j < chars.length - 1) {
-                        codes.push(chars.slice(j + 1));
-                    } else if (typeof words[index + 1] === 'string') {
-                        codes.push(words[++index]);
-                    }
-                    rest = words.slice(index + 1);
-                    matched = true;
-                    break;
-                }
-                if (separateValueShort.includes(ch)) {
-                    if (j === chars.length - 1 && typeof words[index + 1] === 'string' && !words[index + 1].startsWith('-')) {
-                        index += 1;
-                    }
-                    break;
-                }
-                if (attachedShort.includes(ch)) break;
+        if (!arg.startsWith('-') || arg === '-') {
+            if (!scripts.length && !sawProgramFile && positionalProgram === null) {
+                positionalProgram = arg;
             }
-            if (matched) continue;
-        } else {
-            const shortOption = options.find((candidate) => (
-                candidate.length === 2 && word.startsWith(candidate) && word.length > 2
-            ));
-            if (shortOption) {
-                codes.push(word.slice(shortOption.length));
-                rest = words.slice(index + 1);
+            break;
+        }
+        if (arg.startsWith('--')) {
+            const eq = arg.indexOf('=');
+            const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+            const val = eq >= 0 ? arg.slice(eq + 1) : null;
+            if (flag.length >= 4 && '--source'.startsWith(flag)) {
+                if (val !== null) scripts.push(val);
+                else if (typeof words[index + 1] === 'string') scripts.push(words[++index]);
                 continue;
+            }
+            if ((flag.length >= 4 && '--file'.startsWith(flag))
+                || (flag.length >= 4 && '--exec'.startsWith(flag))) {
+                sawProgramFile = true;
+                if (val === null && typeof words[index + 1] === 'string') index += 1;
+                continue;
+            }
+            if (val === null && (
+                (flag.length >= 4 && '--field-separator'.startsWith(flag))
+                || (flag.length >= 4 && '--assign'.startsWith(flag))
+                || (flag.length >= 5 && '--include'.startsWith(flag))
+                || (flag.length >= 4 && '--load'.startsWith(flag))
+            )) {
+                if (typeof words[index + 1] === 'string') index += 1;
+            }
+            continue;
+        }
+        const chars = arg.slice(1);
+        for (let j = 0; j < chars.length; j += 1) {
+            const ch = chars[j];
+            if (ch === 'e') {
+                if (j < chars.length - 1) scripts.push(chars.slice(j + 1));
+                else if (typeof words[index + 1] === 'string') scripts.push(words[++index]);
+                break;
+            }
+            if (ch === 'f' || ch === 'E') {
+                sawProgramFile = true;
+                if (j === chars.length - 1 && typeof words[index + 1] === 'string') index += 1;
+                break;
+            }
+            if ('Fvil'.includes(ch)) {
+                if (j === chars.length - 1 && typeof words[index + 1] === 'string') index += 1;
+                break;
             }
         }
     }
-    return codes.length ? { code: codes.join('\n'), rest } : null;
+    if (scripts.length) return { code: scripts.join('\n'), rest: [] };
+    if (positionalProgram !== null) return { code: positionalProgram, rest: [] };
+    return null;
 }
 
 // Programs whose -e/-c/-r argument is a pattern or script text, NOT executed
@@ -7329,6 +5784,21 @@ const NON_EXECUTING_EVAL_PROGRAMS = new Set([
     'grep', 'egrep', 'fgrep', 'rg', 'sed', 'ack', 'git', 'find', 'cat', 'echo', 'printf',
 ]);
 
+// The code an interpreter runs from its command line, with the words after it,
+// or null.
+export function interpreterCode(words) {
+    const executable = shellExecutable(words[0] ?? '');
+    if (NON_EXECUTING_EVAL_PROGRAMS.has(executable)) return null;
+    const found = NON_EXECUTING_COMMANDS.has(executable) || REMOTE_COMMAND_DRIVERS.has(executable) ? null : optionCode(words);
+    if (found) return found;
+    // An interpreter the table does not know, such as janet or osascript: an
+    // option that usually carries code, with code that starts a process.
+    const at = words.findIndex((word, index) => index > 0
+        && /\b(?:argv|child_process|exec|popen|spawn|subprocess|system)\b/.test(word)
+        && (/^(?:-[cepr]|--(?:eval|exec|print))$/.test(words[index - 1]) || /^(?:-[cepr]|--(?:eval|exec|print)=)/.test(word)));
+    return at < 0 ? null : { code: words[at], rest: words.slice(at + 1) };
+}
+
 function interpretedCommitInvocation(words, initialCwd) {
     const found = interpreterCode(words);
     if (!found) return null;
@@ -7336,135 +5806,13 @@ function interpretedCommitInvocation(words, initialCwd) {
         || interpretedArgumentCommitInvocation(found.code, found.rest, initialCwd);
 }
 
-const DELEGATION_WRAPPERS = new Set([
-    'npx', 'pnpx', 'bunx', 'npm', 'pnpm', 'yarn', 'bun', 'deno',
-    'uv', 'uvx', 'poetry', 'pdm', 'rye', 'pipx', 'conda', 'mamba',
-    'bundle', 'gem', 'ruby',
-]);
-
-// The code an interpreter runs from its command line, with the words after it,
-// or null.
-export function interpreterCode(words, depth = 0) {
-    if (depth > 8 || !words.length) return null;
-    const executable = shellExecutable(words[0]);
-    const inspected = inspectRuntimeInvocation(words, executable);
-    if (inspected) {
-        const delegatedEval = inspected.delegated ? interpreterCode(inspected.delegated, depth + 1) : null;
-        if (inspected.eval && delegatedEval) {
-            return {
-                code: `${inspected.eval.code}\n${delegatedEval.code}`,
-                rest: [...(inspected.eval.rest || []), ...(delegatedEval.rest || [])],
-                ...(inspected.eval.shell || delegatedEval.shell ? { shell: true } : {}),
-            };
-        }
-        if (inspected.eval || delegatedEval) return inspected.eval || delegatedEval;
-        if (inspected.opaque && DELEGATION_WRAPPERS.has(executable)) {
-            for (let k = 1; k < words.length; k += 1) {
-                const target = words[k];
-                if (!target || target.startsWith('-')) continue;
-                const targetExec = shellExecutable(target);
-                if (isDelegatedExecutable(targetExec) || INTERPRETER_EVAL_OPTIONS.has(targetExec)) {
-                    const fallback = interpreterCode(words.slice(k), depth + 1);
-                    if (fallback) return fallback;
-                }
-            }
-        }
-        return null;
-    }
-
-    const options = INTERPRETER_EVAL_OPTIONS.get(executable);
-    if (options) {
-        const found = evalFlagCode(words, options, executable === 'perl'
-            ? { bundledShort: true, attachedShort: 'CDdFilMmVx', separateValueShort: 'I' }
-            : {});
-        if (found) return found;
-    }
-
-    // awk family: supports explicit -e/--source scripts (possibly multiple) as
-    // well as a first positional program after value-taking options.
-    if (['awk', 'gawk', 'mawk', 'nawk'].includes(executable)) {
-        const scripts = [];
-        let sawProgramFile = false;
-        let positionalProgram = null;
-        for (let index = 1; index < words.length; index++) {
-            const arg = words[index];
-            if (arg === '--') {
-                if (!scripts.length && !sawProgramFile && words[index + 1]) {
-                    positionalProgram = words[index + 1];
-                }
-                break;
-            }
-            if (!arg.startsWith('-') || arg === '-') {
-                if (!scripts.length && !sawProgramFile && positionalProgram === null) {
-                    positionalProgram = arg;
-                }
-                break;
-            }
-            if (arg.startsWith('--')) {
-                const eq = arg.indexOf('=');
-                const flag = eq >= 0 ? arg.slice(0, eq) : arg;
-                const val = eq >= 0 ? arg.slice(eq + 1) : null;
-                if (flag.length >= 4 && '--source'.startsWith(flag)) {
-                    if (val !== null) scripts.push(val);
-                    else if (typeof words[index + 1] === 'string') scripts.push(words[++index]);
-                    continue;
-                }
-                if ((flag.length >= 4 && '--file'.startsWith(flag))
-                    || (flag.length >= 4 && '--exec'.startsWith(flag))) {
-                    sawProgramFile = true;
-                    if (val === null && typeof words[index + 1] === 'string') index += 1;
-                    continue;
-                }
-                if (val === null && (
-                    (flag.length >= 4 && '--field-separator'.startsWith(flag))
-                    || (flag.length >= 4 && '--assign'.startsWith(flag))
-                    || (flag.length >= 5 && '--include'.startsWith(flag))
-                    || (flag.length >= 4 && '--load'.startsWith(flag))
-                )) {
-                    if (typeof words[index + 1] === 'string') index += 1;
-                }
-                continue;
-            }
-            const chars = arg.slice(1);
-            for (let j = 0; j < chars.length; j += 1) {
-                const ch = chars[j];
-                if (ch === 'e') {
-                    if (j < chars.length - 1) scripts.push(chars.slice(j + 1));
-                    else if (typeof words[index + 1] === 'string') scripts.push(words[++index]);
-                    break;
-                }
-                if (ch === 'f' || ch === 'E') {
-                    sawProgramFile = true;
-                    if (j === chars.length - 1 && typeof words[index + 1] === 'string') index += 1;
-                    break;
-                }
-                if ('Fvil'.includes(ch)) {
-                    if (j === chars.length - 1 && typeof words[index + 1] === 'string') index += 1;
-                    break;
-                }
-            }
-        }
-        if (scripts.length) return { code: scripts.join('\n'), rest: [] };
-        if (positionalProgram !== null) return { code: positionalProgram, rest: [] };
-        return null;
-    }
-
-    // Generic fallback: an unrecognized <prog> <eval-flag> <code> whose code
-    // executes something. Catches future interpreters (janet, deno --eval,
-    // bun -e) without enumerating each. The execution-indicator requirement +
-    // non-executing denylist avoids false positives such as `grep -e "git commit"`.
-    if (!NON_EXECUTING_EVAL_PROGRAMS.has(executable)) {
-        const generic = evalFlagCode(words, ['-e', '-c', '--eval', '--exec', '-p', '--print', '-r']);
-        if (generic && /\b(?:argv|child_process|exec|popen|spawn|subprocess|system)\b/.test(generic.code)) return generic;
-    }
-
-    return null;
-}
-
 // Code that can start a process: a system, exec, spawn or popen call, Python's
 // subprocess, Node's child_process, Perl's qx and pipe open, awk's getline,
 // and the backtick and %x of Ruby and Perl. print('git push') starts nothing.
 const CODE_RUNS_COMMANDS = /\b(?:child_process|exec\w*|getline|open|popen|qx|spawn\w*|subprocess|system)\b|`|%x/;
+
+// The word before a whole shell line: su -c, npx --call, yarn exec.
+const SHELL_LINE_OPTION = /^(?:-\w*c|--call|--command|exec)$/;
 
 // Programs whose code is shell commands outright, such as a make recipe.
 const SHELL_CODE_PROGRAMS = new Set(['gmake', 'make']);
@@ -7490,16 +5838,72 @@ function isCodeReader(program) {
         || /^python(?:\d+(?:\.\d+)*)?$/.test(program) || INTERPRETER_EVAL_OPTIONS.has(program);
 }
 
+// Where a shell or an interpreter takes its code from: the operand that names its script, with
+// the words before and after it and the option that would hold the code instead. null when an
+// option holds the code already, and for a language with no such option.
+function scriptOperand(words) {
+    const program = shellExecutable(words[0]).replace(/^python[\d.]+$/, 'python');
+    if (WRAPPED_SHELLS.has(program)) {
+        const { sawDashC, sawDashS, end } = scanPosixShellOptions(words);
+        if (sawDashC) return null;
+        return {
+            operand: sawDashS ? undefined : words[end],
+            before: words.slice(0, end).filter((word) => !/^--?$/.test(word)),
+            option: '-c',
+            after: [program, ...words.slice(sawDashS ? end : end + 1)],
+        };
+    }
+    const option = INTERPRETER_EVAL_OPTIONS.get(program)?.[0];
+    if (!option) return null;
+    const { code, end, skipped } = interpreterOptions(program, words, 1);
+    if (code) return null;
+    let operand = words[end];
+    if (!SCRIPT_RUNTIMES.has(program)) operand = words.slice(1).find((word) => word === '-' || !word.startsWith('-'));
+    // python -m runs a module, and make a makefile, unless -f - says otherwise.
+    if (program === 'python' && words.slice(1, end).some((word) => /^-[A-Za-z]*m$/.test(word))) operand = 'module';
+    if (SHELL_CODE_PROGRAMS.has(program)) operand = words.some((word) => /^(?:-|-f-|--(?:make)?file=-)$/.test(word)) ? '-' : 'makefile';
+    return { operand, skipped, before: words.slice(0, end), option, after: words.slice(end + 1) };
+}
+
+// Whether that operand is the input: none, or -.
+const INPUT_NAME = /^(?:-|\/dev\/(?:stdin|fd\/0))$/;
+
+function readsInput(operand) {
+    return operand === undefined || INPUT_NAME.test(operand);
+}
+
 // A shell or interpreter started with no code on its command line and no script
 // file reads the code from its input: sh, bash -s, python3 -, node -.
 function readsStdinAsCode(tokens) {
+    if (['xargs', 'parallel'].includes(shellExecutable(tokens[0]))) return !takesInputAsData(tokens);
+    if (!isCodeReader(shellExecutable(tokens[0]))) return false;
+    // node --check x.js names a script, though --check might take a value.
+    const script = scriptOperand(tokens);
+    return script !== null && readsInput(script.operand ?? script.skipped);
+}
+
+// Programs that print, store or send what they are fed, and run none of it.
+function takesInputAsData(tokens) {
     const program = shellExecutable(tokens[0]);
-    if (WRAPPED_SHELLS.has(program)) return shellReadsStandardInput(tokens);
-    if (!isCodeReader(program) || program === 'make' || program === 'gmake' || OTHER_CODE_READERS.has(program)) return false;
-    const args = tokens.slice(1);
-    const evalOptions = INTERPRETER_EVAL_OPTIONS.get(program) ?? ['-c'];
-    if (args.some((arg) => evalOptions.includes(arg))) return false;
-    return !args.some((arg) => arg !== '-' && !arg.startsWith('-'));
+    return PIPE_SINKS_THAT_ONLY_STORE.has(program) || DATA_ARGUMENT_PROGRAMS.has(program) || textFilterIsData(program, tokens.slice(1));
+}
+
+// A command that is fed a text, as the command that holds it in its words: bash -s a <<<X runs
+// bash -c X bash a, python3 - a <<<X runs python3 -c X a, and xargs rm <<<X runs rm X. What
+// another program does with a text it may do with an argument or a command line. null when that
+// cannot be told.
+function wordsWithInput(tokens, text) {
+    const program = shellExecutable(tokens[0]);
+    if (/[$`]/.test(tokens[0])) return null;
+    if (program === 'xargs' || program === 'parallel') return [...tokens, ...shellWords(text), '-c', text];
+    const at = tokens.findIndex((word) => isCodeReader(shellExecutable(word)));
+    if (at < 0) return [...tokens, '-c', text];
+    const script = scriptOperand(tokens.slice(at));
+    if (script === null) return null;
+    // An operand the shell expands may name the input.
+    return readsInput(script.operand) || /[$`]/.test(script.operand)
+        ? [...tokens.slice(0, at), ...script.before, script.option, text, ...script.after]
+        : [...tokens, '-c', text];
 }
 
 // The text an echo or printf unit prints, or null. printf, and the echo of zsh
@@ -7535,14 +5939,13 @@ function placeOf(cwd, path) {
     return resolve(cwd, posix.normalize(String(path).replace(/\\/g, '/')));
 }
 
-// The script an echo or printf unit writes to a file, or tee writes after one in
-// a pipe: the file is not on disk yet for the guard to read, but its text is in
-// the line. Returns the places written and the text.
-function writtenScript(tokens, source, cwd, pipedText, isPosix = true) {
-    const targets = shellExecutable(tokens[0]) === 'tee' && pipedText !== null
-        ? tokens.slice(1).filter((word) => !word.startsWith('-'))
-        : redirectTargets(source, Infinity, { escape: isPosix });
-    const text = pipedText !== null && shellExecutable(tokens[0]) === 'tee' ? pipedText : printedText(tokens);
+// The script a unit writes to a file, by a redirect or as tee: the file is not on
+// disk yet for the guard to read, but the text that echo prints, or that the unit is
+// fed, is in the line. Returns the places written and the text.
+function writtenScript(tokens, source, cwd, fedText, isPosix = true) {
+    const targets = redirectTargets(source, Infinity, { escape: isPosix });
+    if (shellExecutable(tokens[0]) === 'tee') targets.push(...tokens.slice(1).filter((word) => !word.startsWith('-')));
+    const text = printedText(tokens) ?? fedText;
     const places = targets.filter((target) => target && !target.startsWith('/dev/')).map((target) => placeOf(cwd, target));
     return text !== null && places.length ? { paths: places, text } : null;
 }

@@ -36,7 +36,7 @@ import {
     isGuardedCandidate,
     isProtectedMutation,
     lineUnits,
-    normalizeAnsiCQuotes,
+    normalizeShellLine,
     parseGit,
     shellExecutable,
     shellUnits,
@@ -168,7 +168,7 @@ function hookPreToolUse(input) {
     if (rawCommand === null) return unknownExecutorShape(input, executor.name);
     // A POSIX shell reads $'...' with escapes; every check below sees the line
     // with the same quote boundaries the shell does.
-    const executorCommand = nonPosixExecutor(executor.name) ? rawCommand : normalizeAnsiCQuotes(rawCommand);
+    const executorCommand = nonPosixExecutor(executor.name) ? rawCommand : normalizeShellLine(rawCommand);
     // # starts a comment and a backtick a substitution in the POSIX shells; in
     // PowerShell a backtick escapes the character after it, and cmd has neither.
     const rawParsed = parseGit(executorCommand, undefined, { posix: !nonPosixExecutor(executor.name) });
@@ -179,7 +179,7 @@ function hookPreToolUse(input) {
         rawParsed.opaqueCommitHiding = true;
         rawParsed.opaqueSink = true;
         rawParsed.hiddenCode = true;
-        rawParsed.pipelineOnly = false;
+        rawParsed.shapeOnly = false;
     }
     // What this guard enforces is the user's to change, not the command's it
     // guards: a write into .git/aimhooman, an exception, an uninstall or a
@@ -625,9 +625,9 @@ function hookPreToolUse(input) {
         && candidate.prefixRisk
     ));
     // Where the profile does not refuse every line it cannot read to its end, a
-    // plain pipeline of ordinary programs is no more a hidden commit than the
-    // same programs run apart: only what runs unread code can be.
-    const opaqueHiding = parsed.opaqueCommitHiding && !(profile !== 'strict' && parsed.pipelineOnly);
+    // pipeline, a group or a loop of ordinary programs is no more a hidden commit than
+    // the same programs run apart: only what runs unread code can be.
+    const opaqueHiding = parsed.opaqueCommitHiding && !(profile !== 'strict' && parsed.shapeOnly);
     // Nothing here was modelled, yet the shape can still hide a commit — a pipe
     // into a shell, a fed script. There is no argv to read a --no-verify out of,
     // which is the reason to refuse rather than a reason to let it past. A git
@@ -676,15 +676,13 @@ function hookPreToolUse(input) {
     // to read a --no-verify out of. The earlier message reused the commit text
     // above, which told a developer to "retry the commit" for a command that
     // was not a commit at all — this names the real shape instead. The message
-    // is conditional on whether a pipe is actually present: opaque syntax
-    // without a pipe (a subshell, a brace group, command substitution) should
-    // not tell the developer to "drop the `| bash` segment" on a command that
-    // has no `|`.
+    // is conditional on whether a pipe is actually present: a line without one
+    // should not tell the developer to "drop the `| bash` segment".
     const opaquePipelineReason = commit
         ? unmodelledPrefixReason
         : hasUnquotedPipe(executorCommand)
             ? 'aimhooman cannot prove this pipeline is read-only: a shell or code-executing segment can hide a commit or run arbitrary commands. Drop that segment (for example the `| bash`) and run the pieces separately.'
-            : 'aimhooman cannot prove this command is read-only: it uses shell syntax (a subshell, command substitution, script-feed redirect, background job, or brace group) that can hide a commit or run arbitrary commands. Run the pieces separately.';
+            : 'aimhooman cannot prove this command is read-only: it runs code the guard does not read (a script from a file or a variable, `source`, `eval`), or reaches into .git from a loop, a group or a substitution. Run that part on its own, as a plain command.';
     const blocks = [];
     // potentialCommit treats a command as leading to a commit. uncertainShell
     // was too broad: it flagged any pipe, so a benign read-only pipeline

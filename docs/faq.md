@@ -32,25 +32,40 @@ commit access. The agent guard fails closed on what it cannot prove: empty, inva
 or non-object hook JSON, missing managed final guards (also for Git written inside
 `$(...)`), a push with `--no-verify`, and hook or receive-pack indirection around
 protected ref mutations are denied on every profile, and `strict` additionally rejects `--no-verify` on commits, merges
-and pulls, unknown executor shapes, and uncertain commit execution. Read-only
-commands run, and so do pipelines of ordinary programs, alone or in a list joined by `;`,
-`&&` or `||` (`ps aux | grep node`, `npm test 2>&1 | tee test.log`, `cd app; ls | head`),
-a commit or push followed by an output redirect
-(`git commit -m x 2>&1`) and arithmetic over numbers and names (`echo $((a > b))`); the guard stands between the agent and protected Git
-mutations, not between you and reading a repository. On `clean` and `compliance` it
-still refuses what it cannot read: a pipe into a shell, or into `xargs` with anything
-but a program that only reads (`grep`, `wc`, `ls`) or Git deleting branches, tags or
-stashes (`git branch -d`); `eval` and `source`; a command word that a substitution or a
-variable can turn into Git (`$(which git) status`, `G=git; $G commit -m x`); a Git
-command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
-`update-ref`) piped into another program, sent to the background or given input with
-`<`; and, on a line with no Git command, a subshell, brace group, loop, command
-substitution or process substitution it cannot show to be read-only. A commit followed
-by a pipe is read like any other, and so is one sent to the background, except that a
-commit which stages at commit time (`git commit -a`, or a `git add` before it on the
-line) is refused when the line also sends something to the background. `strict` refuses
-a ref update it cannot read to its end, a redirect included, and a line with no Git
-command that it cannot read. Git hooks are not a sandbox: an editor or another local
+and pulls, unknown executor shapes, and uncertain commit execution. The guard
+stands between the agent and protected Git mutations, not between you and reading a
+repository.
+
+On `clean` and `compliance` a line is judged by the commands in it. Pipelines of ordinary
+programs run (`ps aux | grep node`, `npm test 2>&1 | tee test.log`). So do subshells,
+groups, functions, loops, substitutions, background jobs and a file handed over with `<`,
+when each command in them could run by itself: `(cd app && npm test)`, `npm run dev &`,
+`for f in *.js; do node --check "$f"; done`, `wc -l < list.txt`. A commit or push may be
+followed by an output redirect (`git commit -m x 2>&1`), and a commit by a pipe. Refused is
+what the guard cannot read:
+
+- a pipe or a file into anything but a program that takes text (`grep`, `sort`, `jq`) or a
+  read loop: a shell or an interpreter (`curl ... | sh`, `bash < x.sh`,
+  `cat a.json | node -e '...'`), a program of your own, or `xargs` with more than a program
+  that only reads (`xargs wc -l`) or Git deleting branches, tags or stashes (`git branch -d`)
+- `eval` and `source`
+- a command word that a substitution or a variable can turn into Git (`$(which git) status`,
+  `G=git; $G commit -m x`)
+- a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
+  `update-ref`) piped into another program, sent to the background or given input with `<`
+- a commit that stages at commit time (`git commit -a`, or a `git add` before it on the
+  line) when the line also sends something to the background
+- a loop, a group or a substitution that names `.git`
+
+`strict` refuses a ref update it cannot read to its end, a redirect included, and any line
+with a subshell, group, loop, background job or `<` in it. It lets a substitution through
+only as text for a program that prints or sends it (`echo $(date)`, not `npm test $(date)`),
+and a pipeline only of programs it knows (`git log | head`, not `ps aux | grep node`).
+
+On every profile a heredoc is read as what its command makes of it: text for `cat`, code for
+`bash` or `python3`. Arithmetic over numbers and names (`echo $((a > b))`) is a number.
+
+Git hooks are not a sandbox: an editor or another local
 program started during a commit has the same filesystem access and can change a later
 hook. Wrappers that can select another cwd or filesystem namespace (`sudo`, `chroot`,
 WSL, sandbox launchers) fail closed on every profile; retry as a direct Git command from

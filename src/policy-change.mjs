@@ -15,7 +15,8 @@ import { canonicalPath } from './git-path.mjs';
 import { gitBuf, openRepo } from './gitx.mjs';
 import { resolveStagedPolicy } from './scan-target.mjs';
 import {
-    groupedWords,
+    commandWords,
+    directoryScopes,
     inspectCommitOptions,
     interpreterCode,
     lineUnits,
@@ -27,8 +28,8 @@ import {
     shellWords,
     substitutionBodies,
     unescapeNonPosix,
-    unwrapShellControl,
     windowsShellPayload,
+    withHereStrings,
     withoutRedirections,
 } from './shell-parse.mjs';
 
@@ -135,10 +136,13 @@ function dropRedirects(words) {
 // line before the command sees it, wherever they sit: cp evil .aimhooman.json>/dev/null
 // still copies to the file. It takes the parentheses of a subshell and the keyword of a
 // compound command off too, so (cp evil .aimhooman.json) and then cp evil .aimhooman.json
-// write it. The other shells keep the operators among the words.
+// write it, and feeds bash <<< 'cp evil .aimhooman.json' its code. The other shells keep the
+// operators among the words.
 function unitWords(text, posix) {
     const words = shellWords(withoutRedirections(text, posix), 512, { escape: posix });
-    return posix ? unwrapShellControl(groupedWords(unwrapShellControl(words).tokens, text)).tokens : dropRedirects(words);
+    if (!posix) return dropRedirects(words);
+    const command = commandWords(words, text).tokens;
+    return withHereStrings(command, text) ?? command;
 }
 
 // Git takes any unambiguous prefix of a long option, so --al is --all; one that is
@@ -670,7 +674,9 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
             if (writesPolicy(body, posix, ctx, depth + 1)) return true;
         }
     }
+    const startsIn = directoryScopes(unitCwd);
     for (const unit of lineUnits(text, posix)) {
+        if (posix) unitCwd = startsIn(unit, unitCwd);
         const unitCtx = unitCwd !== ctx.cwd ? { ...ctx, cwd: unitCwd } : ctx;
         if (redirectTargets(unit.text, Infinity, { escape: posix }).some((target) => namesFile(target, posix))) {
             return true;
@@ -728,9 +734,11 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
 // `powershell -Command "git add README.md"` is not stamped targetUncertain.
 function windowsPayloadCommands(text, posix, cwd, depth = 0) {
     if (depth >= 8) return [];
-    const found = [];
+    const found = substitutionBodies(text, posix).flatMap((body) => windowsPayloadCommands(body, posix, cwd, depth + 1));
     let unitCwd = cwd;
+    const startsIn = directoryScopes(cwd);
     for (const unit of lineUnits(text, posix)) {
+        if (posix) unitCwd = startsIn(unit, unitCwd);
         const words = unitWords(unit.text, posix);
         const cmdWords = unwrapPolicyCommand(words, posix);
         if (!cmdWords.length) continue;
