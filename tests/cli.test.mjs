@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, renameSync, rmSync, readFileSync, readdirSync, symlinkSync, truncateSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, renameSync, rmSync, readFileSync, readdirSync, statSync, symlinkSync, truncateSync, unlinkSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -494,6 +494,19 @@ test('commitmsg: clean strips AI attribution and exits 0', () => {
         const out = run('commitmsg', [msg], dir);
         assert.equal(out.code, undefined);
         assert.doesNotMatch(readFileSync(msg, 'utf8'), /anthropic/i);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the backup of a message is as private as the message', { skip: process.platform === 'win32' }, () => {
+    const dir = makeRepo('clean');
+    try {
+        for (const command of [['commitmsg'], ['fix', '--message']]) {
+            const msg = join(dir, `MSG-${command[0]}`);
+            writeFileSync(msg, 'Fix\n\nCo-authored-by: Claude <noreply@anthropic.com>\n', { mode: 0o600 });
+            const out = result(command[0], [...command.slice(1), msg], dir);
+            assert.equal(out.status, 0, out.stderr);
+            assert.equal(statSync(`${msg}.aimhooman-bak`).mode & 0o777, 0o600, command[0]);
+        }
     } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

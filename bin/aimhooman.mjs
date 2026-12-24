@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_TIMEOUT_MS } from '../src/git-environment.mjs';
@@ -562,7 +562,7 @@ function cmdCommitmsg(args) {
             return 10;
         }
         try {
-            atomicWrite(file + '.aimhooman-bak', messageBytes);
+            atomicWrite(file + '.aimhooman-bak', messageBytes, { mode: statSync(file).mode & 0o777 });
             atomicWrite(file, Buffer.concat([Buffer.from(cleaned), messageBytes.subarray(cut)]));
         } catch (e) {
             try { rmSync(file + '.aimhooman-bak', { force: true }); } catch { /* keep the write error */ }
@@ -1760,7 +1760,7 @@ function cmdFix(args) {
         return 10;
     }
     try {
-        atomicWrite(file + '.aimhooman-bak', sourceBytes);
+        atomicWrite(file + '.aimhooman-bak', sourceBytes, { mode: statSync(file).mode & 0o777 });
         atomicWrite(file, cleaned);
     } catch (e) {
         console.error(`aimhooman: cannot write fixed message: ${e.message}`);

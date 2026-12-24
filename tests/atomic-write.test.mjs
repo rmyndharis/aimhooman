@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs, {
+    chmodSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -9,6 +10,7 @@ import fs, {
     readdirSync,
     renameSync,
     rmSync,
+    statSync,
     writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -33,6 +35,25 @@ test('atomicWrite preserves the original and removes its temp after ENOSPC', () 
         );
         assert.equal(readFileSync(file, 'utf8'), 'original\n');
         assert.deepEqual(readdirSync(dir), ['state.json']);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The other users of a shared repository read this state when they commit.
+test('atomicWrite creates a file with the umask mode and keeps the mode of an existing one', {
+    skip: process.platform === 'win32',
+}, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-atomic-mode-'));
+    try {
+        const file = join(dir, 'state.json');
+        const plain = join(dir, 'plain.json');
+        writeFileSync(plain, '{}\n');
+        atomicWrite(file, '{}\n');
+        assert.equal(statSync(file).mode, statSync(plain).mode);
+        chmodSync(file, 0o640);
+        atomicWrite(file, '[]\n');
+        assert.equal(statSync(file).mode & 0o777, 0o640);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

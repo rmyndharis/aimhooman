@@ -20,7 +20,7 @@ import { basename, dirname, join } from 'node:path';
 export function atomicWrite(file, data, options = {}) {
     const directory = dirname(file);
     const temporary = join(directory, `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-    const mode = options.mode ?? existingMode(file) ?? 0o600;
+    const mode = options.mode ?? existingMode(file) ?? 0o666;
     const operations = {
         open: openSync,
         write: writeFileSync,

@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A second user of a clone shared by a group can commit: the files in `.git/aimhooman`, and a `.gitignore` that `init` creates, get the mode the umask gives and not `0600`. A file that exists keeps its mode.
 - `aimhooman check --message` no longer reads the diff that `git commit -v` puts under the scissors line.
 - The FAQ says what the agent guard reads and what it does not, which tools attribution covers, how aider skips the hooks by default, and what a pull and a rebase cost.
 
