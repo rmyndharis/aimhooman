@@ -677,8 +677,9 @@ function timed(work) {
     return Math.min(performance.now() - clock, (user + system) / 1000);
 }
 
-// How many pieces of the reference work a row may take. The rows take up to 21; one written for
-// a slowness took 54 or more in the code that had it.
+// How many pieces of the reference work a row may take. The rows take up to 21. One written for
+// a slowness took 54 or more in the code that had it, one of them only with coverage, which is
+// how CI runs them.
 const ROW_LIMIT = 34;
 
 test('large commands are decided in time proportional to their length', async (t) => {
