@@ -472,19 +472,21 @@ test('a check that has used the time its host allows is refused, not left unansw
 // never answers, and a command or scripts that take that long to read. The command itself
 // has to answer inside the time, by the clock, and with one refusal. How long Node then takes
 // to end is not the check's: it waits there for V8 to finish compiling, and is only told.
+// The host here waits 4 seconds, and each of these would take several times that. No more
+// than 4 MiB of scripts is read for one command, so theirs is a text that reads slowly.
 test('a check that would outlast its host is cut off and refused inside the time', async (t) => {
     const dir = makeHookRepo('clean', 'aim-hook-outlasts-');
     try {
         for (let i = 0; i < 1000; i += 1) mkdirSync(join(dir, `d${i}`));
-        const slow = '$(echo a # c\n) ';
+        const slow = '$(a) ';
         // Each script its own text: one reading serves every script of the same text.
-        for (let i = 0; i < 16; i += 1) writeFileSync(join(dir, `s${i}.sh`), `: ${i}\n${slow.repeat(16000)}`);
+        for (let i = 0; i < 16; i += 1) writeFileSync(join(dir, `s${i}.sh`), `: ${i}\n${slow.repeat(50000)}`);
         const checks = [
             ['many directories', [
                 ...Array.from({ length: 1000 }, (_, i) => `git -C d${i} commit -m x`),
                 'git -c core.hooksPath=/dev/null commit -m x',
             ].join('; ')],
-            ['a long command', slow.repeat(256000)],
+            ['a long command', slow.repeat(768000)],
             ['long scripts', Array.from({ length: 16 }, (_, i) => `sh s${i}.sh`).join('; ')],
         ];
         if (process.platform !== 'win32') {
@@ -498,7 +500,7 @@ test('a check that would outlast its host is cut off and refused inside the time
             const started = performance.now();
             const child = spawn(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
                 cwd: dir,
-                env: { ...process.env, AIMHOOMAN_HOOK_SECONDS: '10', ...env },
+                env: { ...process.env, AIMHOOMAN_HOOK_SECONDS: '4', ...env },
             });
             const said = { name, out: '', err: '', answered: Infinity };
             child.stdout.on('data', (chunk) => {
@@ -509,13 +511,14 @@ test('a check that would outlast its host is cut off and refused inside the time
             child.on('close', (status) => done({ ...said, status, ended: performance.now() - started }));
             child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: dir }));
         })));
-        t.diagnostic(runs.map((run) => `${run.name}: answered after ${Math.round(run.answered)} ms of 10000, ended after ${Math.round(run.ended)}`).join('; '));
+        t.diagnostic(runs.map((run) => `${run.name}: answered after ${Math.round(run.answered)} ms of 4000, ended after ${Math.round(run.ended)}`).join('; '));
         for (const run of runs) {
             assert.equal(run.status, 0, `${run.name}: ${run.err}`);
+            assert.notEqual(run.out, '', `${run.name}: the check was done after ${Math.round(run.ended)} ms and said nothing`);
             const answer = JSON.parse(run.out);
             assert.equal(answer.permissionDecision, 'deny', run.name);
-            assert.match(answer.permissionDecisionReason, /ran out of the 10 seconds its host allows/, run.name);
-            assert.ok(run.answered < 10000, `${run.name}: the answer took ${Math.round(run.answered)} ms`);
+            assert.match(answer.permissionDecisionReason, /ran out of the 4 seconds its host allows/, run.name);
+            assert.ok(run.answered < 4000, `${run.name}: the answer took ${Math.round(run.answered)} ms`);
         }
     } finally {
         rmSync(dir, { recursive: true, force: true });
