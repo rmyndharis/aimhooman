@@ -64,10 +64,14 @@ aimhooman emits one JSON object that satisfies every host: Claude and Codex read
 
 A host that gets no answer in time runs the tool call, so the guard answers before its
 host stops waiting. A check has four fifths of the timeout in the host file, and a command
-whose check is not done by then is refused: 60 seconds in `hooks/hooks.json`, 5 in
-`.github/hooks/aimhooman.json`. The payload tells the two apart (`tool_name` or
-`toolName`). If you change the timeout in a host file, set `AIMHOOMAN_HOOK_SECONDS` to the
-same number where the hook runs. A tool that runs no command is never refused for time.
+whose check is not done by then is refused: 60 seconds in `hooks/hooks.json`, 30 in
+`.github/hooks/aimhooman.json`, which passes its number to the hook in
+`AIMHOOMAN_HOOK_SECONDS`. If you change the timeout in a host file, set that variable to
+the same number where the hook runs. A tool that runs no command is never refused for time.
+
+A copy of `.github/hooks/aimhooman.json` from 0.7.3 or earlier sets 5 seconds and passes
+nothing, so a Copilot payload that comes without the variable has 5: copy the new file
+into a repository that has the old one.
 
 ## The `--no-verify` gap
 

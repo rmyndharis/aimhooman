@@ -428,13 +428,13 @@ test('an alias is looked up once for a line', { skip: process.platform === 'win3
     }
 });
 
-// A host that gets no answer in time runs the tool call: 60 seconds in hooks/hooks.json, 5 in
-// .github/hooks/aimhooman.json. Four fifths of that is the check's, and then it is refused.
+// A host that gets no answer in time runs the tool call: 60 seconds in hooks/hooks.json, and 5
+// in a copy of .github/hooks/aimhooman.json from before that file passed its number. Four
+// fifths of that is the check's, and then it is refused.
 test('a check that has used the time its host allows is refused, not left unanswered', async () => {
     const dir = makeHookRepo('clean', 'aim-hook-late-');
-    const shipped = (file) => JSON.parse(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')).hooks;
-    const plugin = shipped('hooks/hooks.json').PreToolUse[0].hooks[0].timeout;
-    const copilot = shipped('.github/hooks/aimhooman.json').preToolUse[0].timeoutSec;
+    const plugin = JSON.parse(readFileSync(new URL('../hooks/hooks.json', import.meta.url), 'utf8')).hooks.PreToolUse[0].hooks[0].timeout;
+    const copilot = 5;
     const waiting = (seconds) => ({ since: performance.now() - seconds * 1000 });
     const fromPlugin = { tool_name: 'Bash', tool_input: { command: 'ls' } };
     const fromCopilot = { toolName: 'bash', toolArgs: JSON.stringify({ command: 'ls' }) };

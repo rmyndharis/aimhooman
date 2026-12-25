@@ -178,9 +178,11 @@ function cutOffAfter(ms, check) {
     }
 }
 
-// The seconds a host waits for this hook, as the file that registers it says: 60 in
-// hooks/hooks.json, 5 in .github/hooks/aimhooman.json, whose host names the tool in toolName.
-// AIMHOOMAN_HOOK_SECONDS gives the number where that file was changed.
+// The seconds a host waits for this hook, as the file that registers it says.
+// .github/hooks/aimhooman.json passes its number in AIMHOOMAN_HOOK_SECONDS, and so does a
+// host file whose timeout was changed. Without it the number is the 60 of hooks/hooks.json,
+// or the 5 that a copy of the Copilot file from before it passed one gives: its host names
+// the tool in toolName.
 function hostSeconds(input) {
     const told = Number(process.env.AIMHOOMAN_HOOK_SECONDS);
     if (told > 0 && told < Infinity) return told;

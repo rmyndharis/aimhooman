@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `.github/hooks/aimhooman.json` gives the agent guard 30 seconds, up from 5, and passes the number to it. Copy the new file into a repository that has the old one, where a check has 4 seconds.
 - Run `aimhooman init` in each clone after this upgrade: until then a commit with an Amp, Crush or Qwen Code co-author line, or one such as `Assisted-by: LLM`, is refused, not repaired.
 - On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. `strict` still refuses them.
 - A heredoc is read as the text it gives, on every profile: `cat > notes.txt <<'EOF'` is allowed, and code that a shell or an interpreter takes from one is judged like the same code on the line.

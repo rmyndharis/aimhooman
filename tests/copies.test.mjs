@@ -95,6 +95,14 @@ test('GitHub Copilot hooks preserve enforcement exits on Bash and PowerShell', (
     }
 });
 
+// The hook has to know how long its host waits, and a host file is read at one moment, so the
+// number on the command lines is the one the host gets from the same file.
+test('the GitHub Copilot hook file tells the guard the time it gives the host', () => {
+    const [hook] = JSON.parse(readFileSync(join(ROOT, '.github/hooks/aimhooman.json'), 'utf8')).hooks.preToolUse;
+    assert.equal(hook.bash.match(/ AIMHOOMAN_HOOK_SECONDS=(\d+) aimhooman hook pre-tool-use;/)?.[1], String(hook.timeoutSec));
+    assert.equal(hook.powershell.match(/\$env:AIMHOOMAN_HOOK_SECONDS = '(\d+)'; & aimhooman hook pre-tool-use;/)?.[1], String(hook.timeoutSec));
+});
+
 test('Gemini CLI context points at the canonical repository instructions', () => {
     const settings = JSON.parse(readFileSync(join(ROOT, '.gemini/settings.json'), 'utf8'));
     assert.deepEqual(settings.context?.fileName, ['AGENTS.md']);
