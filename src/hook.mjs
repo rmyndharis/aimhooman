@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
+import { removeTransient } from './atomic-write.mjs';
 import { answerBy, childLimit } from './git-environment.mjs';
 import { newEngineWithDiagnostics } from './scan.mjs';
 import { gitShips, openRepo, stagedEntries } from './gitx.mjs';
@@ -166,7 +167,8 @@ async function answerHook(args, since) {
 
 // vm's timeout stops the JavaScript that is running, wherever it is, which no reading of the
 // clock inside a check can do. It skips every finally on its way out, so a process whose
-// check was cut off answers and ends.
+// check was cut off answers and ends, and what the check still had on disk, a place in the
+// queue of a lock or a temporary file, is removed here.
 const CHECK = Symbol.for('aimhooman.check');
 const runCheck = new Script("globalThis[Symbol.for('aimhooman.check')]()");
 function cutOffAfter(ms, check) {
@@ -175,6 +177,7 @@ function cutOffAfter(ms, check) {
         return runCheck.runInThisContext({ timeout: Math.min(ms, 2 ** 31 - 1) });
     } finally {
         delete globalThis[CHECK];
+        removeTransient();
     }
 }
 

@@ -16,7 +16,8 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { atomicWrite, precedes, withLock } from '../src/atomic-write.mjs';
+import { Script } from 'node:vm';
+import { atomicWrite, precedes, removeTransient, withLock } from '../src/atomic-write.mjs';
 
 test('atomicWrite preserves the original and removes its temp after ENOSPC', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aim-atomic-enospc-'));
@@ -519,6 +520,33 @@ withLock(lock, () => {
         }), 'recovered');
     } finally {
         if (child.exitCode === null) child.kill('SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// vm's timeout ends a call without its finally blocks, as the hook's deadline ends a check.
+test('what a call that is cut off had on disk is removed, and its lock is free at once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cut-off-'));
+    const lock = join(dir, 'state.lock');
+    try {
+        // Cut inside the lock, with the temporary file written and not yet renamed: the time
+        // grows until the call gets that far.
+        let inside = false;
+        for (let ms = 250; !inside; ms *= 2) {
+            removeTransient();
+            globalThis.aimCutOff = () => withLock(lock, () => atomicWrite(join(dir, 'state.json'), 'new\n', {
+                operations: { rename: () => { inside = true; for (;;); } },
+            }));
+            assert.throws(() => new Script('aimCutOff()').runInThisContext({ timeout: ms }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
+        }
+        const left = readdirSync(dir, { recursive: true }).map(String);
+        assert.ok(left.some((name) => /^state\.lock\.queue.[0-9a-f-]{36}\.json$/.test(name)), `a place in the queue: ${left}`);
+        assert.ok(left.some((name) => /^\.state\.json\..+\.tmp$/.test(name)), `a temporary file: ${left}`);
+        removeTransient();
+        assert.deepEqual(readdirSync(dir), []);
+        assert.equal(withLock(lock, () => 'free', { retries: 1 }), 'free');
+    } finally {
+        delete globalThis.aimCutOff;
         rmSync(dir, { recursive: true, force: true });
     }
 });

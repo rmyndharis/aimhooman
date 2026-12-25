@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { transient } from './atomic-write.mjs';
 import { gitEnvironment, childLimit } from './git-environment.mjs';
 
 export class GitRevisionError extends Error {
@@ -36,9 +37,10 @@ const PIPE_ROOM = 8 * 1024;
 // and a file there may not be removable while it is open.
 function inputFile(bytes) {
     if (process.platform === 'win32') return undefined;
+    const path = join(tmpdir(), `aimhooman-input-${randomUUID()}`);
     let file;
+    transient.set(path);
     try {
-        const path = join(tmpdir(), `aimhooman-input-${randomUUID()}`);
         file = openSync(path, 'wx+', 0o600);
         unlinkSync(path);
         // Each write names its place, which leaves the start of the file to its reader.
@@ -47,6 +49,8 @@ function inputFile(bytes) {
     } catch {
         if (file !== undefined) closeSync(file);
         return undefined;
+    } finally {
+        transient.delete(path);
     }
 }
 

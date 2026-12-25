@@ -7,6 +7,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { Script } from 'node:vm';
+import { removeTransient, withLock } from '../src/atomic-write.mjs';
 import { parseGit } from '../src/hook.mjs';
 import { configuredGitRisk } from '../src/shell-parse.mjs';
 import {
@@ -524,6 +526,29 @@ test('a check that would outlast its host is cut off and refused inside the time
             assert.ok(run.answered < 4000, `${run.name}: the answer took ${Math.round(run.answered)} ms`);
         }
     } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// vm's timeout ends a check without its finally blocks. One cut off inside a lock leaves its
+// place in the queue, and a place younger than a minute keeps that lock from every caller.
+test('what a check had on disk is removed when the check ends', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-transient-');
+    const lock = join(dir, '.git', 'info', 'exclude.aimhooman.lock');
+    try {
+        // As a check that is cut off inside the lock leaves it: the time grows until the call
+        // gets that far.
+        let inside = false;
+        for (let ms = 250; !inside; ms *= 2) {
+            removeTransient();
+            globalThis.aimCutOff = () => withLock(lock, () => { inside = true; for (;;); });
+            assert.throws(() => new Script('aimCutOff()').runInThisContext({ timeout: ms }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
+        }
+        assert.ok(existsSync(`${lock}.queue`), 'a call that is cut off leaves its place in the queue');
+        await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+        assert.ok(!existsSync(`${lock}.queue`), 'the hook removes it once its check has ended');
+    } finally {
+        delete globalThis.aimCutOff;
         rmSync(dir, { recursive: true, force: true });
     }
 });

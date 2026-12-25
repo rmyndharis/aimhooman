@@ -20,6 +20,22 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { childLimit } from './git-environment.mjs';
 
+// What a call has on disk for its own length: the temporary file of a write, a place in the
+// queue of a lock. A path is noted here with the queue directory to sweep after it. vm's
+// timeout ends the hook's check without its finally blocks, and the hook then removes what
+// is still noted: a place left in a queue keeps its lock from every other caller for a minute.
+export const transient = new Map();
+
+export function removeTransient() {
+    for (const path of transient.keys()) {
+        try { unlinkSync(path); } catch { /* renamed or removed by its call */ }
+    }
+    for (const queue of transient.values()) {
+        if (queue) try { rmdirSync(queue); } catch { /* occupied or already gone */ }
+    }
+    transient.clear();
+}
+
 export function atomicWrite(file, data, options = {}) {
     const directory = dirname(file);
     const temporary = join(directory, `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
@@ -37,6 +53,7 @@ export function atomicWrite(file, data, options = {}) {
         ...options.operations,
     };
     let descriptor;
+    transient.set(temporary);
     try {
         descriptor = operations.open(temporary, 'wx', mode ?? 0o666);
         // The umask decides the mode of a new file, not of one that is replaced.
@@ -62,6 +79,8 @@ export function atomicWrite(file, data, options = {}) {
         }
         try { operations.remove(temporary, { force: true }); } catch { /* keep the write error */ }
         throw error;
+    } finally {
+        transient.delete(temporary);
     }
 }
 
@@ -270,9 +289,10 @@ export function withLock(lockPath, fn, options = {}) {
     const retryDelayMs = options.retryDelayMs ?? 10;
     mkdirSync(dirname(lockPath), { recursive: true });
     const queueDir = `${lockPath}.queue`;
-    mkdirSync(queueDir, { recursive: true });
     const token = randomUUID();
     const candidatePath = join(queueDir, `${token}.json`);
+    transient.set(candidatePath, queueDir);
+    mkdirSync(queueDir, { recursive: true });
     const candidate = {
         version: 1,
         pid: process.pid,
@@ -372,5 +392,6 @@ export function withLock(lockPath, fn, options = {}) {
             // recreates it (see publish above).
             try { rmdirSync(queueDir); } catch { /* occupied or already gone */ }
         }
+        transient.delete(candidatePath);
     }
 }
