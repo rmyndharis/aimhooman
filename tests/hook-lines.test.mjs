@@ -49,7 +49,8 @@ async function decide(dir, command) {
     process.chdir(dir);
     let code;
     try {
-        code = await runHook(['pre-tool-use']);
+        // No host waits on a check in the test process: see invokePreToolUseRaw.
+        code = await runHook(['pre-tool-use'], { since: performance.now() + 3_600_000 });
     } finally {
         Object.defineProperty(process, 'stdin', stdin);
         process.stdout.write = write;
