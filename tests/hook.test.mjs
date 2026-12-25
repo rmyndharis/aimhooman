@@ -443,18 +443,21 @@ test('a check that has used the time its host allows is refused, not left unansw
     delete process.env.AIMHOOMAN_HOOK_SECONDS;
     try {
         assert.equal(await reason(fromPlugin, waiting(plugin * 0.7)), 'nothing said');
-        assert.match(await reason(fromPlugin, waiting(plugin * 0.8)), new RegExp(`ran out of the ${plugin} seconds its host allows`));
+        assert.match(await reason(fromPlugin, waiting(plugin * 0.8)), new RegExp(`ran out of the ${plugin} seconds its host allows\\); run it in simpler steps`));
         assert.equal(await reason(fromCopilot, waiting(0)), 'nothing said');
         const late = await invokePreToolUse(dir, fromCopilot, waiting(copilot * 0.8));
         assert.equal(late?.permissionDecision, 'deny');
         assert.equal(late.hookSpecificOutput.permissionDecision, 'deny');
-        assert.match(late.permissionDecisionReason, new RegExp(`ran out of the ${copilot} seconds its host allows`));
+        // One commit can need more than that, so the refusal names the file to replace and the
+        // time the current one gives.
+        const current = JSON.parse(readFileSync(new URL('../.github/hooks/aimhooman.json', import.meta.url), 'utf8')).hooks.preToolUse[0].timeoutSec;
+        assert.match(late.permissionDecisionReason, new RegExp(`ran out of the ${copilot} seconds its host allows\\); the hook file here does not pass its timeout: replace it with the current \\.github/hooks/aimhooman\\.json from the aimhooman package, which allows ${current} seconds\\.$`));
         // A tool that runs no command has no check to be late.
         assert.equal(await reason({ tool_name: 'Read', tool_input: { file_path: 'README.md' } }, waiting(plugin)), 'nothing said');
         // The number for a host file that was changed. One that is no time is not taken.
         process.env.AIMHOOMAN_HOOK_SECONDS = '30';
         assert.equal(await reason(fromCopilot, waiting(20)), 'nothing said');
-        assert.match(await reason(fromCopilot, waiting(24)), /ran out of the 30 seconds/);
+        assert.match(await reason(fromCopilot, waiting(24)), /ran out of the 30 seconds its host allows\); run it in simpler steps/);
         for (const none of ['soon', 'Infinity', '0', '-5']) {
             process.env.AIMHOOMAN_HOOK_SECONDS = none;
             assert.match(await reason(fromPlugin, waiting(plugin * 0.8)), new RegExp(`ran out of the ${plugin} seconds`), none);
@@ -520,6 +523,32 @@ test('a check that would outlast its host is cut off and refused inside the time
             assert.match(answer.permissionDecisionReason, /ran out of the 4 seconds its host allows/, run.name);
             assert.ok(run.answered < 4000, `${run.name}: the answer took ${Math.round(run.answered)} ms`);
         }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A copy of the Copilot hook file from an earlier release leaves a check 4 seconds, and a
+// commit is the check that has to fit in them. How long one takes through the command is told
+// for the machine the tests run on.
+test('a plain commit is checked through the command as an earlier Copilot hook file runs it', (t) => {
+    const dir = makeHookRepo('clean', 'aim-hook-plain-');
+    try {
+        writeFileSync(join(dir, 'a.txt'), 'a\n');
+        execFileSync('git', ['add', 'a.txt'], { cwd: dir });
+        const env = { ...process.env };
+        delete env.AIMHOOMAN_HOOK_SECONDS;
+        const started = performance.now();
+        const run = spawnSync(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
+            cwd: dir,
+            env,
+            encoding: 'utf8',
+            input: JSON.stringify({ toolName: 'bash', toolArgs: JSON.stringify({ command: 'git commit -m x' }), cwd: dir }),
+        });
+        t.diagnostic(`a plain commit through the command: ${Math.round(performance.now() - started)} ms of the 4000 an earlier Copilot hook file leaves`);
+        assert.equal(run.status, 0, run.stderr);
+        // Checked in time, it has nothing to say. A machine too slow for that is told which file to replace.
+        if (run.stdout !== '') assert.match(JSON.parse(run.stdout).permissionDecisionReason, /ran out of the 5 seconds its host allows\); the hook file here does not pass its timeout/);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

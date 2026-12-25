@@ -71,7 +71,7 @@ the same number where the hook runs. A tool that runs no command is never refuse
 
 A copy of `.github/hooks/aimhooman.json` from 0.7.3 or earlier sets 5 seconds and passes
 nothing, so a Copilot payload that comes without the variable has 5: copy the new file
-into a repository that has the old one.
+into a repository that has the old one. A refusal for time says so there.
 
 The guard cannot answer when it cannot run: `node` is missing, the hook fails before it has
 read the payload, or a child it waits for cannot be killed. `hooks/hooks.json` therefore

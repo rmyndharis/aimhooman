@@ -135,8 +135,8 @@ async function answerHook(args, since) {
         // call on a hook error, so refuse instead. A host also runs it when
         // the hook has not answered in time, so the check has four fifths of
         // that time, is cut off there, and the answer is then a refusal.
-        const seconds = hostSeconds(input);
-        const late = `aimhooman could not check this command (the check ran out of the ${seconds} seconds its host allows); run it in simpler steps.`;
+        const [seconds, advice] = hostTime(input);
+        const late = `aimhooman could not check this command (the check ran out of the ${seconds} seconds its host allows); ${advice}`;
         const deadline = since + seconds * 800;
         let code = 0;
         try {
@@ -178,15 +178,18 @@ function cutOffAfter(ms, check) {
     }
 }
 
-// The seconds a host waits for this hook, as the file that registers it says.
-// .github/hooks/aimhooman.json passes its number in AIMHOOMAN_HOOK_SECONDS, and so does a
-// host file whose timeout was changed. Without it the number is the 60 of hooks/hooks.json,
-// or the 5 that a copy of the Copilot file from before it passed one gives: its host names
-// the tool in toolName.
-function hostSeconds(input) {
+// The seconds a host waits for this hook, as the file that registers it says, and what to do
+// about a check that does not fit in them. .github/hooks/aimhooman.json passes its number in
+// AIMHOOMAN_HOOK_SECONDS, and so does a host file whose timeout was changed. Without it the
+// number is the 60 of hooks/hooks.json, or the 5 that a copy of the Copilot file from before
+// it passed one gives: its host names the tool in toolName. One commit can need more than
+// those 5, and no simpler step is left to it, so that refusal names the file.
+function hostTime(input) {
+    const simpler = 'run it in simpler steps.';
     const told = Number(process.env.AIMHOOMAN_HOOK_SECONDS);
-    if (told > 0 && told < Infinity) return told;
-    return input.tool_name === undefined && input.toolName !== undefined ? 5 : 60;
+    if (told > 0 && told < Infinity) return [told, simpler];
+    if (input.tool_name !== undefined || input.toolName === undefined) return [60, simpler];
+    return [5, 'the hook file here does not pass its timeout: replace it with the current .github/hooks/aimhooman.json from the aimhooman package, which allows 30 seconds.'];
 }
 
 export function hookSessionStart() {
