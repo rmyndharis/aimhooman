@@ -774,7 +774,7 @@ test('a commit in a directory that is not there yet is refused by the name of th
     try {
         for (const command of ['mkdir pkg && cd pkg && git init && git commit -m x', 'git clone ../x.git pkg && git -C pkg commit -m x', 'cd README.md && git push', 'cd pkg && echo "$(git push)"']) {
             const said = await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
-            assert.match(JSON.stringify(said), /there is no directory [^ ]*\/(?:pkg|README\.md) yet; make it first/, command);
+            assert.match(JSON.stringify(said), /there is no directory [^ ]*[\\/](?:pkg|README\.md) yet; make it first/, command);
         }
     } finally {
         rmSync(dir, { recursive: true, force: true });

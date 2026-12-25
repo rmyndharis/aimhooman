@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { parseGit } from '../src/hook.mjs';
 import { configuredGitRisk } from '../src/shell-parse.mjs';
 import {
-    BASH, CLI, gitValue, invokePreToolUse, makeHookRepo, shellQuote, stageLocalSecretContent, writeLocalSecretRule,
+    BASH, CLI, gitValue, invokePreToolUse, makeHookRepo, shellPath, shellQuote, stageLocalSecretContent, writeLocalSecretRule,
 } from './hook-helpers.mjs';
 
 // The agent guard: which commits, pushes and everyday lines pass on each profile.
@@ -728,7 +728,9 @@ test('strict PreToolUse blocks explicit editors before they can remove the messa
         assert.equal(defaultEditor.permissionDecision, 'deny');
         assert.match(defaultEditor.permissionDecisionReason, /opens a local editor/);
 
-        const command = `git -c core.editor=${editor} commit`;
+        // The path as a shell line spells it: a bare backslash there is an escape, not a separator.
+        const spelled = shellPath(editor);
+        const command = `git -c core.editor=${spelled} commit`;
         const decision = await invokePreToolUse(dir, {
             tool_name: 'Bash',
             tool_input: { command },
@@ -746,11 +748,11 @@ test('strict PreToolUse blocks explicit editors before they can remove the messa
         assert.equal(existsSync(commitMessageHook), true);
 
         for (const riskyCommand of [
-            `git -c sequence.editor=${editor} commit`,
-            `GIT_EDITOR=${editor} git commit`,
-            `GIT_SEQUENCE_EDITOR=${editor} git commit`,
-            `VISUAL=${editor} git commit`,
-            `EDITOR=${editor} git commit`,
+            `git -c sequence.editor=${spelled} commit`,
+            `GIT_EDITOR=${spelled} git commit`,
+            `GIT_SEQUENCE_EDITOR=${spelled} git commit`,
+            `VISUAL=${spelled} git commit`,
+            `EDITOR=${spelled} git commit`,
         ]) {
             const out = await invokePreToolUse(dir, {
                 tool_name: 'Bash',

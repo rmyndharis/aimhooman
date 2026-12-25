@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parseGit } from '../src/hook.mjs';
 import { policyChangeReason } from '../src/policy-change.mjs';
 import { configuredGitRisk, inspectCommitOptions, lineUnits, normalizeAnsiCQuotes } from '../src/shell-parse.mjs';
-import { invokePreToolUse, makeHookRepo } from './hook-helpers.mjs';
+import { invokePreToolUse, makeHookRepo, shellPath } from './hook-helpers.mjs';
 
 // The agent guard: writes to the policy, the hooks and the state, and code behind interpreters.
 
@@ -260,10 +260,10 @@ test('a staged policy change is asked about in the repository that commits', () 
     const dir = policyRepo('staged');
     const other = policyRepo('committed');
     try {
-        for (const line of [`git -C ${other} commit -m x`, `cd ${other} && git commit -m x`]) {
+        for (const line of [`git -C ${shellPath(other)} commit -m x`, `cd ${shellPath(other)} && git commit -m x`]) {
             assert.equal(policyRule(dir, line), null, line);
         }
-        for (const line of [`git -C ${dir} commit -m x`, `cd ${dir} && git commit -m x`]) {
+        for (const line of [`git -C ${shellPath(dir)} commit -m x`, `cd ${shellPath(dir)} && git commit -m x`]) {
             assert.match(policyRule(other, line) ?? '', /\.aimhooman\.json/, line);
         }
     } finally {

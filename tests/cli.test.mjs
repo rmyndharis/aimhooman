@@ -626,7 +626,7 @@ test('check --message reads what Git keeps, not the diff of a verbose commit', (
 test('the pre-commit.com hooks stop a staged session file and an attribution line', () => {
     const hooks = readFileSync(join(process.cwd(), '.pre-commit-hooks.yaml'), 'utf8').split(/^- id: /m).slice(1)
         .map((text) => ({
-            id: text.split('\n')[0],
+            id: text.split(/\r?\n/)[0],
             args: /^  entry: aimhooman (.+)$/m.exec(text)[1].split(' '),
             message: /^  stages: \[commit-msg\]$/m.test(text),
         }));
