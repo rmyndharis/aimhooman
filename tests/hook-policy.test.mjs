@@ -690,11 +690,11 @@ test('large commands are decided in time proportional to their length', async (t
     // Its first runs are slower than the machine is.
     for (let i = 0; i < 3; i += 1) referenceWork();
     let before = reference();
-    const row = (command, read = parseGit) => {
+    const row = (command, read = parseGit, room = 1) => {
         const ms = timed(() => read(command));
         // The reference work on either side of the row, and the slower of the two.
         const after = reference();
-        const share = ms / (ROW_LIMIT * Math.max(before, after));
+        const share = ms / (room * ROW_LIMIT * Math.max(before, after));
         before = after;
         const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`;
         if (share > worst.share) worst = { share, told };
@@ -764,8 +764,11 @@ test('large commands are decided in time proportional to their length', async (t
     // What cuts a line into its commands, with nothing read of what its substitutions hold, has
     // room for more of them than a row above. What is kept for a text is asked for at each one,
     // and the line masked so far is looked at: neither may read the whole text to answer.
-    row('$(a) '.repeat(128000), lineUnits);
-    row('$(echo a # c\n) '.repeat(64000), lineUnits);
+    // These lines are long, and each has a multiple of the limit. The first takes 12 pieces of
+    // the reference work, and 174 or more when the line masked so far is read. The second takes
+    // 33, and 319 or more when what is kept is compared as text. A CI job took up to twice that.
+    row('$(a) '.repeat(128000), lineUnits, 2);
+    row('$(echo a # c\n) '.repeat(128000), lineUnits, 4);
     t.diagnostic(`the slowest row: ${worst.told}`);
     const dir = makeHookRepo('clean', 'aim-hook-large-');
     try {
