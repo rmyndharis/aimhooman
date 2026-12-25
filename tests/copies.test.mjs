@@ -95,6 +95,15 @@ test('GitHub Copilot hooks preserve enforcement exits on Bash and PowerShell', (
     }
 });
 
+// A host runs the tool call when the hook cannot start, fails or runs out of time, unless the
+// hook's entry says that its failure blocks. The guard's does; the session-start hook guards
+// nothing.
+test('the plugin hook file blocks the tool call when the guard itself fails', () => {
+    const { hooks } = JSON.parse(readFileSync(join(ROOT, 'hooks/hooks.json'), 'utf8'));
+    assert.deepEqual(hooks.PreToolUse.map((entry) => entry.hooks.map((hook) => hook.onFailure)), [['block']]);
+    assert.deepEqual(hooks.SessionStart.map((entry) => entry.hooks.map((hook) => hook.onFailure)), [[undefined]]);
+});
+
 // The hook has to know how long its host waits, and a host file is read at one moment, so the
 // number on the command lines is the one the host gets from the same file.
 test('the GitHub Copilot hook file tells the guard the time it gives the host', () => {

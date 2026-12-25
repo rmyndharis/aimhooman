@@ -73,6 +73,14 @@ A copy of `.github/hooks/aimhooman.json` from 0.7.3 or earlier sets 5 seconds an
 nothing, so a Copilot payload that comes without the variable has 5: copy the new file
 into a repository that has the old one.
 
+The guard cannot answer when it cannot run: `node` is missing, the hook fails before it has
+read the payload, or a child it waits for cannot be killed. `hooks/hooks.json` therefore
+sets `onFailure` to `block` on the guard, and Claude Code 2.1.295 or later then blocks the
+tool call where it used to run it. A `node` that is missing or cannot run the hook blocks
+every tool call until it is fixed or the plugin is turned off. Earlier versions ignore the
+key, and the Copilot CLI has no such setting: it refuses a tool call when the hook exits
+with an error, and runs it when the hook runs out of time.
+
 ## The `--no-verify` gap
 
 `git commit --no-verify` skips the ordinary `pre-commit` and `commit-msg` hooks.

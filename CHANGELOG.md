@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `hooks/hooks.json` sets `onFailure` to `block` on the agent guard: Claude Code 2.1.295 or later blocks a tool call whose guard cannot start, fails or times out, where it used to run the call. A `node` that is missing then blocks every tool call until it is fixed.
 - `.github/hooks/aimhooman.json` gives the agent guard 30 seconds, up from 5, and passes the number to it. Copy the new file into a repository that has the old one, where a check has 4 seconds.
 - Run `aimhooman init` in each clone after this upgrade: until then a commit with an Amp, Crush or Qwen Code co-author line, or one such as `Assisted-by: LLM`, is refused, not repaired.
 - On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. `strict` still refuses them.

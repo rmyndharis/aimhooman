@@ -41,6 +41,11 @@ and pulls, unknown executor shapes, and uncertain commit execution. The guard
 stands between the agent and protected Git mutations, not between you and reading a
 repository.
 
+A guard that cannot run has no answer to give. `hooks/hooks.json` tells the host to block
+the tool call then (`onFailure`, which Claude Code reads from 2.1.295 on), so a `node` that
+is missing blocks every tool call until it is fixed. The Copilot CLI has no such setting: it
+refuses the call when the hook exits with an error and runs it when the hook runs out of time.
+
 On `clean` and `compliance` a line is judged by the commands in it. Pipelines of ordinary
 programs run (`ps aux | grep node`, `npm test 2>&1 | tee test.log`). So do subshells,
 groups, functions, loops, substitutions, background jobs and a file handed over with `<`,
