@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
     closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync,
-    statSync, writeFileSync,
+    statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -26,11 +27,34 @@ export class GitTargetReadError extends Error {
     }
 }
 
+// What a pipe to a child surely takes before the child has read any of it: 8 KiB on macOS.
+const PIPE_ROOM = 8 * 1024;
+
+// An input as a file open at its start, or undefined where one cannot be had. The file loses
+// its name before the input is in it: a check that the hook's deadline cuts off runs no
+// finally block, and would leave it. Windows keeps the pipe: the stall was measured on macOS,
+// and a file there may not be removable while it is open.
+function inputFile(bytes) {
+    if (process.platform === 'win32') return undefined;
+    let file;
+    try {
+        const path = join(tmpdir(), `aimhooman-input-${randomUUID()}`);
+        file = openSync(path, 'wx+', 0o600);
+        unlinkSync(path);
+        // Each write names its place, which leaves the start of the file to its reader.
+        for (let at = 0; at < bytes.length;) at += writeSync(file, bytes, at, bytes.length - at, at);
+        return file;
+    } catch {
+        if (file !== undefined) closeSync(file);
+        return undefined;
+    }
+}
+
 // gitBuf is the shared plumbing spawn; history-scan and scan-session build
 // their wrappers on it. maxBuffer is a parameter because history scans
 // legitimately stream larger outputs than the 64 MiB staged-view default.
 export function gitBuf(args, cwd, input, maxBuffer = 64 * 1024 * 1024) {
-    return execFileSync('git', args, {
+    const run = (stdin, given) => execFileSync('git', args, {
         cwd,
         env: gitEnvironment(),
         encoding: 'buffer',
@@ -42,9 +66,22 @@ export function gitBuf(args, cwd, input, maxBuffer = 64 * 1024 * 1024) {
         // child's stderr before it checks the exit status, so git's raw output
         // reaches the terminal even on success. stdin is ignored unless input
         // is supplied.
-        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-        ...(input === undefined ? {} : { input }),
+        stdio: [stdin, 'pipe', 'pipe'],
+        ...given,
     });
+    if (input === undefined) return run('ignore');
+    // A text as its bytes: beside encoding 'buffer' the pipe takes none.
+    const bytes = typeof input === 'string' ? Buffer.from(input) : input;
+    // A longer input is written while Git reads it, and on macOS that write now and then does
+    // not end before the time of the call is over, as it did not for unstagePaths. A file has
+    // no room to run out of.
+    const file = bytes.length > PIPE_ROOM ? inputFile(bytes) : undefined;
+    if (file === undefined) return run('pipe', { input: bytes });
+    try {
+        return run(file);
+    } finally {
+        closeSync(file);
+    }
 }
 
 function gitStr(args, cwd) {
