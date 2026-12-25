@@ -33,7 +33,8 @@ runs the hooks for it, at about a second each.
 
 **Can the agent bypass it?** Any local tool can ultimately be bypassed by a user with
 commit access. The agent guard fails closed on what it cannot prove: empty, invalid,
-or non-object hook JSON, missing managed final guards (also for Git written inside
+or non-object hook JSON, a check that runs out of the time its host allows, missing
+managed final guards (also for Git written inside
 `$(...)`), a push with `--no-verify`, and hook or receive-pack indirection around
 protected ref mutations are denied on every profile, and `strict` additionally rejects `--no-verify` on commits, merges
 and pulls, unknown executor shapes, and uncertain commit execution. The guard

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The agent guard answers before its host stops waiting. A check that would outlast the timeout is cut off and the command refused, where the host used to run it unchecked: a line that names hundreds of directories, a Git that does not answer, megabytes of shell text.
 - The agent guard reads the body of a `trap` and refuses one that skips the hooks, as in `trap 'git commit --no-verify -m x' EXIT`.
 - A command word the shell expands is refused behind `xargs`, `caffeinate` and `find -exec` too when what follows it skips a hook, as in `xargs $G push --no-verify`.
 - `$((git push --no-verify) 2>&1)`, which the shell runs as commands, is no longer read as a number.
@@ -39,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `attribution.tool-trailer` removes `Claude-Session` and `Amp-Thread-ID` trailers, and `Assisted-by`, `Generated-by` and `Made-with` lines that start with the name of an AI tool. A person's email address after the name keeps the line, and the `compliance` profile keeps them all.
 - `crush.session-state` keeps the database, logs and plans under `.crush/` out of commits.
 - `aimhooman-message`, a pre-commit.com hook that checks the commit message; the integration guide shows it, and `aimhooman check --message` for husky.
+- `AIMHOOMAN_HOOK_SECONDS` tells the agent guard how long its host waits, for a host file whose timeout was changed.
 
 ### Changed
 

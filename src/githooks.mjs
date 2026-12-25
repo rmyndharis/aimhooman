@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { childLimit } from './git-environment.mjs';
 import {
     accessSync,
     chmodSync,
@@ -122,7 +122,7 @@ function trackedPath(repo, path) {
         return execFileSync(
             'git',
             ['--literal-pathspecs', 'ls-files', '-z', '--', String(path)],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS }
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() }
         ).length > 0;
     } catch {
         return true;
@@ -142,7 +142,7 @@ function gitIgnored(repo, path) {
         execFileSync(
             'git',
             ['check-ignore', '--quiet', '--', String(path)],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() },
         );
         // git check-ignore exits 0 when the path IS ignored, 1 when it is not.
         return true;
@@ -160,14 +160,14 @@ export function effectiveHooksDir(repo) {
         return execFileSync(
             'git',
             ['rev-parse', '--path-format=absolute', '--git-path', 'hooks'],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS }
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() }
         ).trim();
     } catch {
         try {
             const path = execFileSync('git', ['rev-parse', '--git-path', 'hooks'], {
                 cwd: repo.root,
                 encoding: 'utf8',
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             }).trim();
             return isAbsolute(path) ? path : resolve(repo.root, path);
         } catch {
@@ -181,7 +181,7 @@ function configScope(repo, key) {
         const line = execFileSync('git', ['config', '--show-scope', '--get', key], {
             cwd: repo.root,
             encoding: 'utf8',
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
         }).trim();
         return line.split(/\s/, 1)[0];
     } catch {
@@ -192,7 +192,7 @@ function configScope(repo, key) {
             execFileSync('git', ['config', '--local', '--get', key], {
                 cwd: repo.root,
                 stdio: ['ignore', 'ignore', 'ignore'],
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             });
             return 'local';
         } catch {

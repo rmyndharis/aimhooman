@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
     chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, mkdtempSync, readFileSync, statSync, unlinkSync, utimesSync,
     writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { parseGit } from '../src/hook.mjs';
 import { configuredGitRisk } from '../src/shell-parse.mjs';
 import {
@@ -424,6 +424,100 @@ test('an alias is looked up once for a line', { skip: process.platform === 'win3
         }
     } finally {
         rmSync(bin, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A host that gets no answer in time runs the tool call: 60 seconds in hooks/hooks.json, 5 in
+// .github/hooks/aimhooman.json. Four fifths of that is the check's, and then it is refused.
+test('a check that has used the time its host allows is refused, not left unanswered', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-late-');
+    const shipped = (file) => JSON.parse(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')).hooks;
+    const plugin = shipped('hooks/hooks.json').PreToolUse[0].hooks[0].timeout;
+    const copilot = shipped('.github/hooks/aimhooman.json').preToolUse[0].timeoutSec;
+    const waiting = (seconds) => ({ since: performance.now() - seconds * 1000 });
+    const fromPlugin = { tool_name: 'Bash', tool_input: { command: 'ls' } };
+    const fromCopilot = { toolName: 'bash', toolArgs: JSON.stringify({ command: 'ls' }) };
+    const reason = async (...call) => (await invokePreToolUse(dir, ...call))?.permissionDecisionReason ?? 'nothing said';
+    const told = process.env.AIMHOOMAN_HOOK_SECONDS;
+    delete process.env.AIMHOOMAN_HOOK_SECONDS;
+    try {
+        assert.equal(await reason(fromPlugin, waiting(plugin * 0.7)), 'nothing said');
+        assert.match(await reason(fromPlugin, waiting(plugin * 0.8)), new RegExp(`ran out of the ${plugin} seconds its host allows`));
+        assert.equal(await reason(fromCopilot, waiting(0)), 'nothing said');
+        const late = await invokePreToolUse(dir, fromCopilot, waiting(copilot * 0.8));
+        assert.equal(late?.permissionDecision, 'deny');
+        assert.equal(late.hookSpecificOutput.permissionDecision, 'deny');
+        assert.match(late.permissionDecisionReason, new RegExp(`ran out of the ${copilot} seconds its host allows`));
+        // A tool that runs no command has no check to be late.
+        assert.equal(await reason({ tool_name: 'Read', tool_input: { file_path: 'README.md' } }, waiting(plugin)), 'nothing said');
+        // The number for a host file that was changed. One that is no time is not taken.
+        process.env.AIMHOOMAN_HOOK_SECONDS = '30';
+        assert.equal(await reason(fromCopilot, waiting(20)), 'nothing said');
+        assert.match(await reason(fromCopilot, waiting(24)), /ran out of the 30 seconds/);
+        for (const none of ['soon', 'Infinity', '0', '-5']) {
+            process.env.AIMHOOMAN_HOOK_SECONDS = none;
+            assert.match(await reason(fromPlugin, waiting(plugin * 0.8)), new RegExp(`ran out of the ${plugin} seconds`), none);
+        }
+        process.env.AIMHOOMAN_HOOK_SECONDS = '1e12';
+        assert.equal(await reason(fromPlugin, waiting(plugin)), 'nothing said');
+    } finally {
+        if (told === undefined) delete process.env.AIMHOOMAN_HOOK_SECONDS;
+        else process.env.AIMHOOMAN_HOOK_SECONDS = told;
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The ways a check outlasts its host: more Git processes than the time has room for, one that
+// never answers, and a command or scripts that take that long to read. The command itself
+// has to answer inside the time, by the clock, and with one refusal. How long Node then takes
+// to end is not the check's: it waits there for V8 to finish compiling, and is only told.
+test('a check that would outlast its host is cut off and refused inside the time', async (t) => {
+    const dir = makeHookRepo('clean', 'aim-hook-outlasts-');
+    try {
+        for (let i = 0; i < 1000; i += 1) mkdirSync(join(dir, `d${i}`));
+        const slow = '$(echo a # c\n) ';
+        // Each script its own text: one reading serves every script of the same text.
+        for (let i = 0; i < 16; i += 1) writeFileSync(join(dir, `s${i}.sh`), `: ${i}\n${slow.repeat(16000)}`);
+        const checks = [
+            ['many directories', [
+                ...Array.from({ length: 1000 }, (_, i) => `git -C d${i} commit -m x`),
+                'git -c core.hooksPath=/dev/null commit -m x',
+            ].join('; ')],
+            ['a long command', slow.repeat(256000)],
+            ['long scripts', Array.from({ length: 16 }, (_, i) => `sh s${i}.sh`).join('; ')],
+        ];
+        if (process.platform !== 'win32') {
+            mkdirSync(join(dir, 'hangs'));
+            // It does not stop when asked to, as a wrapper with a trap around a hung Git does not.
+            writeFileSync(join(dir, 'hangs', 'git'), "#!/bin/sh\ntrap '' TERM\nsleep 20\n");
+            chmodSync(join(dir, 'hangs', 'git'), 0o755);
+            checks.push(['a Git that does not answer', 'git status', { PATH: `${join(dir, 'hangs')}${delimiter}${process.env.PATH}` }]);
+        }
+        const runs = await Promise.all(checks.map(([name, command, env]) => new Promise((done) => {
+            const started = performance.now();
+            const child = spawn(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
+                cwd: dir,
+                env: { ...process.env, AIMHOOMAN_HOOK_SECONDS: '10', ...env },
+            });
+            const said = { name, out: '', err: '', answered: Infinity };
+            child.stdout.on('data', (chunk) => {
+                said.answered = Math.min(said.answered, performance.now() - started);
+                said.out += chunk;
+            });
+            child.stderr.on('data', (chunk) => { said.err += chunk; });
+            child.on('close', (status) => done({ ...said, status, ended: performance.now() - started }));
+            child.stdin.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: dir }));
+        })));
+        t.diagnostic(runs.map((run) => `${run.name}: answered after ${Math.round(run.answered)} ms of 10000, ended after ${Math.round(run.ended)}`).join('; '));
+        for (const run of runs) {
+            assert.equal(run.status, 0, `${run.name}: ${run.err}`);
+            const answer = JSON.parse(run.out);
+            assert.equal(answer.permissionDecision, 'deny', run.name);
+            assert.match(answer.permissionDecisionReason, /ran out of the 10 seconds its host allows/, run.name);
+            assert.ok(run.answered < 10000, `${run.name}: the answer took ${Math.round(run.answered)} ms`);
+        }
+    } finally {
         rmSync(dir, { recursive: true, force: true });
     }
 });

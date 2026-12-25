@@ -2169,7 +2169,7 @@ if (argv[0] === 'hook') {
     // budget rather than guaranteeing it: openRepo's git spawns still set the
     // floor on slow runners.
     import('../src/hook.mjs')
-        .then(({ runHook }) => runHook(hookArgs))
+        .then(({ runHook }) => runHook(hookArgs, { since: 0 }))
         .then((code) => {
             // Drain the permission decision before exiting: on a piped stdout,
             // process.exit() can cut off the emit() write and drop a deny. The

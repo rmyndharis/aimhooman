@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { Script } from 'node:vm';
+import { answerBy, childLimit } from './git-environment.mjs';
 import { newEngineWithDiagnostics } from './scan.mjs';
 import { gitShips, openRepo, stagedEntries } from './gitx.mjs';
 import { policyChangeReason } from './policy-change.mjs';
@@ -84,8 +85,18 @@ function enforcementPolicy(repo) {
     return { ...policy, head };
 }
 
-// runHook implements `aimhooman hook <event>` for AI coding tool adapters.
-export async function runHook(args) {
+// runHook implements `aimhooman hook <event>` for AI coding tool adapters. since is the moment
+// on the performance clock from which the host has been waiting: 0 for the command itself.
+export async function runHook(args, { since = performance.now() } = {}) {
+    answer = null;
+    const code = await answerHook(args, since);
+    // One write, and after the check: a check cut off inside its own write would leave the
+    // host with no answer or with two.
+    if (answer) emit(answer);
+    return code;
+}
+
+async function answerHook(args, since) {
     const event = args[0];
     let input = {};
     let inputError = '';
@@ -121,17 +132,59 @@ export async function runHook(args) {
     if (event === 'session-start') return hookSessionStart();
     if (event === 'pre-tool-use') {
         // A failed check has no decision to give, and a host runs the tool
-        // call on a hook error, so refuse instead.
+        // call on a hook error, so refuse instead. A host also runs it when
+        // the hook has not answered in time, so the check has four fifths of
+        // that time, is cut off there, and the answer is then a refusal.
+        const seconds = hostSeconds(input);
+        const late = `aimhooman could not check this command (the check ran out of the ${seconds} seconds its host allows); run it in simpler steps.`;
+        const deadline = since + seconds * 800;
+        let code = 0;
         try {
-            return hookPreToolUse(input);
+            // A tool that runs no command has no check to wait for.
+            if (!classifyExecutor(toolName(input))) return 0;
+            const left = Math.floor(deadline - performance.now());
+            if (left < 1) return emitDecision('deny', late);
+            answerBy(deadline);
+            code = cutOffAfter(left, () => hookPreToolUse(input));
         } catch (error) {
-            return emitDecision(
+            emitDecision(
                 'deny',
-                `aimhooman could not check this command (${error.message}); run it in simpler steps.`
+                error.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+                    ? late
+                    : `aimhooman could not check this command (${error.message}); run it in simpler steps.`
             );
+        } finally {
+            answerBy(Infinity);
         }
+        // A Git child stopped at that moment fails into code that takes the failure for an
+        // answer, so what a check says after it is not what the repository says.
+        if (performance.now() >= deadline) emitDecision('deny', late);
+        return code;
     }
     return 0;
+}
+
+// vm's timeout stops the JavaScript that is running, wherever it is, which no reading of the
+// clock inside a check can do. It skips every finally on its way out, so a process whose
+// check was cut off answers and ends.
+const CHECK = Symbol.for('aimhooman.check');
+const runCheck = new Script("globalThis[Symbol.for('aimhooman.check')]()");
+function cutOffAfter(ms, check) {
+    globalThis[CHECK] = check;
+    try {
+        return runCheck.runInThisContext({ timeout: Math.min(ms, 2 ** 31 - 1) });
+    } finally {
+        delete globalThis[CHECK];
+    }
+}
+
+// The seconds a host waits for this hook, as the file that registers it says: 60 in
+// hooks/hooks.json, 5 in .github/hooks/aimhooman.json, whose host names the tool in toolName.
+// AIMHOOMAN_HOOK_SECONDS gives the number where that file was changed.
+function hostSeconds(input) {
+    const told = Number(process.env.AIMHOOMAN_HOOK_SECONDS);
+    if (told > 0 && told < Infinity) return told;
+    return input.tool_name === undefined && input.toolName !== undefined ? 5 : 60;
 }
 
 export function hookSessionStart() {
@@ -1063,7 +1116,7 @@ function configListing() {
         return execFileSync('git', ['config', '--list', '-z'], {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
         });
     } catch {
         return '';
@@ -1079,7 +1132,7 @@ function configuredPushReceiver(repo) {
                 cwd: repo.root,
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             },
         ).trim().length > 0;
     } catch (error) {
@@ -1403,7 +1456,7 @@ function readGitAlias(cwd, name) {
                 cwd,
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             }).trim();
         } catch { /* no such alias, or no directory to ask in */ }
         aliases.set(key, value);
@@ -1439,8 +1492,10 @@ function advisoryReason(blocks, guarded, bypassContext) {
     return `aimhooman advisory: ${what} matches policy (${parts}). Unstage it or run 'aimhooman init' to install the Git-boundary guard.`;
 }
 
+// What a pre-tool-use check answers, kept until runHook writes it.
+let answer = null;
 function emitDecision(decision, reason) {
-    emit({
+    answer = {
         permissionDecision: decision,
         permissionDecisionReason: reason,
         hookSpecificOutput: {
@@ -1448,7 +1503,7 @@ function emitDecision(decision, reason) {
             permissionDecision: decision,
             permissionDecisionReason: reason,
         },
-    });
+    };
     return 0;
 }
 
@@ -1458,12 +1513,12 @@ function emitDecision(decision, reason) {
 // The context still reaches the model; the host prompts as it normally would,
 // mirroring the deliberate silence of the no-findings path above.
 function emitAdvisory(reason) {
-    emit({
+    answer = {
         hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             additionalContext: reason,
         },
-    });
+    };
     return 0;
 }
 

@@ -89,11 +89,14 @@ export function gitValue(cwd, ...args) {
     return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
-export async function invokePreToolUse(cwd, payload) {
-    return invokePreToolUseRaw(cwd, JSON.stringify(payload));
+export async function invokePreToolUse(cwd, payload, options) {
+    return invokePreToolUseRaw(cwd, JSON.stringify(payload), options);
 }
 
-export async function invokePreToolUseRaw(cwd, rawPayload) {
+// No host waits on a check that a test runs in its own process, and one cut off there skips
+// the cleanup the next test needs, so its time starts an hour from now. A test of the time
+// passes its own start.
+export async function invokePreToolUseRaw(cwd, rawPayload, options = { since: performance.now() + 3_600_000 }) {
     const { runHook } = await import('../src/hook.mjs');
     const { Readable } = await import('node:stream');
     const writes = [];
@@ -113,7 +116,7 @@ export async function invokePreToolUseRaw(cwd, rawPayload) {
     });
     process.chdir(cwd);
     try {
-        await runHook(['pre-tool-use']);
+        await runHook(['pre-tool-use'], options);
     } finally {
         Object.defineProperty(process, 'stdin', stdinDesc);
         process.stdout.write = origWrite;

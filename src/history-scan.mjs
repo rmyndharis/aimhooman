@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ArgumentError } from './args.mjs';
 import { GitRevisionError, SHOW_SUBMODULES, gitBuf, memoFor, objectMetadata, parseRawDiff } from './gitx.mjs';
-import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { gitEnvironment, childLimit } from './git-environment.mjs';
 
 // History scans stream whole-commit diffs and trees, which can outgrow gitx's
 // 64 MiB staged-view default, so every wrapper here widens maxBuffer.
@@ -26,7 +26,7 @@ function gitStringQuiet(repo, args) {
         env: gitEnvironment(),
         encoding: 'utf8',
         maxBuffer: HISTORY_MAX_BUFFER,
-        timeout: GIT_TIMEOUT_MS,
+        ...childLimit(),
         stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
 }
@@ -278,7 +278,7 @@ function isAncestor(repo, ancestor, descendant) {
             cwd: repo.root,
             env: gitEnvironment(),
             stdio: ['ignore', 'ignore', 'pipe'],
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
         });
         return true;
     } catch (error) {

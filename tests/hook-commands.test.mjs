@@ -1158,6 +1158,19 @@ test('malformed, empty, and non-object PreToolUse payloads produce an explicit d
     }
 });
 
+// A check that fails has no decision to give, and a host runs the tool call on a hook error.
+test('a PreToolUse payload the check fails on is refused', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-hook-failing-input-'));
+    try {
+        // A tool name that is no text: asking it for one throws.
+        const decision = await invokePreToolUse(dir, { tool_name: { toString: 1 }, tool_input: { command: 'ls' } });
+        assert.equal(decision?.permissionDecision, 'deny');
+        assert.match(decision.permissionDecisionReason, /could not check this command/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('hookSessionStart writes managed excludes into .git/info/exclude', async () => {
     const { hookSessionStart } = await import('../src/hook.mjs');
     const dir = mkdtempSync(join(tmpdir(), 'aim-hook-'));

@@ -5,7 +5,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { gitEnvironment, childLimit } from './git-environment.mjs';
 
 export class GitRevisionError extends Error {
     constructor(revision, detail, cause) {
@@ -35,7 +35,7 @@ export function gitBuf(args, cwd, input, maxBuffer = 64 * 1024 * 1024) {
         env: gitEnvironment(),
         encoding: 'buffer',
         maxBuffer,
-        timeout: GIT_TIMEOUT_MS,
+        ...childLimit(),
         // Capture stderr into the thrown error (pipe) instead of letting git's
         // raw stderr leak to the user's terminal alongside aimhooman's own
         // diagnostics — without an explicit stdio, execFileSync echoes the
@@ -851,7 +851,7 @@ export function localCommitters(repo) {
                 cwd: repo.root,
                 env,
                 encoding: 'utf8',
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
                 stdio: ['ignore', 'pipe', 'ignore'],
             });
             const address = /<([^<>]*)>/.exec(ident)?.[1];
@@ -971,7 +971,7 @@ export function unstagePaths(repo, paths) {
     const opts = {
         cwd: repo.root,
         env: gitEnvironment(),
-        timeout: GIT_TIMEOUT_MS,
+        ...childLimit(),
         stdio: ['ignore', 'ignore', 'pipe'],
     };
     let hasHead = true;
@@ -984,7 +984,7 @@ export function unstagePaths(repo, paths) {
         execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
             cwd: repo.root,
             env: gitEnvironment(),
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
             stdio: ['ignore', 'ignore', 'pipe'],
         });
     } catch (error) {

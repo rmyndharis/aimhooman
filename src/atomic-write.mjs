@@ -18,6 +18,7 @@ import {
     writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { childLimit } from './git-environment.mjs';
 
 export function atomicWrite(file, data, options = {}) {
     const directory = dirname(file);
@@ -151,7 +152,7 @@ function processIdentity(pid) {
                 // The retry loop below budgets milliseconds per attempt, so a
                 // probe that stalls must lose rather than stretch the loop. A
                 // timeout throws into the catch below, which fails safe.
-                timeout: IDENTITY_PROBE_TIMEOUT_MS,
+                ...childLimit(IDENTITY_PROBE_TIMEOUT_MS),
             }).trim();
             return started ? `ps:${started}` : null;
         }

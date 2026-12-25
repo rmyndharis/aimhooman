@@ -15,3 +15,21 @@ export function gitEnvironment(environment = process.env) {
 // repository on a slow disk stays well inside it, and a hang now raises an
 // error naming the command instead of going quiet.
 export const GIT_TIMEOUT_MS = 120_000;
+
+// The agent hook has to answer before its host stops waiting, because a host that gets no
+// answer in time runs the tool call. answerBy sets that moment on the performance clock.
+// Nothing else sets one, and every other command keeps the fixed bound.
+let answerAt = Infinity;
+export function answerBy(ms) {
+    answerAt = ms;
+}
+
+// What stops a child process: its fixed bound, or what is left of the hook's time. The fixed
+// bound asks the child to stop, so that Git can clean up after itself. The hook's time ends
+// with a signal that cannot be refused, because a wrapper with a trap around a hung Git
+// would wait the hang out. A child that would start with no time left is not started.
+export function childLimit(bound = GIT_TIMEOUT_MS) {
+    const left = answerAt - performance.now();
+    if (left <= 0) throw new Error('no time is left to start a program');
+    return { timeout: Math.min(bound, Math.ceil(left)), killSignal: answerAt === Infinity ? 'SIGTERM' : 'SIGKILL' };
+}
