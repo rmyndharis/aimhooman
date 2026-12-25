@@ -658,7 +658,37 @@ test('commands too big to spread into a call are parsed, not thrown on', () => {
     assert.doesNotThrow(() => parseGit(`xargs sh -c "${'git reset; '.repeat(128000)}"`));
 });
 
-test('large commands are decided in time proportional to their length', async () => {
+// A fixed piece of work that is not the parser's. A row is timed in units of it, so a slow
+// machine gets the time it needs and a fast one no more than its share. Built-in functions do
+// the work: they take as long with coverage as without.
+function referenceWork() {
+    const text = 'echo "$(printf %s a)" | cat > out.txt; '.repeat(24000);
+    const words = text.split(/\s+/).sort();
+    return text.replace(/[a-z]+/g, 'x').length + words.join(' ').toUpperCase().length;
+}
+
+// The lesser of the clock and the processor time: on a busy machine the clock also counts
+// the wait for a core, and the processor time the threads that work beside the parser.
+function timed(work) {
+    const clock = performance.now();
+    const started = process.cpuUsage();
+    work();
+    const { user, system } = process.cpuUsage(started);
+    return Math.min(performance.now() - clock, (user + system) / 1000);
+}
+
+// How many pieces of the reference work a row may take. The rows take up to 21; one written for
+// a slowness took 54 or more in the code that had it.
+const ROW_LIMIT = 34;
+
+test('large commands are decided in time proportional to their length', async (t) => {
+    const slow = [];
+    let worst = 0;
+    // The faster of two runs: a pause in one of them is not the machine's speed.
+    const reference = () => Math.min(timed(referenceWork), timed(referenceWork));
+    // Its first runs are slower than the machine is.
+    for (let i = 0; i < 3; i += 1) referenceWork();
+    let before = reference();
     for (const command of [
         'sh -c '.repeat(2000),
         'nice '.repeat(16000),
@@ -720,15 +750,15 @@ test('large commands are decided in time proportional to their length', async ()
         `${Array.from({ length: 1500 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
         `${Array.from({ length: 3500 }, (_, i) => `G${i}=.git/hooks`).join('; ')}; rm -rf "$OUT"`,
     ]) {
-        // The lesser of the clock and the processor time: on a busy machine the clock also counts
-        // the wait for a core, and the processor time the threads that work beside the parser.
-        const clock = performance.now();
-        const started = process.cpuUsage();
-        parseGit(command);
-        const { user, system } = process.cpuUsage(started);
-        const ms = Math.min(performance.now() - clock, (user + system) / 1000);
-        assert.ok(ms < 1000, `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms`);
+        const ms = timed(() => parseGit(command));
+        // The reference work on either side of the row, and the slower of the two.
+        const after = reference();
+        const share = ms / (ROW_LIMIT * Math.max(before, after));
+        before = after;
+        worst = Math.max(worst, share);
+        if (share >= 1) slow.push(`${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`);
     }
+    t.diagnostic(`the slowest row took ${worst.toFixed(2)} of its limit`);
     const dir = makeHookRepo('clean', 'aim-hook-large-');
     try {
         const started = performance.now();
@@ -736,8 +766,9 @@ test('large commands are decided in time proportional to their length', async ()
             tool_name: 'Bash',
             tool_input: { command: `${'sh -c '.repeat(2000)}; git -c core.hooksPath=/dev/null commit -m x` },
         });
+        const long = performance.now() - started;
         assert.equal(out?.permissionDecision, 'deny');
-        assert.ok(performance.now() - started < 3000);
+        assert.ok(long < 3000);
 
         // One subcommand named in thousands of substitutions is looked up as an alias once.
         const repeated = performance.now();
@@ -745,11 +776,14 @@ test('large commands are decided in time proportional to their length', async ()
             tool_name: 'Bash',
             tool_input: { command: `echo ${'$(git zzsame a) '.repeat(3000)}` },
         });
+        const again = performance.now() - repeated;
         assert.equal(lookups, null);
-        assert.ok(performance.now() - repeated < 5000, 'a repeated subcommand is read once');
+        assert.ok(again < 5000, 'a repeated subcommand is read once');
+        t.diagnostic(`the long line took ${Math.round(long)} ms of 3000, the repeated subcommand ${Math.round(again)} ms of 5000`);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+    assert.deepEqual(slow, []);
 });
 
 test('an expanded command word repeated down a line is judged each time with its own arguments', () => {
