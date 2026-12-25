@@ -69,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The checks read a repository without taking the index lock. The agent guard's `git status` wrote `.git/index` back, which could fail a Git command run at the same moment.
 - A second user of a clone shared by a group can commit: the files in `.git/aimhooman`, and a `.gitignore` that `init` creates, get the mode the umask gives and not `0600`. A file that exists keeps its mode.
 - `aimhooman check --message` and `fix --message` no longer read the diff that `git commit -v` puts under the scissors line, and `commit.verbose` set without a value counts as true.
 - The commit-message repair keeps the indented lines under an indented attribution line; it removed them as the folded lines of a trailer.

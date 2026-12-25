@@ -1,7 +1,9 @@
 // Git replacement refs are local, mutable aliases. Policy and audit reads must
 // address the repository's real object graph instead of a rewritten view.
+// A read takes no lock either: `git status` would write the index back behind
+// one, and a Git stopped for time leaves it where the next Git command fails on it.
 export function gitEnvironment(environment = process.env) {
-    return { ...environment, GIT_NO_REPLACE_OBJECTS: '1' };
+    return { ...environment, GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0' };
 }
 
 // execFileSync has no default timeout, so a git child that never exits blocks

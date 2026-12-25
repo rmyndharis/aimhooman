@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-    chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync,
+    chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, mkdtempSync, readFileSync, statSync, unlinkSync, utimesSync,
+    writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -423,6 +424,30 @@ test('an alias is looked up once for a line', { skip: process.platform === 'win3
         }
     } finally {
         rmSync(bin, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A check reads the repository. Git's status writes the index back as it reads, behind a lock,
+// and a Git stopped for time leaves that lock where the next Git command fails on it.
+test('a check leaves the index as it found it', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-index-');
+    try {
+        const policy = join(dir, '.aimhooman.json');
+        writeFileSync(policy, '{"schema_version":1,"profile":"clean"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        execFileSync('git', ['commit', '--no-verify', '-q', '-m', 'policy'], { cwd: dir });
+        // A file whose time is not the one in the index is what Git writes back.
+        const earlier = new Date(Date.now() - 60_000);
+        utimesSync(policy, earlier, earlier);
+        const index = () => {
+            const { ino, mtimeNs } = statSync(join(dir, '.git/index'), { bigint: true });
+            return `${ino} ${mtimeNs}`;
+        };
+        const before = index();
+        await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: 'git add -A' } });
+        assert.equal(index(), before);
+    } finally {
         rmSync(dir, { recursive: true, force: true });
     }
 });
