@@ -204,7 +204,7 @@ const ESCAPED = 3;
 
 function quoting(text, escape = true) {
     const last = quotingRead[Number(escape)];
-    if (last?.text === text) return last.marks;
+    if (last && madeFor(last, text)) return last.marks;
     const marks = new Uint8Array(text.length);
     let quote = BARE;
     for (let i = 0; i < text.length; i += 1) {
@@ -2005,7 +2005,7 @@ function nestedConstructEnd(text, at, nesting = 0, inDouble = false) {
     if (text[at] !== '$') return null;
     if (text[at + 1] === '{') return closingBrace(text, at + 2, inDouble, nesting + 1);
     if (text[at + 1] !== '(') return null;
-    if (constructEnds.text !== text) constructEnds = { text, ends: new Map() };
+    if (!madeFor(constructEnds, text)) constructEnds = { text, ends: new Map() };
     const { ends } = constructEnds;
     if (!ends.has(at)) {
         const arithmetic = text[at + 2] === '(' ? closingArithmetic(text, at + 3, nesting + 1) : -1;
@@ -2108,14 +2108,15 @@ function closingArithmetic(text, from, nesting = 0) {
 // end of the text from each of them without finding a close, so the reads that fail share a
 // budget, and past it an opener counts as one that never closes: the text is read as it
 // stands, with more of it taken for code and less for arithmetic.
-function budgetedReader(text, closing) {
-    let budget = 8 * text.length + 256;
+function budgetedReader(read, closing) {
+    let budget = 8 * read.text.length + 256;
     const ends = new Map();
     return (from) => {
         if (ends.has(from)) return ends.get(from);
         if (budget <= 0) return -1;
-        const end = closing(text, from);
-        if (end < 0) budget -= text.length - from;
+        // The string of the pass that asked last, as its other calls have it.
+        const end = closing(read.text, from);
+        if (end < 0) budget -= read.text.length - from;
         ends.set(from, end);
         return end;
     };
@@ -2125,10 +2126,20 @@ function budgetedReader(text, closing) {
 // answers and its budget, for the text last read. The key tells the readers of a text apart.
 let arithmeticReaders = { text: '', readers: new Map() };
 function arithmeticReader(text, closing = closingArithmetic, key = closing) {
-    if (arithmeticReaders.text !== text) arithmeticReaders = { text, readers: new Map() };
-    const { readers } = arithmeticReaders;
-    if (!readers.has(key)) readers.set(key, budgetedReader(text, closing));
-    return readers.get(key);
+    if (!madeFor(arithmeticReaders, text)) arithmeticReaders = { text, readers: new Map() };
+    const read = arithmeticReaders;
+    if (!read.readers.has(key)) read.readers.set(key, budgetedReader(read, closing));
+    return read.readers.get(key);
+}
+
+// Whether what was kept for one text serves a string: one with the same characters. Each pass
+// over a text has a string of its own, and two strings are compared character by character. The
+// string that asks takes the place of its equal, so that a pass that asks again for every
+// construct it reads is told at once.
+function madeFor(kept, text) {
+    if (kept.text !== text) return false;
+    kept.text = text;
+    return true;
 }
 
 // A $(( )) over numbers and names reads as a number to the shell: its < > | & are
@@ -2592,15 +2603,21 @@ function blankGroups(text) {
 // they are, and are read twice.
 function maskHazardousSubstitutions(text, spans, posix) {
     let out = '';
+    // The end of out, kept beside it: to cut it from out is to copy all of out, at each substitution.
+    let tail = '';
     let at = 0;
+    const put = (piece) => {
+        out += piece;
+        tail = `${tail}${piece}`.slice(-256);
+    };
     for (const span of spans) {
         if (span.inner === null || span.start < at) continue;
         const hazardous = /["'\\#\n]/.test(span.inner);
         if (!posix && (!hazardous || text[span.start] === '(')) continue;
-        out += text.slice(at, span.start);
-        const plainWord = hazardous || endsInAssignment(out);
+        put(text.slice(at, span.start));
+        const plainWord = hazardous || endsInAssignment(tail);
         const body = plainWord ? 'X'.repeat(span.inner.length) : span.inner.replace(/[;|]|(?<![<>])&(?!>)/g, ' ');
-        out += `${opener(text, span)}${body}${text[span.end - 1]}`;
+        put(`${opener(text, span)}${body}${text[span.end - 1]}`);
         at = span.end;
     }
     return at ? out + text.slice(at) : text;

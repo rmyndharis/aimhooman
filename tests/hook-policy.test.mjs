@@ -690,6 +690,16 @@ test('large commands are decided in time proportional to their length', async (t
     // Its first runs are slower than the machine is.
     for (let i = 0; i < 3; i += 1) referenceWork();
     let before = reference();
+    const row = (command, read = parseGit) => {
+        const ms = timed(() => read(command));
+        // The reference work on either side of the row, and the slower of the two.
+        const after = reference();
+        const share = ms / (ROW_LIMIT * Math.max(before, after));
+        before = after;
+        const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`;
+        if (share > worst.share) worst = { share, told };
+        if (share >= 1) slow.push(told);
+    };
     for (const command of [
         'sh -c '.repeat(2000),
         'nice '.repeat(16000),
@@ -750,16 +760,12 @@ test('large commands are decided in time proportional to their length', async (t
         Array.from({ length: 900 }, (_, i) => `G${i}=$(git -C "$R" rev-parse --git-dir); ls "$G${i}/refs"`).join('; '),
         `${Array.from({ length: 1500 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
         `${Array.from({ length: 3500 }, (_, i) => `G${i}=.git/hooks`).join('; ')}; rm -rf "$OUT"`,
-    ]) {
-        const ms = timed(() => parseGit(command));
-        // The reference work on either side of the row, and the slower of the two.
-        const after = reference();
-        const share = ms / (ROW_LIMIT * Math.max(before, after));
-        before = after;
-        const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`;
-        if (share > worst.share) worst = { share, told };
-        if (share >= 1) slow.push(told);
-    }
+    ]) row(command);
+    // What cuts a line into its commands, with nothing read of what its substitutions hold, has
+    // room for more of them than a row above. What is kept for a text is asked for at each one,
+    // and the line masked so far is looked at: neither may read the whole text to answer.
+    row('$(a) '.repeat(128000), lineUnits);
+    row('$(echo a # c\n) '.repeat(64000), lineUnits);
     t.diagnostic(`the slowest row: ${worst.told}`);
     const dir = makeHookRepo('clean', 'aim-hook-large-');
     try {
