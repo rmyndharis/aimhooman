@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadRules } from '../src/rules.mjs';
 import {
@@ -110,6 +111,35 @@ test('the GitHub Copilot hook file tells the guard the time it gives the host', 
     const [hook] = JSON.parse(readFileSync(join(ROOT, '.github/hooks/aimhooman.json'), 'utf8')).hooks.preToolUse;
     assert.equal(hook.bash.match(/ AIMHOOMAN_HOOK_SECONDS=(\d+) aimhooman hook pre-tool-use;/)?.[1], String(hook.timeoutSec));
     assert.equal(hook.powershell.match(/\$env:AIMHOOMAN_HOOK_SECONDS = '(\d+)'; & aimhooman hook pre-tool-use;/)?.[1], String(hook.timeoutSec));
+});
+
+// No other test starts the shells that run the two command lines of the Copilot hook file, so
+// this one runs the line of the shell it has. The hook has to get the file's number, and the
+// line has to end with the hook's status: an error is how a hook that failed refuses there.
+test('a GitHub Copilot hook line hands the hook its time and returns its status', () => {
+    const [hook] = JSON.parse(readFileSync(join(ROOT, '.github/hooks/aimhooman.json'), 'utf8')).hooks.preToolUse;
+    const dir = mkdtempSync(join(tmpdir(), 'aim-copilot-line-'));
+    try {
+        // A stand-in for the installed command: it prints what it was given and exits with 7.
+        if (process.platform === 'win32') {
+            writeFileSync(join(dir, 'aimhooman.cmd'), '@echo off\r\necho %AIMHOOMAN_HOOK_SECONDS% %*\r\nexit /b 7\r\n');
+        } else {
+            writeFileSync(join(dir, 'aimhooman'), '#!/bin/sh\necho "$AIMHOOMAN_HOOK_SECONDS $*"\nexit 7\n');
+            chmodSync(join(dir, 'aimhooman'), 0o755);
+        }
+        const env = { ...process.env };
+        delete env.AIMHOOMAN_HOOK_SECONDS;
+        const path = Object.keys(env).find((name) => name.toUpperCase() === 'PATH') ?? 'PATH';
+        env[path] = `${dir}${delimiter}${env[path] ?? ''}`;
+        const [shell, args] = process.platform === 'win32'
+            ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command', hook.powershell]]
+            : ['bash', ['-c', hook.bash]];
+        const run = spawnSync(shell, args, { env, encoding: 'utf8', timeout: 120_000 });
+        assert.equal(run.status, 7, `${shell}: ${run.error?.message ?? run.stderr}`);
+        assert.equal(run.stdout.trim(), `${hook.timeoutSec} hook pre-tool-use`);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test('Gemini CLI context points at the canonical repository instructions', () => {
