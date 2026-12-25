@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process';
 import {
     closeSync,
     existsSync,
+    fchmodSync,
+    fstatSync,
     fsyncSync,
     mkdirSync,
     openSync,
@@ -16,11 +18,28 @@ import {
     writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { childLimit } from './git-environment.mjs';
+
+// What a call has on disk for its own length: the temporary file of a write, a place in the
+// queue of a lock. A path is noted here with the queue directory to sweep after it. vm's
+// timeout ends the hook's check without its finally blocks, and the hook then removes what
+// is still noted: a place left in a queue keeps its lock from every other caller for a minute.
+export const transient = new Map();
+
+export function removeTransient() {
+    for (const path of transient.keys()) {
+        try { unlinkSync(path); } catch { /* renamed or removed by its call */ }
+    }
+    for (const queue of transient.values()) {
+        if (queue) try { rmdirSync(queue); } catch { /* occupied or already gone */ }
+    }
+    transient.clear();
+}
 
 export function atomicWrite(file, data, options = {}) {
     const directory = dirname(file);
     const temporary = join(directory, `.${basename(file)}.${process.pid}.${randomUUID()}.tmp`);
-    const mode = options.mode ?? existingMode(file) ?? 0o600;
+    const mode = options.mode ?? existingMode(file);
     const operations = {
         open: openSync,
         write: writeFileSync,
@@ -34,8 +53,13 @@ export function atomicWrite(file, data, options = {}) {
         ...options.operations,
     };
     let descriptor;
+    transient.set(temporary);
     try {
-        descriptor = operations.open(temporary, 'wx', mode);
+        descriptor = operations.open(temporary, 'wx', mode ?? 0o666);
+        // The umask decides the mode of a new file, not of one that is replaced.
+        if (mode !== null && process.platform !== 'win32' && (fstatSync(descriptor).mode & 0o777) !== mode) {
+            fchmodSync(descriptor, mode);
+        }
         operations.write(descriptor, data);
         operations.sync(descriptor);
         operations.close(descriptor);
@@ -55,6 +79,8 @@ export function atomicWrite(file, data, options = {}) {
         }
         try { operations.remove(temporary, { force: true }); } catch { /* keep the write error */ }
         throw error;
+    } finally {
+        transient.delete(temporary);
     }
 }
 
@@ -138,12 +164,14 @@ function processIdentity(pid) {
             const started = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
                 encoding: 'utf8',
                 stdio: ['ignore', 'pipe', 'ignore'],
+                // ps writes the date in the locale and the time zone of whoever asks.
+                env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
                 // This is the only spawn on the lock path, and it runs on macOS
                 // and BSD alone: Linux reads /proc and Windows returns early.
                 // The retry loop below budgets milliseconds per attempt, so a
                 // probe that stalls must lose rather than stretch the loop. A
                 // timeout throws into the catch below, which fails safe.
-                timeout: IDENTITY_PROBE_TIMEOUT_MS,
+                ...childLimit(IDENTITY_PROBE_TIMEOUT_MS),
             }).trim();
             return started ? `ps:${started}` : null;
         }
@@ -261,9 +289,10 @@ export function withLock(lockPath, fn, options = {}) {
     const retryDelayMs = options.retryDelayMs ?? 10;
     mkdirSync(dirname(lockPath), { recursive: true });
     const queueDir = `${lockPath}.queue`;
-    mkdirSync(queueDir, { recursive: true });
     const token = randomUUID();
     const candidatePath = join(queueDir, `${token}.json`);
+    transient.set(candidatePath, queueDir);
+    mkdirSync(queueDir, { recursive: true });
     const candidate = {
         version: 1,
         pid: process.pid,
@@ -363,5 +392,6 @@ export function withLock(lockPath, fn, options = {}) {
             // recreates it (see publish above).
             try { rmdirSync(queueDir); } catch { /* occupied or already gone */ }
         }
+        transient.delete(candidatePath);
     }
 }

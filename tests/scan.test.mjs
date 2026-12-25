@@ -71,6 +71,36 @@ test('attribution: the forms of a trailer that Git reads are matched too', () =>
     // Lines under a removed trailer are removed with it, and the lines around stay.
     const around = 'feat: x\n\nBody line.\nCo-authored-by: Claude\n <noreply@anthropic.com>\n\nSigned-off-by: Dewi <dewi@example.com>\n';
     assert.equal(newEngine('clean').fixMessage(around).cleaned, 'feat: x\n\nBody line.\n\nSigned-off-by: Dewi <dewi@example.com>\n');
+    // An indented line continues a line of text, not a blank line or the indented line above it.
+    const block = (lines) => `docs: x\n\nAn example:\n\n${lines}    this line is prose\n    and so is this one\n\nTail.\n`;
+    for (const trailer of ['    Co-authored-by: Claude <noreply@anthropic.com>\n', '\tCo-authored-by: Claude <noreply@anthropic.com>\n']) {
+        assert.equal(newEngine('clean').fixMessage(block(trailer)).cleaned, block(''), JSON.stringify(trailer));
+    }
+});
+
+test('only the changed lines of a file are judged, however many ranges there are and in whatever order', () => {
+    const marker = `// pony${'tail:'} hack`;
+    const engine = newEngine('strict');
+    const text = `${marker}\n`.repeat(40);
+    const lines = (lineRanges) => engine.checkContent('x.js', text, { lineRanges }).map((finding) => finding.line);
+    // Two parents of a merge give two lists, one after the other.
+    for (const ranges of [
+        [{ start: 5, end: 7 }], [{ start: 1, end: 1 }, { start: 40, end: 60 }],
+        [{ start: 30, end: 31 }, { start: 2, end: 4 }, { start: 3, end: 9 }, { start: 4, end: 5 }, { start: 31, end: 33 }],
+    ]) {
+        const expected = Array.from({ length: 40 }, (_, index) => index + 1)
+            .filter((line) => ranges.some((range) => line >= range.start && line <= range.end));
+        assert.deepEqual(lines(ranges), expected);
+    }
+    const count = 60000;
+    const long = 'value\n'.repeat(count);
+    const everyOther = Array.from({ length: count / 2 }, (_, index) => ({ start: 2 * index + 1, end: 2 * index + 1 }));
+    const before = process.cpuUsage();
+    engine.checkContent('data.csv', long, { lineRanges: everyOther });
+    assert.ok(process.cpuUsage(before).user / 1000 < 400, 'the ranges are not searched again for each line');
+    const whole = process.cpuUsage();
+    engine.checkContent('data.csv', long);
+    assert.ok(process.cpuUsage(whole).user / 1000 < 400, 'the rules for the file are not looked up again for each line');
 });
 
 test('content marker: block on strict, review on clean', () => {
@@ -138,6 +168,7 @@ test('path glob matcher preserves wildcard and character-class behavior', () => 
     const negated = globToRegExp('env[!.]old');
     assert.equal(negated.test('envZold'), true);
     assert.equal(negated.test('env.old'), false);
+    assert.equal(negated.test('env/old'), false, 'a class never matches the separator');
 
     const nested = globToRegExp('**/docs/**');
     assert.equal(nested.test('docs/readme.md'), true);

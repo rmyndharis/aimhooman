@@ -15,20 +15,24 @@ import { canonicalPath } from './git-path.mjs';
 import { gitBuf, openRepo } from './gitx.mjs';
 import { resolveStagedPolicy } from './scan-target.mjs';
 import {
-    groupedWords,
+    codePieces,
+    commandWords,
+    directoryScopes,
+    gitSubcommandAt,
+    gitWrites,
     inspectCommitOptions,
     interpreterCode,
     lineUnits,
     nestedShellPayload,
-    parseGit,
+    normalizeShellLine,
     redirectTargets,
     sedInPlace,
     sedWriteTargets,
     shellWords,
     substitutionBodies,
     unescapeNonPosix,
-    unwrapShellControl,
     windowsShellPayload,
+    withHereStrings,
     withoutRedirections,
 } from './shell-parse.mjs';
 
@@ -135,10 +139,13 @@ function dropRedirects(words) {
 // line before the command sees it, wherever they sit: cp evil .aimhooman.json>/dev/null
 // still copies to the file. It takes the parentheses of a subshell and the keyword of a
 // compound command off too, so (cp evil .aimhooman.json) and then cp evil .aimhooman.json
-// write it. The other shells keep the operators among the words.
+// write it, and feeds bash <<< 'cp evil .aimhooman.json' its code. The other shells keep the
+// operators among the words.
 function unitWords(text, posix) {
     const words = shellWords(withoutRedirections(text, posix), 512, { escape: posix });
-    return posix ? unwrapShellControl(groupedWords(unwrapShellControl(words).tokens, text)).tokens : dropRedirects(words);
+    if (!posix) return dropRedirects(words);
+    const command = commandWords(words, text).tokens;
+    return withHereStrings(command, text) ?? command;
 }
 
 // Git takes any unambiguous prefix of a long option, so --al is --all; one that is
@@ -219,19 +226,22 @@ function addNeed(candidate, root, posix) {
     return reaches ? { trackedOnly: Boolean((add.update || add.patch) && !add.all), force: Boolean(add.force) } : null;
 }
 
-// A commit takes tracked changes only: the paths it names, or the whole tree for
-// -a and -p.
-function commitNeed(candidate, root, posix) {
-    if (!candidate.args) return { trackedOnly: true };
-    const { optionIndex, dryRun, paths } = inspectCommitOptions(argumentsOf(candidate, [], posix));
-    if (dryRun) return null;
+// What a commit takes: what is staged, unless it names its paths, and of the tracked changes
+// those paths, or the whole tree for -a and -p.
+function commitTakes(candidate, root, posix) {
+    const anything = { index: true, need: { trackedOnly: true } };
+    if (!candidate.args) return anything;
+    const args = argumentsOf(candidate, [], posix);
+    // A substitution or an expansion outside quotes is cut at its blanks here, and can stand for any word, -a too.
+    if (args.some((word) => /\$(?:\((?![^]*\))|\{(?![^]*\}))/.test(word) || (posix && word.split('`').length % 2 === 0))) return anything;
+    const { optionIndex, dryRun, paths } = inspectCommitOptions(args);
+    if (dryRun) return { index: false, need: null };
     const reaches = paths.length ? pathspecsReach(paths, candidate.cwd, root, posix) : optionIndex;
-    return reaches ? { trackedOnly: true } : null;
-}
-
-// A commit whose own words hold a substitution is not read to its end.
-function commitIsOpaque(candidate, posix) {
-    return (candidate.args ?? []).some((word) => (posix ? /\$\(|`/ : /\$\(/).test(word));
+    return {
+        // A path the shell still expands can turn out to be none.
+        index: optionIndex || paths.every((path) => /[$`]/.test(path)),
+        need: reaches ? { trackedOnly: true } : null,
+    };
 }
 
 // A staged change to the file, a rename away from it included: that is a delete
@@ -661,6 +671,23 @@ function unwrapPolicyCommand(words, posix) {
     return queue.slice(start);
 }
 
+// How code names the policy file: as a path, or in a string of several words, which is text
+// or a line the code gives a shell and is read as that line. A path with a blank in it starts
+// with a directory. A name outside every string of its line is taken as a path. A string
+// between three quotes runs over lines, and the quotes inside it are text.
+function policyNamesIn(code) {
+    const names = (text) => /\.aimhooman\.json\b/i.test(text.replaceAll('\\', '/'));
+    let asPath = false;
+    const texts = [];
+    for (const [string, text] of codePieces(code)) {
+        const body = text.trim();
+        if (!names(body)) continue;
+        if (string && /\s/.test(body) && !/^\S*[/\\]/.test(body)) texts.push(body);
+        else asPath = true;
+    }
+    return { asPath, texts };
+}
+
 // A redirect or a writer whose operand is the file; a message or a read that
 // only names it does not write it.
 function writesPolicy(text, posix, ctx = {}, depth = 0) {
@@ -670,9 +697,11 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
             if (writesPolicy(body, posix, ctx, depth + 1)) return true;
         }
     }
+    const startsIn = directoryScopes(unitCwd);
     for (const unit of lineUnits(text, posix)) {
+        if (posix) unitCwd = startsIn(unit, unitCwd);
         const unitCtx = unitCwd !== ctx.cwd ? { ...ctx, cwd: unitCwd } : ctx;
-        if (redirectTargets(unit.text, Infinity, { escape: posix }).some((target) => namesFile(target, posix))) {
+        if (redirectTargets(unit.text, { escape: posix }).some((target) => namesFile(target, posix))) {
             return true;
         }
         const words = unitWords(unit.text, posix);
@@ -692,6 +721,8 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
         }
         if (name === 'dd' && args.some((word) => /^of=/i.test(word) && namesFile(word.slice(3), posix))) return true;
         if ((name === 'sed' || name === 'gsed') && sedWriteTargets(cmdWords).some((target) => namesFile(target, posix))) return true;
+        const gitAt = name === 'git' ? gitSubcommandAt(args) : args.length;
+        if (gitWrites(args[gitAt], args.slice(gitAt + 1)).some((target) => namesFile(target, posix))) return true;
         if (outputFlagTargets(name, args, posix, unitCtx).some((target) => namesFile(target, posix))) return true;
         if (WRITE_ANY.has(name) && writeAnyTargets(name, args, posix).some((target) => namesFile(target, posix))) return true;
         if (WRITE_LAST.has(name) && writeLastTargets(name, args, posix, unitCtx).some((target) => namesFile(target, posix))) return true;
@@ -715,88 +746,36 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
         if (program?.code) {
             const code = program.code.replaceAll('\\', '/');
             if (/\.aimhooman\.json\b/i.test(code)) {
-                const isAwk = ['awk', 'gawk', 'mawk', 'nawk'].includes(name);
-                if (isAwk ? />/.test(code) : CODE_POLICY_WRITE.test(code)) return true;
+                if (['awk', 'gawk', 'mawk', 'nawk'].includes(name)) {
+                    if (/>/.test(code)) return true;
+                    continue;
+                }
+                const named = policyNamesIn(program.code);
+                if (named.asPath && CODE_POLICY_WRITE.test(code)) return true;
+                if (depth < 8 && named.texts.some((line) => writesPolicy(line, true, unitCtx, depth + 1))) return true;
             }
         }
     }
     return /\bof=(?:\S*[/\\])?\.aimhooman\.json/i.test(text);
 }
 
-// Commands staged or committed inside a nested Windows shell (powershell -Command,
-// cmd /c) launched from a POSIX tool: parseGit omits plain adds there so benign
-// `powershell -Command "git add README.md"` is not stamped targetUncertain.
-function windowsPayloadCommands(text, posix, cwd, depth = 0) {
-    if (depth >= 8) return [];
-    const found = [];
-    let unitCwd = cwd;
-    for (const unit of lineUnits(text, posix)) {
-        const words = unitWords(unit.text, posix);
-        const cmdWords = unwrapPolicyCommand(words, posix);
-        if (!cmdWords.length) continue;
-        const name = commandBaseName(cmdWords[0], posix);
-        const args = cmdWords.slice(1);
-        if (name === 'cd' && unitCwd) {
-            unitCwd = stepUnitCwd(unitCwd, args, posix);
-            continue;
-        }
-        const nested = nestedShellPayload(cmdWords);
-        if (nested !== null) {
-            found.push(...windowsPayloadCommands(nested, true, unitCwd, depth + 1));
-            continue;
-        }
-        const winPayload = windowsShellPayload(name, args);
-        if (winPayload !== null) {
-            const ran = parseGit(winPayload, unitCwd, { posix: false });
-            for (const candidate of ran.commands) {
-                if (candidate.verb === 'add' || candidate.verb === 'commit') {
-                    found.push({ ...candidate, posix: false });
-                }
-            }
-            found.push(...windowsPayloadCommands(winPayload, false, unitCwd, depth + 1));
-        }
-    }
-    return found;
-}
-
-// find -exec git add {} \; and git add inside a substitution leave no add to read:
-// the paths come from find or from the substitution.
-const GIT_GLOBALS = String.raw`(?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S*)?)){0,8}`;
-const FIND_ADD = new RegExp(String.raw`-(?:exec|execdir|ok|okdir)\s+(?:\S*[/\\])?git(?:\.exe)?${GIT_GLOBALS}\s+add\b`, 'i');
-const SUBSTITUTED_ADD = new RegExp(String.raw`(?:\$\(|<\(|>\(|\x60)\s*(?:\S*[/\\])?git(?:\.exe)?${GIT_GLOBALS}\s+add\b`, 'i');
-
-function hiddenAdd(text) {
-    if (!/-(?:exec|ok)|\$\(|<\(|>\(|`/i.test(text)) return null;
-    const hit = FIND_ADD.exec(text) ?? SUBSTITUTED_ADD.exec(text);
-    if (!hit) return null;
-    const rest = text.slice(hit.index + hit[0].length).split(/[;&|\n]/, 1)[0];
-    return { force: /(?:^|\s)(?:-[A-Za-z]*f[A-Za-z]*|--f(?:o(?:r(?:c(?:e)?)?)?)?)(?:[\s=]|$)/.test(rest) };
-}
-
-// The reason an agent may not run this line, or null. posix is false for the
-// PowerShell and cmd tools, where a backslash separates directories.
-export function policyChangeReason(parsed, command, { posix = true } = {}) {
+// The reason an agent may not run this line, or null. posix is false for the PowerShell and cmd
+// tools, where a backslash separates directories; scripts are the texts the line runs, parsed.
+export function policyChangeReason(parsed, command, { posix = true, scripts = [] } = {}) {
     const text = String(command ?? '');
     const startCwd = parsed.initialCwd || (() => {
         try { return process.cwd(); } catch { return ''; }
     })();
     const initialCwd = startCwd || parsed.commands[0]?.cwd || '';
-    const winCommands = /\b(?:powershell|pwsh|cmd)(?:\.exe)?\b/i.test(text)
-        ? windowsPayloadCommands(text, posix, initialCwd)
-        : [];
-    const adds = [
-        ...parsed.commands.filter((candidate) => candidate.verb === 'add'),
-        ...winCommands.filter((candidate) => candidate.verb === 'add'),
-    ];
-    const commits = [
-        ...parsed.commands.filter((candidate) => candidate.verb === 'commit'),
-        ...winCommands.filter((candidate) => candidate.verb === 'commit'),
-    ];
-    const hidden = hiddenAdd(text);
-    // The opaque flag of a PowerShell or cmd line is set for every line of the tool.
-    const mayCommit = commits.length > 0 || Boolean(parsed.commit)
-        || (posix && Boolean(parsed.opaqueCommitHiding) && /\bgit\b/i.test(text));
-    if (!adds.length && !mayCommit && !hidden) return null;
+    const ran = [parsed, ...scripts.map((script) => script.parsed)]
+        .flatMap((run) => [...run.commands, ...(run.nestedMutations ?? []), ...(run.started ?? [])]);
+    const adds = ran.filter((candidate) => candidate.verb === 'add');
+    const commits = ran.filter((candidate) => candidate.verb === 'commit');
+    // Code that was not read may commit, and so may a Git command nothing names yet. The opaque
+    // flag of a PowerShell or cmd line is set for every line of the tool.
+    const mayCommit = (Boolean(parsed.commit) && !commits.length)
+        || (posix && Boolean(parsed.opaqueCommitHiding) && !parsed.shapeOnly && /\bgit\b/i.test(text));
+    if (!adds.length && !commits.length && !mayCommit) return null;
 
     resolved.clear();
     // One look at each directory and each repository: a line can hold hundreds of adds.
@@ -816,39 +795,34 @@ export function policyChangeReason(parsed, command, { posix = true } = {}) {
     };
     let here = null;
     try { here = repoAt(process.cwd()); } catch { /* a working directory that is gone */ }
+    const writers = [
+        { text, posix, cwd: initialCwd },
+        ...scripts.map((script) => ({ text: normalizeShellLine(script.text), posix: true, cwd: script.cwd })),
+    ];
     const states = new Map();
     const stateOf = (repo, fallbackCwd) => {
         if (!states.has(repo.root)) {
-            const writes = writesPolicy(text, posix, { root: repo.root, cwd: initialCwd || fallbackCwd || repo.root });
-            states.set(repo.root, writes ? 'written' : policyState(repo));
+            const written = writers.some((code) => (
+                writesPolicy(code.text, code.posix, { root: repo.root, cwd: code.cwd || fallbackCwd || repo.root })
+            ));
+            states.set(repo.root, written ? 'written' : policyState(repo));
         }
         return states.get(repo.root);
     };
 
-    if (mayCommit) {
-        for (const repo of new Set([here, ...commits.map((candidate) => repoAt(candidate.cwd))])) {
-            if (repo && stagedPolicy(repo) && !reviewedMigration(repo)) return POLICY_CHANGE_REASON;
-        }
-    }
-    const forced = Boolean(hidden?.force)
-        || adds.some((candidate) => readAdd(argumentsOf(candidate, [], candidate.posix ?? posix)).force);
+    const takesStaged = new Set(mayCommit ? [here] : []);
     for (const candidate of [...adds, ...commits]) {
         const repo = repoAt(candidate.cwd);
         if (!repo) continue;
-        const candidatePosix = candidate.posix ?? posix;
-        const need = candidate.verb === 'add'
-            ? addNeed(candidate, repo.root, candidatePosix)
-            : commitNeed(candidate, repo.root, candidatePosix);
+        const dialect = candidate.posix ?? posix;
+        const { index, need } = candidate.verb === 'add'
+            ? { index: false, need: addNeed(candidate, repo.root, dialect) }
+            : commitTakes(candidate, repo.root, dialect);
+        if (index) takesStaged.add(repo);
         if (need && takes(stateOf(repo, candidate.cwd), need)) return POLICY_CHANGE_REASON;
-        if (candidate.verb === 'commit' && commitIsOpaque(candidate, candidatePosix)
-            && takes(stateOf(repo, candidate.cwd), { force: forced })) {
-            return POLICY_CHANGE_REASON;
-        }
     }
-    if (hidden) {
-        for (const repo of new Set([here, ...adds.map((candidate) => repoAt(candidate.cwd))])) {
-            if (repo && takes(stateOf(repo, repo.root), { force: hidden.force })) return POLICY_CHANGE_REASON;
-        }
+    for (const repo of takesStaged) {
+        if (repo && stagedPolicy(repo) && !reviewedMigration(repo)) return POLICY_CHANGE_REASON;
     }
     return null;
 }

@@ -38,14 +38,17 @@ state it is in: `add -A`, `add .` and a pathspec that reaches it take a new file
 and `commit -a` only a tracked change, `add -f` an ignored one; a dry run, an exclusion
 such as `':!.aimhooman.json'` and a path that cannot reach the file take nothing. A line
 that writes the file with a redirect, `tee`, `cp`, `mv`, `sed -i` or `rm` and then stages it
-is refused too, and so is a commit while a change to the file is staged, a rename away from
-it included. A staged change the user reviewed with `policy-review` may be committed, and a
-commit whose message comes from a substitution is refused while the file has a change,
-since the substitution is not read to its end. Code that writes the file (`python -c`,
-`node -e`) is not read, and another command that stages it in the same line as a commit
-(`apply --index`, `checkout <rev> -- .aimhooman.json`) is refused at the next commit, not
-within that line; the floor above for a clone that chose `strict` judges the commit, not
-the command that staged the file.
+is refused too. While a change to the file is staged, a rename away from it included, so is
+a commit that takes what is staged: any but a dry run or one that names its own paths. The
+same goes for Git in a substitution, in a script the line runs, or started by another
+program (`xargs git add`, `find -exec`, `trap`) or by the code of `python -c` or `node -e`
+where a string or a list of strings spells the command. A staged change the user reviewed
+with `policy-review` may be committed. Code that writes the file (`python -c`, `node -e`)
+is read only for a path it spells beside a call that writes, not for one it builds as it
+runs, and another command that stages it in the same line as a commit (`apply --index`,
+`checkout <rev> -- .aimhooman.json`) is refused at the next commit, not within that line;
+the floor above for a clone that chose `strict` judges the commit, not the command that
+staged the file.
 Under `strict`, policy files and agent instructions are blocking findings (exit 10):
 both rules' strict action is `block`, not review. The product's `review` and
 `policy-review` commands record local, object-bound decisions. An ordinary path or
@@ -97,7 +100,8 @@ aimhooman explain claude.session-state                     # why a rule fires
 
 Overrides live in the repository's common Git directory under
 `aimhooman/overrides.json` (local, never committed), so linked worktrees share them.
-An allow entry's scope is `path` or `rule`.
+An allow entry's scope is `path` or `rule`. A path names one file from the root of the
+repository, as a finding prints it, whatever folder the command runs in.
 
 ```sh
 aimhooman override list --json

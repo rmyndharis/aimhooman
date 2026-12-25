@@ -26,10 +26,6 @@ import { loadRulesWithDiagnostics } from './rules.mjs';
 // other blocks. Enforcement never reads this: each commit is scanned under its
 // own policy and the exit code uses each finding's own scanProfile.
 const PROFILE_RANK = { compliance: 0, clean: 1, strict: 2 };
-const REVIEW_REQUIRED_PATH_RULES = new Set([
-    'generic.agent-instructions',
-    'generic.project-policy',
-]);
 
 class PolicyRulesError extends Error {
     constructor(errors) {
@@ -318,7 +314,7 @@ function scanCommit(repo, options) {
         })]);
     }
     // A commit is judged by what it changes, not by the whole tree it inherits.
-    // Scanning snapshot.entries (a full `ls-tree`) re-applied path rules to
+    // Scanning the full tree re-applied path rules to
     // every file the commit merely carried forward from its parent, so a path
     // allowed into history once (under an override that was later removed, or
     // before the guard existed) blocked every later commit on the branch. The
@@ -326,8 +322,6 @@ function scanCommit(repo, options) {
     // too means a newly added `.env` still fires while an inherited one stays
     // silent, matching how scanRange has always judged history.
     scanEntryGroup(repo, loaded.engine, snapshot.changes, policy, accumulator, {
-        reviewPathEntries: snapshot.changes,
-        contentEntries: snapshot.changes,
         allowMissingPolicy: acknowledged && !rawPolicy.policy_object_id,
         transition: snapshot.commit,
     });
@@ -473,11 +467,7 @@ function scanRange(repo, options) {
 }
 
 function scanEntryGroup(repo, engine, entries, policy, accumulator, options = {}) {
-    const reviewPathEntries = options.reviewPathEntries ?? entries;
-    scanReviewPathChanges(engine, reviewPathEntries, policy, accumulator, options);
-    const reviewPaths = new Set(reviewPathEntries
-        .filter((entry) => entry.status !== 'D' && entry.type !== 'deleted')
-        .map((entry) => entry.path));
+    scanReviewPathChanges(engine, entries, policy, accumulator, options);
     const scannable = entries.filter((entry) => entry.status !== 'D' && entry.type !== 'deleted');
     const checkedPathObjects = new Set();
     for (const entry of scannable) {
@@ -488,21 +478,11 @@ function scanEntryGroup(repo, engine, entries, policy, accumulator, options = {}
             objectId: entry.oid,
             mode: entry.mode,
             transition: options.transition ?? entry.commit,
-            ...(!reviewPaths.has(entry.path) ? {
-                excludedRuleIds: REVIEW_REQUIRED_PATH_RULES,
-            } : {}),
         })
             .map((finding) => decorate(finding, entry, policy)));
     }
-    // Content scanning can target a narrower set than the path check. When
-    // contentEntries is provided (e.g. only changed files in a commit), read
-    // blobs only for those entries instead of the full snapshot. Path-based
-    // rules already ran on the full tree above, so a path-only finding still
-    // fires even when its blob isn't re-read.
-    const contentScannable = (options.contentEntries ?? entries)
-        .filter((entry) => entry.status !== 'D' && entry.type !== 'deleted');
     const remaining = accumulator.remaining();
-    const scanned = scanEntries(repo, engine, contentScannable, {
+    const scanned = scanEntries(repo, engine, scannable, {
         maxFileBytes: accumulator.limits.maxFileBytes,
         maxTotalBytes: accumulator.remainingBytes(),
         maxFindings: remaining,

@@ -11,31 +11,38 @@ aimhooman straight from Git. Add this to `.pre-commit-config.yaml` and run
 `pre-commit install`:
 
 ```yaml
+default_install_hook_types: [pre-commit, commit-msg]
 repos:
   - repo: https://github.com/rmyndharis/aimhooman
     rev: v0.7.3
     hooks:
       - id: aimhooman
+        stages: [pre-commit]
+      - id: aimhooman-message
 ```
 
-pre-commit npm-installs the package at the pinned revision and runs
-`aimhooman check --staged` on every commit. Pin `rev` to a tag and bump it
-deliberately.
+pre-commit npm-installs the package at the pinned revision. On every commit it
+runs `aimhooman check --staged` for the files, then `aimhooman check --message`
+for the commit message. Pin `rev` to a tag and bump it deliberately.
 
-The hook checks the staged tree, so it passes no filenames. Any non-zero
-exit fails it: 10 for a policy violation, 11 for a review-required finding on
-a non-clean profile, 20 for a usage or configuration error, 30 for a Git or
-I/O error, 31 when a scan budget leaves the scan incomplete on `strict` or at
-the final ref guard (`clean`/`compliance` warn and continue). On the default
-`clean` profile a review-only finding exits 0, so reviews alone do not fail
-the hook. Blocks always do.
+Attribution lives in the message, so without `aimhooman-message` and the
+`commit-msg` hook type a `Co-authored-by:` line for an AI tool goes through. The
+check does not edit the message: it refuses the commit and names the line.
 
-This hook is the CLI check only. It does not install aimhooman's managed Git
+Any non-zero exit fails a hook: 10 for a policy violation, 11 for a
+review-required finding on a non-clean profile, 20 for a usage or configuration
+error, 30 for a Git or I/O error, 31 when a scan budget leaves the scan
+incomplete on `strict` or at the final ref guard (`clean`/`compliance` warn and
+continue). On the default `clean` profile a review-only finding exits 0, so
+reviews alone do not fail the hook. Blocks always do.
+
+These hooks are the CLI check only. They do not install aimhooman's managed Git
 hooks or the agent guard; `aimhooman init` in the repository adds those.
 
 `pre-commit run --all-files`, the usual CI and pre-commit.ci invocation, runs
-the hook against an empty index, so it checks nothing there. In CI, scan the
-pull-request range with the action below instead.
+`aimhooman` against an empty index and `aimhooman-message` not at all, so it
+checks nothing there. In CI, scan the pull-request range with the action below
+instead.
 
 ## GitHub Actions
 
@@ -73,7 +80,8 @@ absent or says `clean`, and `compliance` only where the committed
 and names the profile the repository uses.
 
 Under `strict`, a pull request that adds or changes an agent instruction file
-(`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`) or
+(`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.cursor/rules/`
+and the others the [README](../README.md#what-it-catches) lists) or
 `.aimhooman.json` fails the check, and the action has no step that approves
 it. Under `clean` those changes are notices and the check passes; under
 `compliance` they exit 11 and fail it. aimhooman's own repository accepts them
@@ -114,10 +122,12 @@ directory by design: it is worktree content, and a dispatcher written there
 would stage this machine's absolute CLI and Node paths for everyone who clones
 (`src/githooks.mjs` has the full rule set). Three ways out:
 
-- Keep husky and call `aimhooman check --staged` from `.husky/pre-commit`.
-  You get the CLI check only. The agent-tier guard (PreToolUse) requires
-  aimhooman's own managed hooks and refuses an agent's commit, push or ref update
-  without them, so in this setup an agent's Git writes are refused, not guarded.
+- Keep husky and call `aimhooman check --staged` from `.husky/pre-commit` and
+  `aimhooman check --message "$1"` from `.husky/commit-msg`, where the
+  attribution lines are. You get the CLI check only. The agent-tier guard
+  (PreToolUse) requires aimhooman's own managed hooks and refuses an agent's
+  commit, push or ref update without them, so in this setup an agent's Git writes
+  are refused, not guarded.
 - Drop husky for the guarded hooks and let `aimhooman init` manage them.
   Existing hooks are not lost: init preserves each one as a chained
   predecessor, and the dispatcher runs it before its own check.

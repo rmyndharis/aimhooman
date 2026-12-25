@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GIT_TIMEOUT_MS } from '../src/git-environment.mjs';
 import { newEngineWithDiagnostics } from '../src/scan.mjs';
@@ -490,11 +490,9 @@ function cmdCommitmsg(args) {
                 }
                 return { stage: 'read', error: readError, hookProfile };
             }
-            const scissors = scissorsOffset(repo, bytes);
-            const text = bytes.subarray(0, scissors).toString('utf8');
-            const utf8 = Buffer.from(text, 'utf8').equals(bytes.subarray(0, scissors));
+            const kept = keptMessage(repo, bytes);
             const limits = scanLimits();
-            const message = scanMessage(repo, text, { target: 'staged' });
+            const message = scanMessage(repo, kept.text, { target: 'staged' });
             // Marker dedup: if pre-commit already scanned this exact tree
             // clean (matching sha + effective profile + complete), skip the
             // duplicate ~170ms tree scan. The marker is self-invalidating
@@ -503,7 +501,7 @@ function cmdCommitmsg(args) {
             const tree = treeOid && precommitCleanMatches(repo, treeOid, message.profile)
                 ? null
                 : (treeOid ? scanGitTarget(repo, { kind: 'staged', limits }) : null);
-            return { stage: 'ok', messageBytes: bytes, cut: scissors, validUtf8: utf8, message, tree };
+            return { stage: 'ok', messageBytes: bytes, ...kept, message, tree };
         });
         if (outcome.stage === 'policy') {
             console.error(`aimhooman: cannot inspect would-be commit policy: ${outcome.error.message}`);
@@ -562,8 +560,7 @@ function cmdCommitmsg(args) {
             return 10;
         }
         try {
-            atomicWrite(file + '.aimhooman-bak', messageBytes);
-            atomicWrite(file, Buffer.concat([Buffer.from(cleaned), messageBytes.subarray(cut)]));
+            writeRepaired(file, messageBytes, cleaned, cut);
         } catch (e) {
             try { rmSync(file + '.aimhooman-bak', { force: true }); } catch { /* keep the write error */ }
             // blocks.length is always > 0 here: removed entries are block findings
@@ -581,6 +578,20 @@ function cmdCommitmsg(args) {
         if (treeOid) recordReviewsShown(repo, treeOid);
     }
     return remaining.some((finding) => finding.decision === 'block') ? 10 : 0;
+}
+
+// The part of a message file that reaches the commit, and where in the file it ends.
+function keptMessage(repo, bytes) {
+    const cut = scissorsOffset(repo, bytes);
+    const text = bytes.subarray(0, cut).toString('utf8');
+    return { cut, text, validUtf8: Buffer.from(text).equals(bytes.subarray(0, cut)) };
+}
+
+// The message as it was goes beside the file, as private as the file is, and the repaired
+// text where a link to it leads: a rename would put a file in the place of the link.
+function writeRepaired(file, bytes, cleaned, cut) {
+    atomicWrite(`${file}.aimhooman-bak`, bytes, { mode: statSync(file).mode & 0o777 });
+    atomicWrite(realpathSync(file), Buffer.concat([Buffer.from(cleaned), bytes.subarray(cut)]));
 }
 
 // Git cuts a message file at its scissors line, which `git commit -v` writes
@@ -603,10 +614,11 @@ function scissorsOffset(repo, bytes) {
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
             timeout: GIT_TIMEOUT_MS,
-        }).split('\0').filter(Boolean).map((entry) => [
-            entry.slice(0, entry.indexOf('\n')).toLowerCase(),
-            entry.slice(entry.indexOf('\n') + 1),
-        ]);
+        }).split('\0').filter(Boolean).map((entry) => {
+            // A key without a value stands alone, and is true.
+            const [key, ...value] = entry.split('\n');
+            return [key.toLowerCase(), value.length ? value.join('\n') : 'true'];
+        });
         const last = settings.filter(([key]) => key.startsWith('core.comment')).at(-1);
         if (last) comment = last[1];
         const value = (name) => settings.filter(([key]) => key === name).at(-1)?.[1] ?? '';
@@ -887,8 +899,9 @@ function cmdCheck(args) {
     }
     let messageText;
     if (o.message) {
-        try { messageText = readFileSync(o.message, 'utf8'); }
-        catch (e) {
+        try {
+            messageText = keptMessage(repo, readFileSync(o.message)).text;
+        } catch (e) {
             console.error(`aimhooman: cannot read message file: ${e.message}`);
             return 30;
         }
@@ -1365,6 +1378,9 @@ function cmdOverride(args, allow) {
     if (scope === 'rule' && !engine.lookup(target)) {
         throw new ArgumentError(`unknown rule ID "${target}"; use --scope path for a path with this spelling`);
     }
+    if (scope === 'path' && (isAbsolute(target) || target.split('/').includes('..'))) {
+        throw new ArgumentError(`"${target}" matches nothing: a path is named from the root of the repository, as a finding prints it`);
+    }
     const entry = {
         target,
         scope,
@@ -1680,13 +1696,12 @@ function cmdFix(args) {
         console.error(`aimhooman: cannot read message file: ${e.message}`);
         return 30;
     }
-    const data = sourceBytes.toString('utf8');
-    const validUtf8 = Buffer.from(data, 'utf8').equals(sourceBytes);
     const repo = tryRepo();
     if (!repo) {
         console.error('aimhooman: not a git repository');
         return 30;
     }
+    const { cut, text: data, validUtf8 } = keptMessage(repo, sourceBytes);
     let scan;
     try {
         scan = scanMessage(repo, data, { target: 'staged' });
@@ -1758,8 +1773,7 @@ function cmdFix(args) {
         return 10;
     }
     try {
-        atomicWrite(file + '.aimhooman-bak', sourceBytes);
-        atomicWrite(file, cleaned);
+        writeRepaired(file, sourceBytes, cleaned, cut);
     } catch (e) {
         console.error(`aimhooman: cannot write fixed message: ${e.message}`);
         return 30;
@@ -2100,7 +2114,10 @@ function cmdUninstall(args) {
         for (const dir of messageDirs) {
             try {
                 for (const name of readdirSync(dir)) {
-                    if (name.endsWith('.aimhooman-bak')) rmSync(join(dir, name), { force: true });
+                    // A commit killed while its message was judged leaves its temporary index.
+                    if (name.endsWith('.aimhooman-bak') || name.startsWith('aimhooman-index-')) {
+                        rmSync(join(dir, name), { recursive: true, force: true });
+                    }
                 }
             } catch { /* directory missing or unreadable */ }
         }
@@ -2152,7 +2169,7 @@ if (argv[0] === 'hook') {
     // budget rather than guaranteeing it: openRepo's git spawns still set the
     // floor on slow runners.
     import('../src/hook.mjs')
-        .then(({ runHook }) => runHook(hookArgs))
+        .then(({ runHook }) => runHook(hookArgs, { since: 0 }))
         .then((code) => {
             // Drain the permission decision before exiting: on a piped stdout,
             // process.exit() can cut off the emit() write and drop a deny. The

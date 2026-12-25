@@ -179,6 +179,34 @@
         ]
     },
     {
+        "id": "crush.session-state",
+        "version": 1,
+        "provider": "generic",
+        "category": "ephemeral-state",
+        "confidence": "high",
+        "kind": "path",
+        "match": {
+            "path_case": "insensitive",
+            "paths": [
+                ".crush/crush.db*",
+                "**/.crush/crush.db*",
+                ".crush/logs/**",
+                "**/.crush/logs/**",
+                ".crush/plans/**",
+                "**/.crush/plans/**"
+            ]
+        },
+        "actions": {
+            "clean": "block",
+            "strict": "block",
+            "compliance": "block"
+        },
+        "reason": "Crush sessions, logs, and saved plans are local, not repository content.",
+        "remediation": [
+            "git restore --staged <path>"
+        ]
+    },
+    {
         "id": "specstory.history",
         "version": 4,
         "provider": "specstory",
@@ -234,7 +262,7 @@
     },
     {
         "id": "generic.agent-instructions",
-        "version": 5,
+        "version": 6,
         "provider": "generic",
         "category": "ambiguous-instructions",
         "confidence": "medium",
@@ -248,7 +276,19 @@
                 "[Gg][Ee][Mm][Ii][Nn][Ii].[Mm][Dd]",
                 "**/GEMINI.md",
                 ".[Gg][Ii][Tt][Hh][Uu][Bb]/[Cc][Oo][Pp][Ii][Ll][Oo][Tt]-[Ii][Nn][Ss][Tt][Rr][Uu][Cc][Tt][Ii][Oo][Nn][Ss].[Mm][Dd]",
-                "**/.github/copilot-instructions.md"
+                "**/.github/copilot-instructions.md",
+                "[Cc][Rr][Uu][Ss][Hh].[Mm][Dd]",
+                "**/CRUSH.md",
+                "[Qq][Ww][Ee][Nn].[Mm][Dd]",
+                "**/QWEN.md",
+                "**/.github/instructions/**",
+                "**/.cursorrules",
+                "**/.cursor/rules/**",
+                "**/.clinerules",
+                "**/.clinerules/**",
+                "**/.windsurfrules",
+                "**/.windsurf/rules/**",
+                "**/.kiro/steering/**"
             ]
         },
         "actions": {

@@ -2659,6 +2659,40 @@ test('a moved Node pin stops the operation while a Node exists to run the remedy
     }
 });
 
+// The pinned file is there and no longer starts: a library it loads went with an upgrade of
+// another package. The loader says what is missing and nothing of the remedy.
+test('a Node pin that no longer starts stops the operation and names the remedy', { skip: process.platform === 'win32' }, () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-broken-node-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const { root, hookPath } = repoWithMovedNodePin(base);
+            const broken = join(base, 'node');
+            writeFileSync(broken, '#!/bin/sh\necho "dyld: Library not loaded" >&2\nkill -ABRT $$\n');
+            chmodSync(broken, 0o755);
+            writeFileSync(hookPath, readFileSync(hookPath, 'utf8').replace(/^AIMHOOMAN_NODE=.*$/m, `AIMHOOMAN_NODE='${broken}'`));
+            const out = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: dirname(process.execPath) },
+            });
+            assert.equal(out.status, 134, 'the status of the interpreter is the hook\'s');
+            assert.match(out.stderr, /pinned Node interpreter did not finish/);
+            assert.match(out.stderr, /aimhooman init/);
+            // A CLI that ran and refused has said why itself.
+            writeFileSync(broken, '#!/bin/sh\nexit 10\n');
+            const refused = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: dirname(process.execPath) },
+            });
+            assert.equal(refused.status, 10);
+            assert.doesNotMatch(refused.stderr, /did not finish/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 test('a moved Node pin allows the operation when no Node exists to run the remedy', () => {
     const base = mkdtempSync(join(tmpdir(), 'aim-hooks-no-node-'));
     try {

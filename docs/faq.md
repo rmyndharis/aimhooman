@@ -7,7 +7,7 @@ timestamp, and the compliance profile keeps any disclosure your policy requires.
 **Will it cancel my commits?** On the default `clean` profile, aimhooman first tries to
 exclude or unstage hygiene artifacts and safely remove exact attribution lines. The
 commit proceeds if no block remains; a scan that runs over budget warns and continues.
-A pre-existing tracked block, failed unstage/repair, or unterminated exact attribution
+A pre-existing tracked block or a failed unstage or repair
 still stops the operation, and the final `reference-transaction` guard vetoes a commit
 it cannot fully scan, on every profile. `strict` cancels findings instead of repairing,
 and treats an incomplete scan as a stop.
@@ -27,30 +27,82 @@ an oversized file (path rules still ran on it) warns and continues there too, wh
 any other gap — a blown total budget, an unreadable object — stops on every profile
 rather than claiming that content was checked.
 
+A pull scans every commit it brings in, once, at the final ref guard: about a tenth of
+a second each, so 20 commits take about two seconds. A rebase makes each commit anew and
+runs the hooks for it, at about a second each.
+
 **Can the agent bypass it?** Any local tool can ultimately be bypassed by a user with
 commit access. The agent guard fails closed on what it cannot prove: empty, invalid,
-or non-object hook JSON, missing managed final guards (also for Git written inside
+or non-object hook JSON, a check that runs out of the time its host allows, missing
+managed final guards (also for Git written inside
 `$(...)`), a push with `--no-verify`, and hook or receive-pack indirection around
 protected ref mutations are denied on every profile, and `strict` additionally rejects `--no-verify` on commits, merges
-and pulls, unknown executor shapes, and uncertain commit execution. Read-only
-commands run, and so do pipelines of ordinary programs, alone or in a list joined by `;`,
-`&&` or `||` (`ps aux | grep node`, `npm test 2>&1 | tee test.log`, `cd app; ls | head`),
-a commit or push followed by an output redirect
-(`git commit -m x 2>&1`) and arithmetic over numbers and names (`echo $((a > b))`); the guard stands between the agent and protected Git
-mutations, not between you and reading a repository. On `clean` and `compliance` it
-still refuses what it cannot read: a pipe into a shell, or into `xargs` with anything
-but a program that only reads (`grep`, `wc`, `ls`) or Git deleting branches, tags or
-stashes (`git branch -d`); `eval` and `source`; a command word that a substitution or a
-variable can turn into Git (`$(which git) status`, `G=git; $G commit -m x`); a Git
-command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
-`update-ref`) piped into another program, sent to the background or given input with
-`<`; and, on a line with no Git command, a subshell, brace group, loop, command
-substitution or process substitution it cannot show to be read-only. A commit followed
-by a pipe is read like any other, and so is one sent to the background, except that a
-commit which stages at commit time (`git commit -a`, or a `git add` before it on the
-line) is refused when the line also sends something to the background. `strict` refuses
-a ref update it cannot read to its end, a redirect included, and a line with no Git
-command that it cannot read. Git hooks are not a sandbox: an editor or another local
+and pulls, unknown executor shapes, and uncertain commit execution. The guard
+stands between the agent and protected Git mutations, not between you and reading a
+repository.
+
+A guard that cannot run has no answer to give. `hooks/hooks.json` tells the host to block
+the tool call then (`onFailure`, which Claude Code reads from 2.1.295 on and Codex 0.166.0
+does not read), so a `node` that is missing blocks every tool call until it is fixed. The
+Copilot CLI has no such setting: it refuses the call when the hook exits with an error and
+runs it when the hook runs out of time.
+
+On `clean` and `compliance` a line is judged by the commands in it. Pipelines of ordinary
+programs run (`ps aux | grep node`, `npm test 2>&1 | tee test.log`). So do subshells,
+groups, functions, loops, substitutions, background jobs and a file handed over with `<`,
+when each command in them could run by itself: `(cd app && npm test)`, `npm run dev &`,
+`for f in *.js; do node --check "$f"; done`, `wc -l < list.txt`. A commit or push may be
+followed by an output redirect (`git commit -m x 2>&1`), and a commit by a pipe. Refused is
+what the guard cannot read:
+
+- a pipe or a file into anything but a program that takes text (`grep`, `sort`, `jq`) or a
+  read loop: a shell or an interpreter (`curl ... | sh`, `bash < x.sh`,
+  `cat a.json | node -e '...'`), a program of your own, or `xargs` with more than a program
+  that only reads (`xargs wc -l`) or Git deleting branches, tags or stashes (`git branch -d`)
+- `eval` and `source`
+- a command word that a substitution or a variable can turn into Git (`$(which git) status`,
+  `G=git; $G commit -m x`)
+- a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
+  `update-ref`) in a group, a loop or an `if`, piped into another program, sent to the
+  background, given input with `<`, or after another program on the line
+  (`npm test && git push`)
+- a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`,
+  and one that writes past the hooks (`git send-pack`, `git fast-import`)
+- a commit that stages at commit time (`git commit -a`, or a `git add` before it on the
+  line) when the line also sends something to the background
+- a loop, a group or a substitution that names `.git`
+- a line that ends inside a quote
+
+Which policy and hooks apply depends on the repository a Git command reaches, so the guard
+follows `cd`: `cd web && git commit`, `(cd web && npm test) && git commit`. Where the line does
+not say for sure which directory that is, the command is refused: after `cd "$DIR"`, after a
+`cd` in a loop, an `if` or a function, and after one that may have failed
+(`npm test; cd web; git commit`). `git -C web commit` names it.
+
+A command that removes, replaces or redirects the hooks, the Git config or aimhooman's own
+state is refused on every profile: `rm -rf .git/hooks`, `git config core.hooksPath /dev/null`,
+`aimhooman uninstall`. The path may come through a name, an argument, a pipe, a substitution
+or a brace list (`H=.git/hooks; rm -rf "$H"`, `rm -rf .git/{hooks,info}`), and a read of
+those files is allowed. A script the line runs is read the same way, by its name
+(`bash release.sh`, `make deploy`, `npm run release`) or when the line writes it first with
+`echo`, `printf` or a heredoc. The guard runs nothing, so what a script puts together as it
+goes is out of its sight: a whole command kept in a variable
+(`CMD="git push --no-verify"; $CMD`), a path joined from two halves, a program that starts
+Git itself. CI is the backstop for those.
+
+`strict` refuses a ref update it cannot read to its end, a redirect included, and any line
+with a subshell, group, loop, background job or `<` in it. It lets a substitution through
+only as text for a program that prints or sends it (`echo $(date)`, not `npm test $(date)`),
+and a pipeline only of programs it knows (`git log | head`, not `ps aux | grep node`).
+
+On every profile a heredoc is read as what its command makes of it: text for `cat`, code for
+`bash` or `python3`. Arithmetic over numbers and names (`echo $((a > b))`) is a number.
+
+All this holds for a tool that runs a POSIX shell. A line for a PowerShell, `cmd` or fish tool is
+not read that closely: `clean` and `compliance` let through `cd`, `echo` and the Git commands that
+read, stage or commit, and refuse nearly everything else, while `strict` refuses every line.
+
+Git hooks are not a sandbox: an editor or another local
 program started during a commit has the same filesystem access and can change a later
 hook. Wrappers that can select another cwd or filesystem namespace (`sudo`, `chroot`,
 WSL, sandbox launchers) fail closed on every profile; retry as a direct Git command from
@@ -98,11 +150,22 @@ A submodule is a separate repository with separate state and hooks; run `aimhoom
 inside each submodule that needs local enforcement.
 
 **Which tools does attribution detection cover?** The ones the rule catalog names
-([docs/catalog.md](catalog.md)): `Co-authored-by:` trailers for Claude, Copilot, Codex
-and Cursor, and "generated with" lines (Gemini included), which are blocks, and AI
-service noreply addresses and bot co-authors, which are reviews. A trailer that names a
+([docs/catalog.md](catalog.md)). Blocks are `Co-authored-by:` trailers for Claude,
+Copilot, Codex, Cursor, aider, Amp, Crush and Qwen Code, the lines `Claude-Session:` and
+`Amp-Thread-ID:`, "generated with" lines (Gemini included), and `Assisted-by:`,
+`Generated-by:` and `Made-with:` lines that start with the name of such a tool or with
+`LLM`. AI service noreply addresses and bot co-authors are reviews. A trailer that names a
 tool the catalog does not list is not matched. Add a message rule for it in a local rule
 pack (see [docs/policy.md](policy.md)), or open a pull request to extend the catalog.
+
+An `Assisted-by: Claude Dupont` line reads as the tool's. Write the person's email address
+after the name, as in `Co-authored-by:`, and the line stays. Some projects ask for a line
+about the tool, as the [OpenInfra policy](https://openinfra.org/legal/ai-policy/) does with
+`Assisted-By:` and `Generated-By:`. The `compliance` profile keeps it.
+
+aider commits with `--no-verify` by default, which skips the hook that strips its
+trailer, so the final ref guard stops the commit. Run it with `--git-commit-verify`, or
+with `--no-attribute-co-authored-by` so that it writes no trailer.
 
 **What about secrets?** aimhooman does not scan for secrets since v0.3.0 and never
 did history cleanup. A committed credential is exposed: rotate it, then run a

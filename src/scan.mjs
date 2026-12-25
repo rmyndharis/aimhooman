@@ -2,6 +2,7 @@ import {
     loadRules,
     loadRulesWithDiagnostics,
     actionFor,
+    coversPath,
     matchesPath,
     matchesContent,
     MAX_LOCAL_MATCH_INPUT,
@@ -146,12 +147,18 @@ export class Engine {
         // keep their real line numbers because lineRecords already anchors them.
         // Absent = scan every line (the pre-W4 behaviour).
         const ranges = Array.isArray(options.lineRanges) && options.lineRanges.length
-            ? options.lineRanges
+            ? [...options.lineRanges].sort((left, right) => left.start - right.start)
             : null;
+        let next = 0;
+        const rules = this.#codeRulesFor(p);
         for (const record of lineRecords(String(content))) {
-            if (ranges && !ranges.some((range) => record.line >= range.start && record.line <= range.end)) continue;
+            if (ranges) {
+                while (next < ranges.length && ranges[next].end < record.line) next += 1;
+                if (next === ranges.length) break;
+                if (record.line < ranges[next].start) continue;
+            }
             this.#markLocalInputSkip('code', p, record.text);
-            const result = this.#evaluate('code', p, record.text);
+            const result = this.#evaluate('code', p, record.text, {}, rules);
             if (result) out.push(finding(result, { path: p, line: record.line, text: record.text }));
         }
         return out;
@@ -162,16 +169,11 @@ export class Engine {
     fixMessage(text) {
         const value = String(text ?? '');
         if (this.profile !== 'clean') return { cleaned: value, removed: [] };
-        const candidates = this.checkMessage(value).filter((f) => (
+        const removed = this.checkMessage(value).filter((f) => (
             f.decision === 'block' && f.autofix === 'remove-whole-line'
         ));
-        if (!candidates.length) return { cleaned: value, removed: [] };
-        const records = lineRecords(value);
-        const terminatedLines = new Set(records
-            .filter((record) => record.end > record.start && value[record.end - 1] === '\n')
-            .map((record) => record.line));
-        const removed = candidates.filter((finding) => terminatedLines.has(finding.line));
         if (!removed.length) return { cleaned: value, removed: [] };
+        const records = lineRecords(value);
         // The lines folded under a removed one are part of the same trailer.
         const groups = foldedGroups(records);
         const drop = new Set(removed.map((f) => f.line));
@@ -213,14 +215,16 @@ export class Engine {
         if (applicable) this.skipped['local-input-limit'] = (this.skipped['local-input-limit'] || 0) + 1;
     }
 
-    #evaluate(kind, target, text, context = {}) {
+    // The code rules for a file: found once for the file, not for each of its lines.
+    #codeRulesFor(path) {
+        return this.rules.filter((rule) => rule.kind === 'code' && coversPath(rule, path));
+    }
+
+    #evaluate(kind, target, text, context = {}, rules = kind === 'code' ? this.#codeRulesFor(target) : this.rules) {
         const matches = [];
-        for (const rule of this.rules) {
+        for (const rule of rules) {
             if (rule.kind !== kind) continue;
-            if (context.excludedRuleIds?.has(rule.id)) continue;
-            const matched = kind === 'path'
-                ? matchesPath(rule, target)
-                : matchesContent(rule, text, kind === 'code' ? target : undefined);
+            const matched = kind === 'path' ? matchesPath(rule, target) : matchesContent(rule, text);
             if (!matched) continue;
             matches.push({
                 rule,
@@ -328,6 +332,7 @@ function compareText(left, right) {
 function foldedGroups(records) {
     const groups = [];
     for (let first = 0; first < records.length; first += 1) {
+        if (!/^\S/.test(records[first].text)) continue;
         let last = first;
         while (last + 1 < records.length && /^[ \t]+\S/.test(records[last + 1].text)) last += 1;
         if (last > first) {

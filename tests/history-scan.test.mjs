@@ -106,7 +106,7 @@ test('git stderr from a passing history read is captured, not printed', () => {
         process.stderr.write = (chunk) => (leaked.push(String(chunk)), true);
         try {
             assert.equal(commitMessage(repo, head, head).message.trim(), 'base');
-            assert.equal(commitSnapshot(repo, head).entries.length, 1);
+            assert.equal(commitSnapshot(repo, head).changes.length, 1);
             assert.equal(commitChanges(repo, head, head, []).entries.length, 1);
         } finally {
             process.stderr.write = write;
@@ -141,10 +141,34 @@ test('commit snapshot handles a root tree and unusual path names', () => {
 
         const snapshot = commitSnapshot(openRepo(dir), commit);
         assert.equal(snapshot.parents.length, 0);
-        assert.equal(snapshot.entries[0].path, path);
         assert.equal(snapshot.changes[0].path, path);
-        assert.equal(snapshot.entries[0].size, Buffer.byteLength('content'));
+        assert.equal(snapshot.changes[0].size, Buffer.byteLength('content'));
         assert.equal(snapshot.message.trim(), 'root message');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a commit is read by what it changes, not by the tree it leaves alone', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-history-unchanged-'));
+    try {
+        git(dir, ['init', '-q']);
+        git(dir, ['config', 'user.name', 'Test']);
+        git(dir, ['config', 'user.email', 'test@example.com']);
+        mkdirSync(join(dir, 'kept'));
+        writeFileSync(join(dir, 'kept/a.txt'), 'a\n');
+        writeFileSync(join(dir, 'b.txt'), 'b\n');
+        git(dir, ['add', '.']);
+        git(dir, ['commit', '-qm', 'base']);
+        writeFileSync(join(dir, 'b.txt'), 'b2\n');
+        git(dir, ['commit', '-qam', 'change']);
+        // As in a partial clone, which holds no tree nobody asked for.
+        const kept = git(dir, ['rev-parse', 'HEAD:kept']);
+        rmSync(join(dir, '.git/objects', kept.slice(0, 2), kept.slice(2)));
+
+        const snapshot = commitSnapshot(openRepo(dir), 'HEAD');
+        assert.deepEqual(snapshot.changes.map((entry) => entry.path), ['b.txt']);
+        assert.equal(snapshot.message.trim(), 'change');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

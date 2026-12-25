@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { childLimit } from './git-environment.mjs';
 import {
     accessSync,
     chmodSync,
@@ -15,7 +15,7 @@ import {
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { canonicalPath } from './git-path.mjs';
-import { gitConfig } from './gitx.mjs';
+import { SHOW_SUBMODULES, gitConfig } from './gitx.mjs';
 import { atomicWrite, withLock } from './atomic-write.mjs';
 
 const MARKER = '# aimhooman-managed hook';
@@ -36,8 +36,9 @@ export const MANAGED_HOOKS = Object.freeze(Object.keys(MANAGED));
 // message with no anchor cannot match any attribution rule, so skipping the
 // spawn cannot let attribution through. Pinned by a test that walks
 // rules/attribution.json; a new message rule must carry one of these anchors
-// or the fast path would silently bypass it.
-export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|\\[bot\\]|bot@users';
+// or the fast path would silently bypass it. A letter before amp makes it part of a
+// word such as example, not the tool.
+export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|aider|ampcode|amp-thread|[^a-z]amp|crush|qwen|opencode|llm|\\[bot\\]|bot@users';
 const LEGACY_MANAGED = {
     'pre-commit': 'precommit',
     'commit-msg': 'commitmsg "$1"',
@@ -121,7 +122,7 @@ function trackedPath(repo, path) {
         return execFileSync(
             'git',
             ['--literal-pathspecs', 'ls-files', '-z', '--', String(path)],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS }
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() }
         ).length > 0;
     } catch {
         return true;
@@ -141,7 +142,7 @@ function gitIgnored(repo, path) {
         execFileSync(
             'git',
             ['check-ignore', '--quiet', '--', String(path)],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS },
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() },
         );
         // git check-ignore exits 0 when the path IS ignored, 1 when it is not.
         return true;
@@ -159,14 +160,14 @@ export function effectiveHooksDir(repo) {
         return execFileSync(
             'git',
             ['rev-parse', '--path-format=absolute', '--git-path', 'hooks'],
-            { cwd: repo.root, encoding: 'utf8', timeout: GIT_TIMEOUT_MS }
+            { cwd: repo.root, encoding: 'utf8', ...childLimit() }
         ).trim();
     } catch {
         try {
             const path = execFileSync('git', ['rev-parse', '--git-path', 'hooks'], {
                 cwd: repo.root,
                 encoding: 'utf8',
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             }).trim();
             return isAbsolute(path) ? path : resolve(repo.root, path);
         } catch {
@@ -180,7 +181,7 @@ function configScope(repo, key) {
         const line = execFileSync('git', ['config', '--show-scope', '--get', key], {
             cwd: repo.root,
             encoding: 'utf8',
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
         }).trim();
         return line.split(/\s/, 1)[0];
     } catch {
@@ -191,7 +192,7 @@ function configScope(repo, key) {
             execFileSync('git', ['config', '--local', '--get', key], {
                 cwd: repo.root,
                 stdio: ['ignore', 'ignore', 'ignore'],
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
             });
             return 'local';
         } catch {
@@ -943,7 +944,7 @@ for AIMHOOMAN_GUARD in ${guardList}; do
   [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
 done
 if [ -n "$AIMHOOMAN_GUARDS_OK" ] && [ -z "$AIMHOOMAN_RAN_CHAINED" ]; then
-  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet
+  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
   case $? in
     0) exit 0 ;;
   esac
@@ -1212,6 +1213,13 @@ run_aimhooman() {
     export AIMHOOMAN_ACTIVE_HOOK
     export NODE_COMPILE_CACHE
     "$AIMHOOMAN_NODE" "$AIMHOOMAN_CLI" "$@"
+    AIMHOOMAN_STATUS=$?
+    # The CLI ends with a status below 126. From there on the interpreter was not started or a
+    # signal ended it, and what it printed names no remedy. 130 is an interrupt from the keyboard.
+    if [ "$AIMHOOMAN_STATUS" -ge 126 ] && [ "$AIMHOOMAN_STATUS" -ne 130 ]; then
+      echo "aimhooman: the pinned Node interpreter did not finish (\$AIMHOOMAN_NODE, status $AIMHOOMAN_STATUS); the operation was stopped. If it no longer starts, run 'aimhooman init' with a working Node to re-pin it." >&2
+    fi
+    exit "$AIMHOOMAN_STATUS"
   )
 }
 CHAINED=${shq(chainedPath)}
@@ -1424,7 +1432,7 @@ export function pathCommandReachable(
         for (const extension of extensions) {
             const candidate = join(directory, command + extension);
             try {
-                if (!statSync(candidate).isFile()) continue;
+                if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) continue;
                 accessSync(candidate, platform === 'win32' ? constants.F_OK : constants.X_OK);
                 return true;
             } catch {

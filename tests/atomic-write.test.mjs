@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs, {
+    chmodSync,
     existsSync,
     mkdirSync,
     mkdtempSync,
@@ -9,12 +10,14 @@ import fs, {
     readdirSync,
     renameSync,
     rmSync,
+    statSync,
     writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { atomicWrite, precedes, withLock } from '../src/atomic-write.mjs';
+import { Script } from 'node:vm';
+import { atomicWrite, precedes, removeTransient, withLock } from '../src/atomic-write.mjs';
 
 test('atomicWrite preserves the original and removes its temp after ENOSPC', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aim-atomic-enospc-'));
@@ -33,6 +36,30 @@ test('atomicWrite preserves the original and removes its temp after ENOSPC', () 
         );
         assert.equal(readFileSync(file, 'utf8'), 'original\n');
         assert.deepEqual(readdirSync(dir), ['state.json']);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The other users of a shared repository read this state when they commit.
+test('atomicWrite creates a file with the umask mode and keeps the mode of an existing one', {
+    skip: process.platform === 'win32',
+}, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-atomic-mode-'));
+    try {
+        const file = join(dir, 'state.json');
+        const plain = join(dir, 'plain.json');
+        writeFileSync(plain, '{}\n');
+        atomicWrite(file, '{}\n');
+        assert.equal(statSync(file).mode, statSync(plain).mode);
+        // The umask has no say in the mode of a file that exists, or of one that is asked for.
+        for (const mode of [0o640, 0o664, 0o666]) {
+            chmodSync(file, mode);
+            atomicWrite(file, '[]\n');
+            assert.equal(statSync(file).mode & 0o777, mode);
+            atomicWrite(plain, '[]\n', { mode });
+            assert.equal(statSync(plain).mode & 0o777, mode);
+        }
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -223,7 +250,29 @@ test('a stale lock whose PID was reused does not count as a live owner', {
     }
 });
 
-// The sibling above proves reclamation using an identity string, which is the shape
+test('a lock holder is known to a contender with another time zone or locale', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-zone-'));
+    const lock = join(dir, 'state.lock');
+    const contender = `
+import { withLock } from ${JSON.stringify(new URL('../src/atomic-write.mjs', import.meta.url).href)};
+withLock(${JSON.stringify(lock)}, () => console.log('entered'), { retries: 3, staleMs: 0, retryDelayMs: 1 });
+`;
+    try {
+        withLock(lock, () => {
+            for (const env of [{ TZ: 'UTC' }, { TZ: 'Asia/Jakarta' }, { LC_ALL: 'fr_FR.UTF-8' }]) {
+                const out = spawnSync(process.execPath, ['--input-type=module', '-e', contender], {
+                    encoding: 'utf8', env: { ...process.env, ...env },
+                });
+                assert.equal(out.stdout, '', JSON.stringify(env));
+                assert.match(out.stderr, /cannot acquire state lock/);
+            }
+        });
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// The test of a reused PID proves reclamation using an identity string, which is the shape
 // Windows never produces: processIdentity returns null there by design, and on any
 // platform whose identity probe fails. Liveness is then kill(pid, 0) alone, so a
 // recycled PID reads as the original owner and the candidate is retained. Retaining is
@@ -471,6 +520,33 @@ withLock(lock, () => {
         }), 'recovered');
     } finally {
         if (child.exitCode === null) child.kill('SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// vm's timeout ends a call without its finally blocks, as the hook's deadline ends a check.
+test('what a call that is cut off had on disk is removed, and its lock is free at once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cut-off-'));
+    const lock = join(dir, 'state.lock');
+    try {
+        // Cut inside the lock, with the temporary file written and not yet renamed: the time
+        // grows until the call gets that far.
+        let inside = false;
+        for (let ms = 250; !inside; ms *= 2) {
+            removeTransient();
+            globalThis.aimCutOff = () => withLock(lock, () => atomicWrite(join(dir, 'state.json'), 'new\n', {
+                operations: { rename: () => { inside = true; for (;;); } },
+            }));
+            assert.throws(() => new Script('aimCutOff()').runInThisContext({ timeout: ms }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
+        }
+        const left = readdirSync(dir, { recursive: true }).map(String);
+        assert.ok(left.some((name) => /^state\.lock\.queue.[0-9a-f-]{36}\.json$/.test(name)), `a place in the queue: ${left}`);
+        assert.ok(left.some((name) => /^\.state\.json\..+\.tmp$/.test(name)), `a temporary file: ${left}`);
+        removeTransient();
+        assert.deepEqual(readdirSync(dir), []);
+        assert.equal(withLock(lock, () => 'free', { retries: 1 }), 'free');
+    } finally {
+        delete globalThis.aimCutOff;
         rmSync(dir, { recursive: true, force: true });
     }
 });

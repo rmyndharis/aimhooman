@@ -1,11 +1,13 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
-    closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync,
-    writeFileSync,
+    closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync,
+    statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { transient } from './atomic-write.mjs';
+import { gitEnvironment, childLimit } from './git-environment.mjs';
 
 export class GitRevisionError extends Error {
     constructor(revision, detail, cause) {
@@ -26,29 +28,79 @@ export class GitTargetReadError extends Error {
     }
 }
 
+// What a pipe to a child surely takes before the child has read any of it: 8 KiB on macOS.
+const PIPE_ROOM = 8 * 1024;
+
+// An input as a file open at its start, or undefined where one cannot be had. The file loses
+// its name before the input is in it: a check that the hook's deadline cuts off runs no
+// finally block, and would leave it. Windows keeps the pipe: the stall was measured on macOS,
+// and a file there may not be removable while it is open.
+function inputFile(bytes) {
+    if (process.platform === 'win32') return undefined;
+    const path = join(tmpdir(), `aimhooman-input-${randomUUID()}`);
+    let file;
+    transient.set(path);
+    try {
+        file = openSync(path, 'wx+', 0o600);
+        unlinkSync(path);
+        // Each write names its place, which leaves the start of the file to its reader.
+        for (let at = 0; at < bytes.length;) at += writeSync(file, bytes, at, bytes.length - at, at);
+        return file;
+    } catch {
+        if (file !== undefined) closeSync(file);
+        return undefined;
+    } finally {
+        transient.delete(path);
+    }
+}
+
 // gitBuf is the shared plumbing spawn; history-scan and scan-session build
 // their wrappers on it. maxBuffer is a parameter because history scans
 // legitimately stream larger outputs than the 64 MiB staged-view default.
 export function gitBuf(args, cwd, input, maxBuffer = 64 * 1024 * 1024) {
-    return execFileSync('git', args, {
+    const run = (stdin, given) => execFileSync('git', args, {
         cwd,
         env: gitEnvironment(),
         encoding: 'buffer',
         maxBuffer,
-        timeout: GIT_TIMEOUT_MS,
+        ...childLimit(),
         // Capture stderr into the thrown error (pipe) instead of letting git's
         // raw stderr leak to the user's terminal alongside aimhooman's own
         // diagnostics — without an explicit stdio, execFileSync echoes the
         // child's stderr before it checks the exit status, so git's raw output
         // reaches the terminal even on success. stdin is ignored unless input
         // is supplied.
-        stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-        ...(input === undefined ? {} : { input }),
+        stdio: [stdin, 'pipe', 'pipe'],
+        ...given,
     });
+    if (input === undefined) return run('ignore');
+    // A text as its bytes: beside encoding 'buffer' the pipe takes none.
+    const bytes = typeof input === 'string' ? Buffer.from(input) : input;
+    // A longer input is written while Git reads it, and on macOS that write now and then does
+    // not end before the time of the call is over, as it did not for unstagePaths. A file has
+    // no room to run out of.
+    const file = bytes.length > PIPE_ROOM ? inputFile(bytes) : undefined;
+    if (file === undefined) return run('pipe', { input: bytes });
+    try {
+        return run(file);
+    } finally {
+        closeSync(file);
+    }
 }
 
 function gitStr(args, cwd) {
     return gitBuf(args, cwd).toString('utf8').trim();
+}
+
+// Whether the installed Git ships this command, or null when it cannot be asked.
+let shipped = null;
+export function gitShips(name) {
+    try {
+        shipped ??= gitStr(['--list-cmds=main']).split('\n');
+        return shipped.includes(name);
+    } catch {
+        return null;
+    }
 }
 
 function nulStrings(buf) {
@@ -176,9 +228,13 @@ export function parseRawDiff(buffer, source) {
     return entries;
 }
 
+// diff.ignoreSubmodules, or ignore = all in .gitmodules, leaves submodules out of every diff,
+// and the worktree of an agent added by accident is one.
+export const SHOW_SUBMODULES = '--ignore-submodules=none';
+
 function diffEntries(repo, args, renameThreshold = null) {
     const entries = parseRawDiff(gitBuf([
-        'diff', '--raw', '--no-abbrev',
+        'diff', '--raw', '--no-abbrev', SHOW_SUBMODULES,
         renameThreshold === null ? '--find-renames' : `--find-renames=${renameThreshold}`,
         '-z', '--diff-filter=ACMRTD', ...args, '--',
     ], repo.root), 'diff --raw');
@@ -199,7 +255,17 @@ function physicalDir(dir) {
 }
 
 // openRepo resolves the repository containing cwd. Throws if not a repo.
+export function isDirectory(path) {
+    try {
+        return statSync(path).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
 export function openRepo(cwd = process.cwd()) {
+    // Node reports a working directory that is not there as a Git that is not installed.
+    if (!isDirectory(cwd)) throw new Error(`there is no directory ${cwd} yet; make it first, on a line of its own`);
     // One rev-parse invocation, not three: this runs inside every Git hook
     // spawn, and each git subprocess costs ~13ms of the commit-time budget.
     // The flags print in request order, one value per line.
@@ -262,7 +328,7 @@ export function stagedEntries(repo) {
 // the path. Rename/copy entries report their destination, matching stagedEntries.
 export function stagedPaths(repo) {
     return nulStrings(gitBuf([
-        'diff', '--cached', '--name-only', '--find-renames', '-z', '--diff-filter=ACMRTD', '--',
+        'diff', '--cached', '--name-only', SHOW_SUBMODULES, '--find-renames', '-z', '--diff-filter=ACMRTD', '--',
     ], repo.root));
 }
 
@@ -282,7 +348,7 @@ export function mergeHeads(repo) {
 // absent from both. Renames are not paired: the old and the new path are each listed.
 export function stagedPathsDifferingFrom(repo, commit) {
     assertOid(commit);
-    return nulStrings(gitBuf(['diff', '--cached', '--name-only', '--no-renames', '-z', commit, '--'], repo.root));
+    return nulStrings(gitBuf(['diff', '--cached', '--name-only', SHOW_SUBMODULES, '--no-renames', '-z', commit, '--'], repo.root));
 }
 
 // ignoredByPatterns lists untracked, ignored paths under the given pathspecs.
@@ -527,8 +593,8 @@ export function withIndexFromTree(repo, treeOid, fn) {
     }
     if (type !== 'tree') throw new GitRevisionError(treeOid, `must identify a Git tree, not a ${type}`);
 
-    mkdirSync(repo.stateDir, { recursive: true });
-    const temporary = mkdtempSync(join(repo.stateDir, '.commit-tree-index-'));
+    // Whoever commits can write here. The state directory may belong to another user of the clone.
+    const temporary = mkdtempSync(join(repo.gitDir, 'aimhooman-index-'));
     const index = join(temporary, 'index');
     const previous = process.env.GIT_INDEX_FILE;
     process.env.GIT_INDEX_FILE = index;
@@ -602,12 +668,10 @@ export function introducedCommits(repo, updates, { firstBranchFromRemotes = fals
         assertOid(oldObjectId);
         assertOid(newObjectId);
         // A creation with no other branch to measure against takes what a fetch holds away.
+        // The tips go in on stdin: as arguments, 780 of them are too many on Windows.
         const listCreation = () => {
-            if (gated.length) return gitBuf(['rev-list', '--reverse', newObjectId, '--not', ...gated], repo.root);
-            const evidence = firstBranchFromRemotes ? (fetched ??= fetchEvidence(repo)) : [];
-            return evidence.length
-                ? gitBuf(['rev-list', '--reverse', '--stdin'], repo.root, Buffer.from(`${newObjectId}\n${notFetched(evidence)}`))
-                : gitBuf(['rev-list', '--reverse', newObjectId], repo.root);
+            const known = gated.length || !firstBranchFromRemotes ? gated : (fetched ??= fetchEvidence(repo));
+            return gitBuf(['rev-list', '--reverse', '--stdin'], repo.root, Buffer.from(`${newObjectId}\n${without(known)}`));
         };
         let raw;
         try {
@@ -779,8 +843,8 @@ export function fetchEvidence(repo) {
     }
 }
 
-// The stdin lines that take what a fetch holds away from a rev-list walk.
-function notFetched(tips) {
+// The stdin lines that take what the tips hold away from a rev-list walk.
+function without(tips) {
     return tips.map((tip) => `^${tip}\n`).join('');
 }
 
@@ -795,7 +859,7 @@ export function fetchedCommit(repo, oid, tips = [], evidence = fetchEvidence(rep
     const reached = (extra) => gitBuf(
         ['rev-list', '-n', '1', '--stdin'],
         repo.root,
-        Buffer.from(`${oid}\n${notFetched([...evidence, ...extra])}`),
+        Buffer.from(`${oid}\n${without([...evidence, ...extra])}`),
     ).toString('utf8').trim() !== oid;
     try {
         return reached(tips);
@@ -828,7 +892,7 @@ export function localCommitters(repo) {
                 cwd: repo.root,
                 env,
                 encoding: 'utf8',
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
                 stdio: ['ignore', 'pipe', 'ignore'],
             });
             const address = /<([^<>]*)>/.exec(ident)?.[1];
@@ -851,7 +915,7 @@ export function fetchHeld(repo, oids, tips = [], old = null) {
     const lists = (extra) => gitBuf(
         ['rev-list', '--stdin'],
         repo.root,
-        Buffer.from(`${oids.join('\n')}\n${old ? `^${old}\n` : ''}${notFetched([...evidence, ...extra])}`),
+        Buffer.from(`${oids.join('\n')}\n${old ? `^${old}\n` : ''}${without([...evidence, ...extra])}`),
     ).toString('utf8').split('\n').filter(Boolean);
     let unfetched;
     try {
@@ -907,15 +971,15 @@ function fetchedFromHere(repo, line) {
     const at = line.lastIndexOf(' of ');
     if (at < 0) return false;
     const location = line.slice(at + 4).trim();
-    const path = location.startsWith('file://') ? decodeURIComponent(location.slice('file://'.length)) : location;
+    // A % that escapes nothing is itself, as Git reads it.
+    const path = location.startsWith('file://')
+        ? location.slice('file://'.length).replace(/(?:%[0-9a-f]{2})+/gi, (bytes) => Buffer.from(bytes.replaceAll('%', ''), 'hex').toString())
+        : location;
     // A host name or a scheme is another machine.
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) || /^[^/\\:]+@[^:]+:/.test(path)) return false;
-    try {
-        const there = realpathSync.native(resolve(repo.root, path));
-        return [repo.root, repo.gitDir, repo.commonDir].some((own) => realpathSync.native(own) === there);
-    } catch {
-        return false;
-    }
+    const own = [repo.root, repo.gitDir, repo.commonDir].map(physicalDir);
+    // Git records the address without the .git it ends with.
+    return ['', '.git'].some((end) => own.includes(physicalDir(resolve(repo.root, `${path}${end}`))));
 }
 
 // fetchHeadObjects lists the object IDs FETCH_HEAD records for what another
@@ -948,7 +1012,7 @@ export function unstagePaths(repo, paths) {
     const opts = {
         cwd: repo.root,
         env: gitEnvironment(),
-        timeout: GIT_TIMEOUT_MS,
+        ...childLimit(),
         stdio: ['ignore', 'ignore', 'pipe'],
     };
     let hasHead = true;
@@ -961,7 +1025,7 @@ export function unstagePaths(repo, paths) {
         execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
             cwd: repo.root,
             env: gitEnvironment(),
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
             stdio: ['ignore', 'ignore', 'pipe'],
         });
     } catch (error) {

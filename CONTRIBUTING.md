@@ -57,7 +57,8 @@ Notes:
   covers both `.x/file` and `nested/.x/file`. An explicit `.x/**` companion is
   allowed for readability but is not required.
 - `match.content` are regular expressions; prefix `(?i)` for case-insensitive.
-  Local packs use the safe flat subset documented in the README; built-in packs are
+  Local packs use the safe flat subset in
+  [docs/policy.md](docs/policy.md#local-rule-packs); built-in packs are
   package-reviewed and may use the wider JavaScript syntax.
 - Path matching is case-sensitive unless `match.path_case` is `"insensitive"`.
   Use that per rule only when the security name itself is case-insensitive; Git path
