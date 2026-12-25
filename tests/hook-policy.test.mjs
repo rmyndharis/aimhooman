@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { parseGit } from '../src/hook.mjs';
 import { policyChangeReason } from '../src/policy-change.mjs';
 import { configuredGitRisk, inspectCommitOptions, lineUnits, normalizeAnsiCQuotes } from '../src/shell-parse.mjs';
@@ -683,7 +683,7 @@ const ROW_LIMIT = 34;
 
 test('large commands are decided in time proportional to their length', async (t) => {
     const slow = [];
-    let worst = 0;
+    let worst = { share: 0, told: '' };
     // The faster of two runs: a pause in one of them is not the machine's speed.
     const reference = () => Math.min(timed(referenceWork), timed(referenceWork));
     // Its first runs are slower than the machine is.
@@ -755,10 +755,11 @@ test('large commands are decided in time proportional to their length', async (t
         const after = reference();
         const share = ms / (ROW_LIMIT * Math.max(before, after));
         before = after;
-        worst = Math.max(worst, share);
-        if (share >= 1) slow.push(`${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`);
+        const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`;
+        if (share > worst.share) worst = { share, told };
+        if (share >= 1) slow.push(told);
     }
-    t.diagnostic(`the slowest row took ${worst.toFixed(2)} of its limit`);
+    t.diagnostic(`the slowest row: ${worst.told}`);
     const dir = makeHookRepo('clean', 'aim-hook-large-');
     try {
         const started = performance.now();
@@ -768,17 +769,26 @@ test('large commands are decided in time proportional to their length', async (t
         });
         const long = performance.now() - started;
         assert.equal(out?.permissionDecision, 'deny');
-        assert.ok(long < 3000);
+        assert.ok(long < 3000, `the long line took ${Math.round(long)} ms`);
 
-        // One subcommand named in thousands of substitutions is looked up as an alias once.
+        // One subcommand named in thousands of substitutions is looked up once, as an alias and
+        // as a program on PATH. The directories added here make a walk along PATH long enough
+        // to count.
+        const path = process.env.PATH;
+        process.env.PATH = [path, ...Array.from({ length: 3000 }, (_, i) => `q${i}`)].join(delimiter);
+        let lookups;
         const repeated = performance.now();
-        const lookups = await invokePreToolUse(dir, {
-            tool_name: 'Bash',
-            tool_input: { command: `echo ${'$(git zzsame a) '.repeat(3000)}` },
-        });
+        try {
+            lookups = await invokePreToolUse(dir, {
+                tool_name: 'Bash',
+                tool_input: { command: `echo ${'$(git zzsame a) '.repeat(3000)}` },
+            });
+        } finally {
+            process.env.PATH = path;
+        }
         const again = performance.now() - repeated;
         assert.equal(lookups, null);
-        assert.ok(again < 5000, 'a repeated subcommand is read once');
+        assert.ok(again < 5000, `a repeated subcommand is read once: it took ${Math.round(again)} ms`);
         t.diagnostic(`the long line took ${Math.round(long)} ms of 3000, the repeated subcommand ${Math.round(again)} ms of 5000`);
     } finally {
         rmSync(dir, { recursive: true, force: true });

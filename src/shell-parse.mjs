@@ -4524,9 +4524,18 @@ export function gitExtension(tokens) {
     let at = 1;
     while (tokens[at] === '-C' || tokens[at] === '--no-pager') at += tokens[at] === '-C' ? 2 : 1;
     const name = tokens[at] ?? '';
-    if (!/^[a-z0-9][\w.-]*$/i.test(name) || KNOWN_GIT_VERBS.has(name) || !pathCommandReachable(`git-${name}`)
+    if (!/^[a-z0-9][\w.-]*$/i.test(name) || KNOWN_GIT_VERBS.has(name) || !extensionOnPath(name)
         || gitShips(name) !== false) return null;
     return [`git-${name}`, ...tokens.slice(at + 1)];
+}
+
+// One walk along PATH for each name: a line can name the same subcommand thousands of times.
+let extensionsOnPath = { path: null, found: new Map() };
+function extensionOnPath(name) {
+    const path = process.env.PATH;
+    if (extensionsOnPath.path !== path) extensionsOnPath = { path, found: new Map() };
+    if (!extensionsOnPath.found.has(name)) extensionsOnPath.found.set(name, pathCommandReachable(`git-${name}`, path));
+    return extensionsOnPath.found.get(name);
 }
 
 // A word the shell still expands can become an option. An unquoted $X or a
