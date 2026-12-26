@@ -164,7 +164,7 @@ const EXPANDS = /\$[\w{(@*#?!$=~^-]|`/;
 
 // A group glued behind a part of a word, or in front of one: x(a|b), (a|b)x. A $( ), an array and
 // a subshell are none.
-const GLOB_GROUP = /(?<=[\w./\]*?~@+!-])\([^()\s;&<>`$'"]+\)|(?<![\w$=<>()])\([^()\s;&<>`$'"]+\)(?=[\w./*?[~-])/g;
+const GLOB_GROUP = /(?:(?<=[\w./\]~-])[@+!?*]?|[@+!?*])\([^()\s;&<>`$'"]+\)|(?<![\w$=<>()])\([^()\s;&<>`$'"]+\)(?=[\w./*?[~-])/g;
 
 // Whether the text being read has its groups read as globs already, as code inside it then has.
 let groupsAreGlobs = false;
@@ -188,9 +188,23 @@ function withGroupsAsGlobs(text) {
     for (const { 0: group, index } of text.matchAll(GLOB_GROUP)) {
         if (marks[index]) continue;
         globbed += text.slice(from, index);
+        from = index + group.length;
+        const open = group.indexOf('(');
+        // A D among the qualifiers behind a zsh pattern lets it match a name with a dot: *(D) is
+        // .* too, and **/hooks(D) looks into .git.
+        const qualifiers = group.slice(open + 1, -1);
+        if (qualifiers.includes('D') && /^[-^.@=%*/\w:+,[\]]*$/.test(qualifiers) && !/[^\s;&|)]/.test(text[from] ?? '')) {
+            const word = /[^\s;&|()<>'"`$]*$/.exec(globbed.slice(-256))[0] + group.slice(0, open);
+            globbed = globbed.slice(0, globbed.length + open - word.length);
+            for (const [nth, part] of word.split('/').entries()) {
+                if (nth) globbed += '/';
+                stars.push(globbed.length);
+                globbed += part.replace(/^(?=[*?])/, '.').replace('**', '*');
+            }
+            continue;
+        }
         stars.push(globbed.length);
         globbed += '*';
-        from = index + group.length;
     }
     globbed += text.slice(from);
     const asked = new Set();
@@ -527,7 +541,20 @@ export function configuredGitRisk(listing, cwd) {
 // The line as every check reads it: a heredoc in the place of a word, no comments and no
 // backslash-newlines, and $'...' decoded.
 export function normalizeShellLine(command) {
-    return normalizeAnsiCQuotes(stripShellComments(withPrintedTexts(inlineHeredocs(joinOpenerContinuations(String(command ?? ''))))));
+    return withShortForms(normalizeAnsiCQuotes(stripShellComments(withPrintedTexts(inlineHeredocs(joinOpenerContinuations(String(command ?? '')))))));
+}
+
+// Two short forms of bash, zsh and ksh written out: a |& b is a 2>&1 | b, and $(<file) prints the
+// file as $(cat file) does.
+const SHORT_FORM = /\|&(?![&>])|\$\(\s*<\s*(?=(?:[^\s()<>|;&"'`\\]|"[^"`\\]*"|'[^']*')+\s*\))/g;
+function withShortForms(text) {
+    if (!text.includes('|&') && !/\$\(\s*</.test(text)) return text;
+    const marks = quoting(text);
+    return text.replace(SHORT_FORM, (all, at) => {
+        if (marks[at] === SINGLE || marks[at] === ESCAPED) return all;
+        if (all !== '|&') return '$(cat ';
+        return marks[at] || text[at - 1] === '|' ? all : ' 2>&1 |';
+    });
 }
 
 // chdir where a command starts. It is cd in zsh and in cmd, and no command in bash, so what
@@ -608,7 +635,7 @@ function* gitPathFlow(text) {
     for (const unit of shellUnits(text)) {
         const words = shellWords(unit.text);
         const from = openersBefore(words);
-        const at = words.findIndex((word, index) => index >= from && !/^[({]+$/.test(word) && !isAssignment(word));
+        const at = words.findIndex((word, index) => index >= from && !/^(?:[({]+|builtin|command)$/.test(word) && !isAssignment(word));
         const program = shellExecutable(words[at] ?? '');
         const args = at < 0 ? [] : words.slice(at + 1);
         const named = args.filter(gitTail);
@@ -2703,7 +2730,14 @@ function isPlainArithmetic(body) {
 // [[ ... ]] with no substitution in it, and the patterns of a case branch when there are several.
 // The bounds keep a run of openers that never close from being read to the end each.
 const TEST_EXPRESSION = /(?<![^\s;&|(){}!])\[\[\s(?:"(?:[^"\\`$]|\\.|\$(?!\())*"|'[^']*'|\\.|(?![$<>]\()[^"'\\`;\n]){0,512}?\s\]\](?![^\s;&|)}])/g;
-const CASE_PATTERNS = /((?:(?:^|[\n;&|(){]|\b(?:then|do|else)\b)[^\S\n]*case\s+\S+\s+in\s+|;;&?\s*|;&\s*)(?:\(\s*)?)((?:[^()|;&\s"'`$\\]|"[^"\\`$\n]*"|'[^'\n]*')+(?:\s*\|\s*(?:[^()|;&\s"'`$\\]|"[^"\\`$\n]*"|'[^'\n]*')+)+)(?=\s*\))/g;
+const CASE_PATTERNS = /((?:(?:^|[\n;&|(){!]|\b(?:do|elif|else|if|then|time(?:\s+-p)?|until|while)\b)[^\S\n]*case\s+\S+\s+in\s+|;;&?\s*|;&\s*)(?:\(\s*)?)((?:[^()|;&\s"'`$\\]|"[^"\\`$\n]*"|'[^'\n]*')+(?:\s*\|\s*(?:[^()|;&\s"'`$\\]|"[^"\\`$\n]*"|'[^'\n]*')+)*)\s*(?=\))/g;
+
+// The names a pattern of bash and ksh takes one of: src/@(a|b).o, ls !(dist|build). Where a command
+// starts, !( is a ! in front of a subshell, and a (?: is one of a regex in the code of a program.
+const EXTENDED_GLOB = /(?<=[\w./\]*?~=:-]|[^\s;&|(){}!][^\S\n]{1,8})[@+!?*]\((?!\?[:=!<])[^()\s;&<>`$'"|]*(?:\|[^()\s;&<>`$'"|]*)+\)/g;
+
+// The end of a text behind which a command starts, after a keyword, in code given in quotes too.
+const STARTS_COMMAND = /(?:^|[\s;&|(){}'"`])(?:!|do|elif|else|if|then|time(?:\s+-p)?|until|while)\s+$/;
 
 // The index of the last ] of a [[ ]] whose text starts at `from`, or -1.
 function closingTest(text, from) {
@@ -2854,14 +2888,17 @@ function separateGroups(text, groups = []) {
 }
 
 // The line with a comma for each < | ( ) that is no operator: the < of [[ a < b ]], the pattern
-// after =~, and the | of case x in a|b). The words around them are still read, for a shell
-// without [[ runs what stands after a ||.
+// after =~, and the | of case x in a | b ), whose blanks go too. The words around them are still
+// read, for a shell without [[ runs what stands after a ||. Not so where that is a value and its
+// comparison: || $1 == b would hand a program an == and a word, which no Git command is.
 function maskPatterns(text) {
     return text
         .replace(TEST_EXPRESSION, (expression) => expression
             .replace(/(\s)<(?=\s)/g, '$1,')
+            .replace(/(?:\|\||&&)(?=\s*(?:!\s+|\(\s*)*(?:"\$[^"`]*"|\$(?:[\w@*#?!-]+|\{[^{}"'`]*\}))\s+(?:[=!]=|=~|[=<>,]|-(?:eq|ne|lt|le|gt|ge|nt|ot|ef))\s)/g, ',')
             .replace(/(=~\s+)(\S+)(?=\s+(?:\]\]|&&|\|\||\)))/g, (all, operator, pattern) => operator + pattern.replace(/[<|()]/g, ',')))
-        .replace(CASE_PATTERNS, (all, head, patterns) => head + patterns.replaceAll('|', ','));
+        .replace(CASE_PATTERNS, (all, head, patterns) => head.replace(/\(\s*$/, '(') + patterns.replace(/\s*\|\s*/g, ','))
+        .replace(EXTENDED_GLOB, (group, at, line) => (STARTS_COMMAND.test(line.slice(Math.max(0, at - 24), at)) ? group : group.replaceAll('|', ',')));
 }
 
 // ((i < 3)) and for ((i = 0; i < 3; i++)) over numbers and names as (0) and for i in 0: their <
@@ -3487,6 +3524,8 @@ function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecu
             || (!hasEndOfOptions && path?.startsWith('-'))
             || path === '-'
             || hasExpansion) {
+            // cd alone goes home, where a .a* can be ~/.aimhooman.
+            if (!positionals.length) state.cwd = homedir();
             state.targetUncertain = true;
         } else {
             state.cwd = directoryAfter(state.cwd, path);
@@ -4020,6 +4059,9 @@ function writesProtectedPath(tokens, source, cwd = '', isPosix = true) {
         const candidates = unescaped === word ? [word] : [word, unescaped];
         return candidates.some((cand) => {
             if (namesGitInternals(cand, destroys)) return true;
+            // After cd ~ a .a* can be ~/.aimhooman.
+            if (cwd && /[*?[]/.test(cand) && !/[\r\n\t]|^\s|\s$|^[/~$\\]|^[A-Za-z]:/.test(cand)
+                && namesGlobalGitConfig(posixPath.join(String(cwd).replace(/\\/g, '/'), String(cand).replace(/\\/g, '/')), destroys)) return true;
             // A word that starts with an expansion can be a name in this directory.
             if (!inGit || /[\r\n\t]|^\s|\s$/.test(cand) || /^[/~\\]/.test(cand)) return false;
             return namesGitInternals(posixPath.join(gitBase, String(cand).replace(/\\/g, '/')), destroys);
@@ -4546,14 +4588,25 @@ function namesGitInternals(word, destroys) {
 const GLOBAL_NAMES = ['.gitconfig', '.config', '.aimhooman'];
 const GLOBAL_NAMES_BELOW = new Map([['.aimhooman', ['hooks']], ['.config', ['git']], ['git', ['config']], ['etc', ['gitconfig']]]);
 
+const HOME_DIRECTORY = /^(?:~[\w.-]*|\$HOME|\$\{HOME[^{}]*\}|\/root|\/(?:Users|home)\/[^/]+)$/i;
+
 // The global config, and the hooks that init --global installs in ~/.aimhooman, by name or by a
 // glob that can be the name. A .* is one only for what removes it: cp src/.* dst/ names no file.
+// Outside the home directory a glob has to spell more of the name: rm -f docs/.a* is none.
 function namesGlobalGitConfig(word, destroys) {
     const text = String(word || '');
     if (!text || /[\r\n\t]|^\s|\s$|\s\/|\/\s/.test(text)) return false;
     let above = '';
-    const normalized = posixPath.normalize(text.replace(/\\/g, '/')).split('/').map((name) => {
-        const glob = /[*?[]/.test(name) && (destroys || /\w/.test(name) || GLOBAL_NAMES_BELOW.has(above));
+    const names = posixPath.normalize(text.replace(/\\/g, '/')).split('/');
+    const home = homedir().replace(/\\/g, '/');
+    // How many names lead to the home directory: ~, $HOME, /Users/me or the path this machine gives it.
+    const belowHome = [1, 3, 2, home.split('/').length].find((count) => {
+        const lead = names.slice(0, count).join('/');
+        return lead === home || HOME_DIRECTORY.test(lead);
+    });
+    const normalized = names.map((name, index) => {
+        const glob = /[*?[]/.test(name) && (destroys || /\w/.test(name) || GLOBAL_NAMES_BELOW.has(above))
+            && (GLOBAL_NAMES_BELOW.has(above) || index === belowHome || /^[^*?[]{4}/.test(name));
         const named = glob && (GLOBAL_NAMES_BELOW.get(above) ?? GLOBAL_NAMES)
             .find((one) => (one[0] !== '.' || name[0] === '.') && matchesName(name.toLowerCase(), one));
         above = named || name.toLowerCase();
@@ -5773,7 +5826,10 @@ function openersBefore(words) {
 function behindOpeners(words) {
     const at = openersBefore(words);
     const rest = at ? words.slice(at) : words;
-    return rest[0]?.[0] === '(' && rest[0].length > 1 ? [rest[0].replace(/^\(+(?=.)/, ''), ...rest.slice(1)] : rest;
+    const bare = rest[0]?.[0] === '(' && rest[0].length > 1 ? [rest[0].replace(/^\(+(?=.)/, ''), ...rest.slice(1)] : rest;
+    // A builtin does the same behind command, builtin or an assignment: X=1 set -- a.
+    const builtin = bare.findIndex((word, at) => word !== 'command' && word !== 'builtin' && !isAssignment(word) && !(at && word === '-p'));
+    return builtin > 0 && /^(?:mapfile|printf|read|readarray|set)$/.test(bare[builtin]) ? bare.slice(builtin) : bare;
 }
 
 // What a line gives the words in it that expand, and what the line around it does: whether a value
@@ -7302,8 +7358,11 @@ function calledFunctionCommits(command, initialCwd) {
         lastCall.set(call[1], call.index + call[0].length - call[1].length);
     }
     let targetChange;
+    let marks;
     const definition = new RegExp(SHELL_FUNCTION, 'g');
     for (let match; (match = definition.exec(command));) {
+        // One in the text of a quote or a heredoc is a function of another script.
+        if ((marks ??= quoting(command))[definition.lastIndex - 1]) continue;
         // The body ends at the first }. With none left, no later body can end.
         const close = command.indexOf('}', definition.lastIndex);
         if (close < 0) break;

