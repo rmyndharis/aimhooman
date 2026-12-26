@@ -2605,8 +2605,9 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
     ];
     const plain = [
         'echo "$(case $x in a) echo one;; *) echo other;; esac)"', 'n=$(case $x in a) echo 1;; esac); echo "$n"',
-        // A $ at the end of a pattern.
+        // A $ at the end of a pattern, and the word Command in a text.
         'grep -n "S=(.git/aimhooman)" tests/hook-policy.test.mjs; pgrep -fl "zsh$" | head -5', `H=.git/hooks; ls "$H"; awk '/x$/ { n += 1 } END { print n }' f > out.txt`,
+        `python3 -c 'print("Command: git push --no-verify origin main")'`,
     ];
     for (const profile of ['clean', 'strict']) {
         const dir = makeRepo(profile);

@@ -7736,12 +7736,13 @@ function interpretedCommitInvocation(words, initialCwd) {
         || interpretedArgumentCommitInvocation(found.code, found.rest, initialCwd);
 }
 
-// Code that can start a process: a system, exec, spawn or popen call, alone or behind an
-// underscore (shell_exec, proc_open, posix_spawn), Python's subprocess, Node's child_process,
-// Perl's qx and pipe open, awk's getline, PHP's passthru, the Command and Process of Deno, Swift
-// and others, Ruby's Open3, Elixir's System.cmd, and the backtick and %x of Ruby and Perl.
-// print('git push') starts nothing.
-const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\b(?:Command|Deno\.run|Open3|Process\w*|System\.cmd|os:cmd)\b|`|%x/;
+// Code that can start a process: a system, exec, spawn or popen call, alone or as the end of
+// a longer name (shell_exec, proc_open, posix_spawn), Python's subprocess, Node's child_process,
+// Perl's qx and pipe open, awk's getline, PHP's passthru, a Command that is called or asked for
+// one of its own (Deno's Command(...), Rust's Command::new), the Process of Swift and others,
+// Ruby's Open3, Elixir's System.cmd, and the backtick and %x of Ruby and Perl.
+// print('git push') starts nothing, and neither does the word Command in a text.
+const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\bCommand(?:::|\()|\b(?:Deno\.run|Open3|Process\w*|System\.cmd|os:cmd)\b|`|%x/;
 
 // A text with the commands in it that a program other than a shell hands to one, in the form a
 // shell reads: the rest of a line that starts with ! (ed, ex, dc, ftp) or ~! (mail), and what
