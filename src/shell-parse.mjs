@@ -980,7 +980,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
     };
     // Code nobody read, or a file or a pipe into a program that may run what it is fed: no safer
     // beside a commit than alone. A shell can also be fed a script the guard opens, or be given
-    // one by name: opened holds those units, and takesFile the ones a < feeds.
+    // one by name, and an interpreter can have its code on the line: opened holds those units, and
+    // takesFile the ones a < feeds.
     let unreadCode = false;
     const takesFile = new Set();
     const opened = new Set();
@@ -1354,6 +1355,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             loose.sink ||= parsed.opaqueSink;
             loose.code ||= unread;
             unreadCode ||= unread && parsed.unreadCode;
+            if (!parsed.unreadCode && !parsed.stdinCode) opened.add(index);
             setsAlias ||= Boolean(parsed.setsAlias);
             // Its $1 is an argument like that of any other program.
             const given = toks.slice(toks.indexOf(nested) + 1);
@@ -1618,6 +1620,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 const program = interpreterCode(toks);
                 // The code make is given is a makefile like the one it reads.
                 const makefile = program && SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) ? { inline: [program.code] } : null;
+                // What feeds an interpreter whose code the line shows is data, unless that code runs it.
+                if (program && !makefile && !RUNS_ITS_INPUT.test(program.code)) opened.add(index);
                 if (program && !makefile && CODE_RUNS_COMMANDS.test(program.code)) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
                 }
@@ -8041,6 +8045,9 @@ function interpretedCommitInvocation(words, initialCwd) {
 // Terminal, and the backtick and %x of Ruby and Perl.
 // print('git push') starts nothing, and neither does the word Command in a text.
 const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\bCommand(?:::|\()|\b(?:Deno\.run|Open3|Process\w*|System\.cmd|os:cmd|do (?:shell )?script|doShellScript|doScript)\b|`|%x/;
+
+// Code that can run a text it is fed, as code or as a command. A regex has an exec and a compile too.
+const RUNS_ITS_INPUT = /(?<!\.)\b(?:compile|exec\w*)\b|\b(?:child_process|eval|Function|popen|qx|runIn\w*|spawn\w*|subprocess|system\d?)\b|`|%x/;
 
 // A text with the commands in it that a program other than a shell hands to one, in the form a
 // shell reads: the rest of a line that starts with ! (ed, ex, dc, ftp) or ~! (mail), and what

@@ -81,8 +81,9 @@ what the guard cannot read:
 - a line that ends inside a quote
 
 One such part is enough, whatever stands beside it: `curl ... | sh; git commit -m x` is refused
-as `curl ... | sh` is. The exception is a script fed to a shell beside a commit, which the guard
-reads: `bash < x.sh && git commit -m x` runs when nothing in `x.sh` skips the hooks.
+as `curl ... | sh` is. The exception, beside a commit, is code the guard does read: a script fed
+to a shell (`bash < x.sh && git commit -m x`, when nothing in `x.sh` skips the hooks) and code on
+the line that a pipe or a file only feeds (`cat a.json | node -e '...' && git commit -m x`).
 
 Which policy and hooks apply depends on the repository a Git command reaches, so the guard
 follows `cd`: `cd web && git commit`, `(cd web && npm test) && git commit`. Where the line does
