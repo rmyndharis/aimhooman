@@ -87,7 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `attribution.generated-with` covers "Generated with Crush".
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
-- On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` is allowed, and `$(brew --prefix)/bin/git push --no-verify origin main` is refused as before.
+- On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` and a commit through it are allowed, and a push through it is refused as before.
 - A name the line gives a command in plain words is read as that command, on every profile: `CMD="npm test"; $CMD` is allowed, and `CMD="git push origin main"; $CMD` is refused as before.
 - A line whose names hold values that add more than 64 KB once written out is refused: the guard reads a line a second time with those values in place, and stops there.
 

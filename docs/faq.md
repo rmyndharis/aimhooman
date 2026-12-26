@@ -61,12 +61,16 @@ what the guard cannot read:
   that only reads (`xargs wc -l`) or Git deleting branches, tags or stashes (`git branch -d`)
 - `eval` and `source`
 - a command word that a substitution or a variable can turn into Git (`$(which git) status`,
-  `G=git; $G commit -m x`); a word that names its program behind one, as in
-  `$(brew --prefix)/bin/git status`, is read as that program
+  `G=git; $G commit -m x`); a word that names its program behind a substitution is read as
+  that program, so `$(brew --prefix)/bin/git status` and a commit through it run and a push
+  through it is refused, and a name the line gives plain words is read as those words
+  (`CMD="npm test"; $CMD`)
 - a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
   `update-ref`) in a group, a loop or an `if`, piped into another program, sent to the
-  background, given input with `<`, or after another program on the line
-  (`npm test && git push`)
+  background, given input with `<`, with a substitution among its words
+  (`git push origin "$(git branch --show-current)"`), or after another program on the line
+  (`npm test && git push`); the same holds for one inside `$(...)`, where
+  `OUT=$(git push origin main 2>&1)` runs and `OUT=$(git push origin main | tail -1)` does not
 - a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`,
   and one that writes past the hooks (`git send-pack`, `git fast-import`)
 - a commit that stages at commit time (`git commit -a`, or a `git add` before it on the
@@ -87,10 +91,12 @@ or a brace list (`H=.git/hooks; rm -rf "$H"`, `rm -rf .git/{hooks,info}`), and a
 those files is allowed. A script the line runs is read the same way, by its name
 (`bash release.sh`, `make deploy`, `npm run release`) or when the line writes it first with
 `echo`, `printf` or a heredoc. The guard runs nothing. A name stands for the value the line
-or the script gives it, so `G=.git; H=hooks; rm -rf $G/$H` is read as the path it makes. What
-a script puts together in another way is out of its sight: a whole command kept in a variable
-(`CMD="git push --no-verify"; $CMD`), a path it reads from a file, a program that starts Git
-itself. CI is the backstop for those.
+or the script gives it, so `G=.git; H=hooks; rm -rf $G/$H` is read as the path it makes and
+`CMD="git push --no-verify"; $CMD` as that push. A script that builds its command in pieces
+(`CMD="$CMD --no-verify"`) is refused when it spells the option, `core.hooksPath` or an
+`aimhooman` subcommand that loosens the policy anywhere in its text. What a script takes from
+outside is out of its sight: a command or a path it reads from a file or is handed as an
+argument, a program that starts Git itself. CI is the backstop for those.
 
 `strict` refuses a ref update it cannot read to its end, a redirect included, and any line
 with a subshell, group, loop, background job or `<` in it. It lets a substitution through
