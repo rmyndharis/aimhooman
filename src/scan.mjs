@@ -328,13 +328,16 @@ function compareText(left, right) {
 // Git reads a line that starts with a space or a tab as the continuation of the
 // line before it, so "Co-authored-by: Claude" with " <noreply@anthropic.com>"
 // under it is one trailer to Git and two lines to a rule that reads one at a time.
-// These are the runs of lines, as indexes into records, that read as one.
+// These are the runs of lines, as indexes into records, that read as one. A line that is
+// indented itself is continued only by lines indented further: text at its own depth is not its.
 function foldedGroups(records) {
     const groups = [];
     for (let first = 0; first < records.length; first += 1) {
-        if (!/^\S/.test(records[first].text)) continue;
+        const indent = /^[ \t]*(?=\S)/.exec(records[first].text)?.[0];
+        if (indent === undefined) continue;
         let last = first;
-        while (last + 1 < records.length && /^[ \t]+\S/.test(records[last + 1].text)) last += 1;
+        while (last + 1 < records.length && records[last + 1].text.startsWith(indent)
+            && /^[ \t]+\S/.test(records[last + 1].text.slice(indent.length))) last += 1;
         if (last > first) {
             groups.push({ first, last });
             first = last;

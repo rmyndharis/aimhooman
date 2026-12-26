@@ -38,6 +38,8 @@ test('attribution: the forms of a trailer that Git reads are matched too', () =>
         'text after the address': 'Co-authored-by: Claude <noreply@anthropic.com> (AI)\n',
         'zero-width space after the address': 'Co-authored-by: Claude <noreply@anthropic.com>​\n',
         'copilot folded': 'Co-authored-by: Copilot\n <copilot@github.com>\n',
+        'claude indented, folded under itself': '  Co-authored-by: Claude\n    <noreply@anthropic.com>\n',
+        'claude behind a tab, folded under itself': '\tCo-authored-by: Claude\n\t\t<noreply@anthropic.com>\n',
         'codex, space before the colon': 'Co-authored-by : Codex <noreply@openai.com>\n',
         'generated-with as a bullet': '- Generated with Claude Code\n',
         'generated-with in italics': '*Generated with Claude Code*\n',
