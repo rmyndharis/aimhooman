@@ -716,6 +716,18 @@ function cmdPushcheck(args) {
     return 0;
 }
 
+// Hooks an earlier release wrote keep guarding, but repair less: their commit-msg leaves a
+// message alone that this release would have cleaned before the commit was made.
+function earlierHooksNote(repo) {
+    try {
+        return hookDiagnostics(repo, { compare: true }).some((hook) => hook.managed && hook.outdated)
+            ? "aimhooman: note: this repository's hooks were written by an earlier release; run 'aimhooman init' to update them, then retry\n"
+            : '';
+    } catch {
+        return '';
+    }
+}
+
 function cmdRefcheck(args) {
     const { positionals } = parseArguments(args, {
         minPositionals: 1,
@@ -865,7 +877,8 @@ function cmdRefcheck(args) {
             + "aimhooman: note: the work tree and index may already show the rejected commit; 'git status' shows what is left, "
             + "'git merge --abort', 'git rebase --abort', 'git cherry-pick --abort', 'git revert --abort' or "
             + "'git am --abort' ends the operation under way, and 'git reset --hard HEAD' returns the files "
-            + 'to the current commit and discards uncommitted changes\n',
+            + 'to the current commit and discards uncommitted changes\n'
+            + earlierHooksNote(repo),
     });
     if (code !== 0) return code;
     // The reference-transaction hook is the last veto point. If its chained

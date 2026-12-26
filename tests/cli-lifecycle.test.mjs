@@ -1548,6 +1548,39 @@ test('status and doctor name a dispatcher an earlier release wrote, and init ref
     }
 });
 
+// A commit-msg dispatcher from an earlier release looks for fewer tools: it leaves a message
+// this release would repair, and the final guard stops the commit. The refusal says which
+// command brings the hooks up to date.
+test('a commit the final guard stops names hooks an earlier release wrote', () => {
+    const repo = createRepo('clean');
+    try {
+        writeFileSync(join(repo.root, 'a.txt'), 'a\n');
+        git(repo, ['add', 'a.txt']);
+        const message = 'Add a file\n\nCo-authored-by: Amp <amp@ampcode.com>';
+        const hook = join(repo.root, '.git', 'hooks', 'commit-msg');
+        const current = readFileSync(hook, 'utf8');
+        const placeholder = '0'.repeat(64);
+        const older = current
+            .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+            .replace('ampcode|amp-thread|[^a-z]amp|', '');
+        assert.notEqual(older.length, current.length, 'the dispatcher holds the anchors this test takes out');
+        writeFileSync(hook, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+
+        const stopped = commitWithHooks(repo, ['-m', message]);
+        assert.notEqual(stopped.status, 0);
+        assert.match(stopped.stderr, /was rejected before refs changed/);
+        assert.match(stopped.stderr, /hooks were written by an earlier release; run 'aimhooman init'/);
+
+        assert.equal(run(repo, ['init']).status, 0);
+        const repaired = commitWithHooks(repo, ['-m', message]);
+        assert.equal(repaired.status, 0, repaired.stderr);
+        assert.doesNotMatch(repaired.stderr, /earlier release/);
+        assert.doesNotMatch(git(repo, ['log', '-1', '--format=%B']), /ampcode/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
 test('init requires Git 2.28 while accepting vendor suffixes, and doctor reports an old runtime', {
     skip: process.platform === 'win32',
 }, () => {
