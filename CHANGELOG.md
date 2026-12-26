@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `case` inside `$(...)` ends at its `esac`: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
 - A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
+- `${x@P}`, which bash expands like a prompt and so runs the substitutions the value holds, is refused like zsh's `${(e)x}`.
 
 ### Added
 

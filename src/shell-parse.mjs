@@ -2858,6 +2858,8 @@ const COMMAND_START = /(?:^|[\n;&|(){]|(?<![\w-])(?:then|do|else|time|!))\s*$/;
 const GLOB_QUALIFIER_CODE = /^[^)]*?(?:^|[^\w])e[^\w\s]/;
 // The flags of ${(...)x} when one of them is e, which evaluates the value.
 const ZSH_EVAL_FLAG = /^\([^)]*e[^)]*\)/;
+// ${x@P}: bash expands the value as it does a prompt, and runs the substitutions in it.
+const BASH_PROMPT_FORM = /^!?(?:\w+|[@*])(?:\[[^\]]*\])?@P\}/;
 
 // The substitutions a line runs, $(...), `...`, <(...) and >(...), outermost
 // only: parsing each finds the ones inside it. A single quote keeps them text, a
@@ -2912,10 +2914,11 @@ function substitutionSpans(text, posix = true) {
             arithmeticEnd = closing(i + (char === '$' ? 3 : 2));
         }
         // zsh runs the code of a glob qualifier, *(e:cmd:), and of the flag e in
-        // ${(e)x}. Neither is a command this parser reads.
+        // ${(e)x}, and bash that of a value in ${x@P}. None is a command this parser reads.
         if ((char === '(' && !quote && i > arithmeticEnd && /[*?\])]/.test(text[i - 1] ?? '')
                 && GLOB_QUALIFIER_CODE.test(text.slice(i + 1, i + 257)))
-            || (char === '$' && text[i + 1] === '{' && ZSH_EVAL_FLAG.test(text.slice(i + 2, i + 40)))) {
+            || (char === '$' && text[i + 1] === '{' && (ZSH_EVAL_FLAG.test(text.slice(i + 2, i + 40))
+                || BASH_PROMPT_FORM.test(text.slice(i + 2, i + 258))))) {
             spans.push({ start: i, end: text.length, inner: null, kind: 'command' });
             break;
         }

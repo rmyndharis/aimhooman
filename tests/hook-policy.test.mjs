@@ -498,12 +498,21 @@ test('zsh code behind =( ), a glob qualifier or the e flag is read or refused', 
                 `echo *(e+${push}+)`,
                 `x='$(${push})'; echo \${(e)x}`,
                 `echo "\${(e)x}"`,
+                // bash expands a value as it does a prompt, and runs the substitutions in it.
+                `x='$(${push})'; echo "\${x@P}"`,
+                `echo \${x@P}`,
+                `echo "\${list[@]@P}"`,
+                `set -- '$(${push})'; echo "\${@@P}"`,
+                `set -- '$(${push})'; echo \${*@P}`,
+                `set -- '$(${push})'; echo "\${1@P}"`,
+                `echo "\${!x@P}"`,
             ]) {
                 assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
             }
             for (const command of [
                 'echo ${x:-fallback}',
                 ...(profile === 'clean' ? ['echo ${(f)x}', 'echo *(.)', 'echo *(om[1])', 'echo $((2*(e+1)))', 'echo $(( (a+b)*(c+d) ))'] : []),
+                ...(profile === 'clean' ? ['echo "${x@Q}"', 'echo "${x@U}"', 'echo "${x:-@P}"'] : []),
             ]) {
                 assert.equal(await decide(command), null, `${profile}: ${command}`);
             }
