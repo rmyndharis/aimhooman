@@ -3930,7 +3930,11 @@ const AIMHOOMAN_LAUNCHERS = new Set(['bun', 'bunx', 'deno', 'node', 'nodejs', 'n
 const DIRECTORY_OPTION = /^(?:--cwd|--dir|--directory|--prefix|-C)$/;
 
 function namesAimhooman(word) {
-    return /^aimhooman(?:@\S*)?(?:\.[cm]?js)?$/i.test(String(word ?? '').replace(/\\/g, '/').split('/').at(-1));
+    const text = String(word ?? '');
+    // A substitution that prints where the program is stands for it: $(which aimhooman).
+    const printed = /^(?:\$\(([^]*)\)|`([^`]*)`)$/.exec(text);
+    if (printed) return shellWords(printed[1] ?? printed[2]).some(namesAimhooman);
+    return /^aimhooman(?:@\S*)?(?:\.[cm]?js)?$/i.test(text.replace(/\\/g, '/').split('/').at(-1));
 }
 
 // With adjacent, the subcommand is the word right after the name: the words of a
@@ -4811,6 +4815,13 @@ function expandedWordRuns(rawTokens, assigned, cwd, reads) {
         const admin = aimhoomanInvocation(['aimhooman', ...args]);
         if (admin) notes.push({ verb: 'aimhooman', ...admin });
     }
+    // The word can be what launches the aimhooman among its arguments: $(which node) $(which aimhooman)
+    // uninstall. One whose value is in force here is read below as that value: X=echo.
+    const launched = writtenOut.has(/^\$\{?([A-Za-z_]\w*)\}?$/.exec(word)?.[1]) ? -1 : args.findIndex(namesAimhooman);
+    if (launched >= 0 && !DIRECTORY_OPTION.test(args[launched - 1] ?? '')) {
+        const admin = aimhoomanInvocation(args.slice(launched), { adjacent: true });
+        if (admin) notes.push({ verb: 'aimhooman', ...admin });
+    }
     if (/\$(?:[@*0-9]|\{[#!]?[@*0-9])/.test(word)) return anyProgram();
     // Inside ${...}, a ? or a comma belongs to the expansion: ${PYTHON:?}.
     const plain = word.replace(/\$\{[^{}]*\}/g, '$');
@@ -5006,7 +5017,8 @@ function namesSetIn(line) {
     // The first word of a line a shell is handed stands behind its quote: sh -c 'G=.git; ...'.
     for (const [, name, raw] of line.matchAll(/(?:^|[\s;&|(){}'"])([A-Za-z_][A-Za-z0-9_]*)\+?=((?:\$\([^()`\n]{0,200}\)|`[^`\n]{0,200}`|[^\s;&|()<>])*)/g)) {
         const value = raw.replace(/^(["'])([^"'$`\\*?[\]{}]*)\1$/, '$2');
-        // A path that expands before its last name still shows the program: "$D/bin/aimhooman".
+        // A path that expands before its last name still shows the program: "$D/bin/aimhooman",
+        // and so does "$(which aimhooman)".
         const shown = /^[^"'$`\\*?[\]{}]*$/.test(value) ? value : (namesAimhooman(value.replace(/["']/g, '')) ? 'aimhooman' : null);
         names.set(name, shown !== null && (!names.has(name) || names.get(name) === shown) ? shown : null);
     }

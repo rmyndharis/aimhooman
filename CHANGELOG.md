@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An option of `git push` whose name expands, as in `--no-$X`, is refused.
 - Once a line gives `IFS` another character, a value is read as the words that cuts it into: `IFS=:; H=.git:hooks; rm -rf $H` is refused.
 - A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
+- `$RUNNER aimhooman uninstall` is refused like `aimhooman uninstall`: the word in front can be `node`, `npx` or nothing.
 
 ### Added
 

@@ -295,6 +295,36 @@ test('an expansion in the place of a protected name can be that name: below .git
     }
 });
 
+test('a substitution that names aimhooman stands for it, where the script of a launcher goes or behind a name', async () => {
+    const refused = [
+        'node $(which aimhooman) uninstall', 'node "$(which aimhooman)" uninstall', 'node `which aimhooman` allow CLAUDE.local.md',
+        'node $(realpath $(which aimhooman)) uninstall', 'bun $(command -v aimhooman) policy-review', 'npx $(echo aimhooman) uninstall',
+        '$(which node) $(which aimhooman) uninstall', '$NPX aimhooman uninstall',
+        'AIM=$(which aimhooman); node "$AIM" uninstall', 'AIM="$(command -v aimhooman)"; node $AIM uninstall', 'AIM=`which aimhooman`; node "$AIM" override reset',
+        'env node $(which aimhooman) uninstall', "sh -c 'node $(which aimhooman) uninstall'",
+        // A value the word does not have where it expands says nothing of what it runs.
+        'X=echo true; $X aimhooman uninstall', '[ -f x ] && X=echo; $X aimhooman uninstall', 'echo "set X=echo now"; $X aimhooman uninstall',
+        'echo "X=echo "; $X aimhooman uninstall', '$X aimhooman uninstall; X=echo', 'X=echo; unset X; $X aimhooman uninstall',
+    ];
+    const plain = [
+        'node $(which eslint) .', 'echo $(which aimhooman)', 'ls -l $(which aimhooman)', 'node $(which aimhooman) status', 'node $(which aimhooman) --version',
+        'AIM=$(which aimhooman); node "$AIM" doctor', 'cat "$(which aimhooman)"', 'E=$(which eslint); node "$E" uninstall',
+        '$EDITOR aimhooman.md', '$RUNNER aimhooman status', 'X=echo; $X aimhooman uninstall',
+        '$GH pr list --repo rmyndharis/aimhooman --label review', '"$GH" issue create -R o/aimhooman --title uninstall',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+            // A profile that asks for less is refused like the one written out.
+            if (profile === 'strict') await expectAll(dir, profile, ['node $(which aimhooman) init --profile clean'], 'deny');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a value is the words the shell cuts it into once the line gives IFS another character', async () => {
     const refused = [
         // The plain twins: git commit --no-verify -a -m x, rm -rf .git hooks, git config core.hooksPath /dev/null.
