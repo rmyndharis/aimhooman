@@ -29,6 +29,10 @@ Attribution lives in the message, so without `aimhooman-message` and the
 `commit-msg` hook type a `Co-authored-by:` line for an AI tool goes through. The
 check does not edit the message: it refuses the commit and names the line.
 
+`aimhooman-message` ships in the releases after 0.7.3. With `rev` at 0.7.3 or
+older, leave that entry out: pre-commit refuses a hook id the pinned revision
+does not have.
+
 Any non-zero exit fails a hook: 10 for a policy violation, 11 for a
 review-required finding on a non-clean profile, 20 for a usage or configuration
 error, 30 for a Git or I/O error, 31 when a scan budget leaves the scan
