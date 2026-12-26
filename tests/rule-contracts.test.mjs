@@ -368,6 +368,24 @@ test('message attribution repair is exact and compliance preserves disclosures',
         'Generated-by: Gemini 3 Pro',
         'Co-Authored-By: Crush <crush@charm.land>',
         'Co-authored-by: Qwen-Coder <qwen-coder@alibabacloud.com>',
+        'Claude-Session: 01JABCDEF0123456789XYZ',
+        'Amp-Thread-ID: T-0199f2c4',
+        'Generated-by: gpt-4o',
+        'Generated-by: gpt-oss-120b',
+        'Generated-by: codex-rs',
+        'Assisted-by: copilot-swe-agent',
+        'Assisted-by: claude-sonnet',
+        // In a list, quoted or emphasised, as the line of any other tool is.
+        '- Generated with Crush',
+        '> 💘 Generated with Crush',
+        '**Generated with Crush**',
+        'Generated with Crush.',
+        // Git reads a trailer without a name, or without a blank behind the colon.
+        'Co-authored-by:<aider@aider.chat>',
+        'Co-authored-by:<noreply@anthropic.com>',
+        'Co-authored-by:<noreply@openai.com>',
+        'Co-authored-by:<cursoragent@cursor.com>',
+        'Assisted-by:<amp@ampcode.com>',
     ];
     for (const line of exactLines) {
         // The installed commit-msg hook skips Node for a message without an anchor.
@@ -394,13 +412,22 @@ test('message attribution repair is exact and compliance preserves disclosures',
         'Assisted-by: Copilot Team <copilot-team@example.com>',
         'Made-with: Blender',
         'Generated with crushed test data.',
+        'Generated with crush depth tables',
+        '- Generated with crushed ice',
         'Co-authored-by: Crush Team <team@crush.example.com>',
         'Drop the Amp-Thread-ID: line from the parser fixture.',
+        // A subject that starts with the name of such a trailer: the trailer holds one id or one link.
+        'claude-session: persist the token',
+        'amp-thread-id: parse the id',
+        'claude-session: refactor',
     ];
     for (const line of nearMisses) {
         assert.equal(clean.checkMessage(line).length, 0, line);
         assert.deepEqual(clean.fixMessage(line), { cleaned: line, removed: [] }, line);
     }
+    // The subject stays the subject.
+    const subject = 'claude-session: persist the token\n\nThe body explains why.\n';
+    assert.equal(clean.fixMessage(subject).cleaned, subject);
 });
 
 test('attribution rules block the footer Claude Code emits today', () => {

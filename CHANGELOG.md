@@ -84,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A directory named `aimhooman` given to `--prefix` or `-C` is not taken for the program: `npm --prefix ../aimhooman uninstall left-pad` is allowed.
 - A commit after a `cd` into a directory the same line creates is refused with a reason that says to make the directory first.
 - `aimhooman allow <path>` and `deny <path>` refuse an absolute path and one with `..`; such an override matched nothing and was reported as recorded.
-- `attribution.generated-with` covers "Generated with Crush".
+- `attribution.generated-with` covers "Generated with Crush", also as a list item, a quote or in emphasis.
+- The co-author and trailer rules match a line with no name before the address, as in `Co-authored-by:<noreply@anthropic.com>`.
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
 - On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` and a commit through it are allowed, and a push through it is refused as before.
