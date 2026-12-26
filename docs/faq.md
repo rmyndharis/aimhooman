@@ -111,7 +111,9 @@ outside is out of its sight: a command or a path it reads from a file or is hand
 argument, a program that starts Git itself. So is a command line in the words of a program
 the guard does not know to run one: `su -c`, `watch`, `find -exec`, `tmux`, `nix-shell --run`
 and `osascript -e 'do shell script "..."'` are read, `gdb -ex 'shell ...'` is not. CI is the
-backstop for those.
+backstop for those. What another program or a `trap` runs is read for one thing, whether it
+skips or removes the hooks or loosens the policy: `trap 'git push --no-verify' EXIT` is refused,
+and `find . -exec sh -c 'cat "$1" | node -e "..."' _ {} \;` is not.
 
 `strict` refuses a ref update it cannot read to its end, a redirect included, and any line
 with a subshell, group, loop, background job or `<` in it. It lets a substitution through
