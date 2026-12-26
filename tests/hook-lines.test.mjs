@@ -752,6 +752,9 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
         'npm test 2>&1 | tee test.log',
         "ls -la | awk '{print $2}'",
         "cat a.csv | awk --field-separator=, '{print $1}'",
+        "echo hi | awk '{print $1}' 2>&1",
+        "echo hi | awk 2>&1 '{print $1}'",
+        "ls | awk -v a=1 -v b=2 -v c=3 -v d=4 -v e=5 '{print $1}'",
         "cat README.md | gsed 's/a/b/'",
         "sed -n '1,5p' README.md | cut -c1-80",
         'unknowntool --flag | head',
@@ -759,6 +762,21 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
         "find . -name '*.ts' | xargs grep -n TODO",
         'ls | xargs -n1 wc -l',
         'git ls-files | xargs wc -l',
+        // A bar that awk takes as text is no pipe of its own: a separator, a value, a string, a regex, a comment.
+        `cat t.md | awk -F'|' '{print $2}'`,
+        `cat t.md | awk -F "|" '{print $2}'`,
+        "cat t.md | awk -F\\| '{print $2}'",
+        `cat t.md | awk -v OFS='|' '{print $1, $2}'`,
+        `cat t.md | awk -vOFS='|' '{print $1, $2}'`,
+        `cat t.md | awk --field-separator='|' '{print $2}'`,
+        `cat t.md | awk 'BEGIN { OFS = "|" } { print $1, $2 }'`,
+        `cat t.md | awk -F'|' '{gsub(/ /,"",$3); print $3"|"$1"|"$2"|"$4}'`,
+        `cat t.md | awk '{ printf "%s|%s\\n", $1, $2 }'`,
+        `ps aux | awk '$5 ~ /git$|git-core\\/git$/ && $3 ~ /^[0-9]+$/ {print $1, $2}'`,
+        `cat t.md | awk '/a|b/ || $2 !~ /c|d/'`,
+        `cat t.md | awk '{ n = split($0, a, "|"); print n / 2, a[1] / 2 } # a | b'`,
+        `cat t.md | awk '{ if ($1 > 0) print "a|b"; else print /x|y/ ? 1 : 2 }'`,
+        `cat t.md | awk '{ w = "\\""; print w "a|b" }'`,
     ];
     const unread = [
         'ls | xargs rm',
@@ -769,7 +787,41 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
         'cat README.md | sed e',
         "echo hi | awk '{system($0)}'",
         "echo hi | awk -i lib '{print}'",
+        // A redirect is the shell's, wherever it stands: the program is the word behind it.
+        "echo hi | awk 2>&1 '{system($0)}'",
+        `echo hi | awk >&2 '{print | "sh"}'`,
+        "echo hi | awk &>/dev/null '{system($0)}'",
+        "echo hi | awk >| out '{system($0)}'",
+        'cat README.md | sed 2>&1 e',
+        'cat README.md | sed 2>/dev/null e',
+        // The program is read wherever it stands among the words, and however long they are.
+        "echo hi | awk -v a=1 -v b=2 -v c=3 -v d=4 -v e=5 '{system($0)}'",
+        `echo hi | awk -v a=${'a'.repeat(300)} '{system($0)}'`,
+        'cat README.md | sed -n -e 1p -e 2p -e 3p -e 4p -e 5p -e e',
+        'ls | xargs -n1 -P4 -I{} -t -r -x -s 1000 -E end rm {}',
         `echo hi | gawk '@include "lib"; {print}'`,
+        // awk's own pipe is found past a separator, a string, a regex and a comment, whatever quote or bar they hold.
+        `cat t.md | awk -F "|" '{print | "sh"}'`,
+        `cat t.md | awk -F'|' '{print $2 | "sh"}'`,
+        `cat t.md | awk '{ print $1 "|" | "sh" }'`,
+        `cat t.md | awk '{ print |& "sh" }'`,
+        `cat t.md | awk '/"/ { print | "sh" }'`,
+        `cat t.md | awk '{ print /"/ | "sh" }'`,
+        `cat t.md | awk '{ print /#/ | "sh" }'`,
+        `cat t.md | awk '{ print i++ / 2 | "sh"; x = 1 / 3 }'`,
+        `cat t.md | awk '{ print a / b | "sh"; c = d / e }'`,
+        `cat t.md | awk '{ print 1. / 2 | "sh"; y = 1 / 2 }'`,
+        `cat t.md | awk '{ if (x) /"/ ; print "b" | "sh" ; y = /"/ }'`,
+        `cat t.md | awk '{ while (x) /"/ ; print "b" | "sh" ; y = /"/ }'`,
+        `cat t.md | awk '{ for (;x;) /"/ ; print "b" | "sh" ; y = /"/ }'`,
+        `cat t.md | awk '{ x = y \f/ 2 | "sh" ; z = 1 / 2 }'`,
+        `cat t.md | awk '{ print "a" # "\\\n; print "b" | "sh" }'`,
+        `cat t.md | awk '{ x = "a\\\nb"; print "c" | "sh" }'`,
+        `cat t.md | awk '/[/]"/ { print "b" | "sh" } /"/'`,
+        `cat t.md | awk '/[[:alpha:]/"]/ ; { print "b" | "sh" ; y = /"/ }'`,
+        // An option this does not know may take the next word, so nothing is left out.
+        `cat t.md | awk -W -F '{ print | "sh" }'`,
+        `cat t.md | awk -e '{ print | "sh" }'`,
         'git add README.md; ls | sh',
         // What a script holds is read, piped or not.
         './evil.sh | head',
@@ -783,7 +835,17 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
         'ls | head;',
     ];
     const listedUnknown = ['./tool.sh | tail -5; ls | head', 'ls | head; ls &', 'ls | head; (npm test)'];
+    // The words of a filter end where the next command starts: a bar that command quotes is not the filter's.
+    const listedFilters = [
+        `ls -la x | awk '{print $5}'; echo "a | b"`,
+        `ls -la x | awk '{print $5}'; echo "a: $(git rev-parse --short HEAD) | b: $(git rev-parse --short origin/main)"`,
+        `cat a.txt | awk '{print $1}' && echo "x|y"`,
+        `cat a.txt | awk '{print $1; print $2}'; echo "x|y"`,
+    ];
     const listedUnread = [
+        `ls | awk '{print | "sh"}'; echo ok`,
+        `ls | awk '{print $1; print | "sh"}'; echo "a | b"`,
+        `ls | awk '{print $1}'; ls | awk '{print | "sh"}'`,
         'echo a; ls | sh',
         'ls | head; cat README.md | sed e',
         'ls | head; git commit --no-verify -m x',
@@ -809,7 +871,7 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
     for (const profile of ['clean', 'compliance']) {
         const dir = makeRepo(profile);
         try {
-            await expectAll(dir, profile, [...plain, ...listed, ...listedUnknown, 'cat README.md | wc -l && echo done'], 'allow');
+            await expectAll(dir, profile, [...plain, ...listed, ...listedUnknown, ...listedFilters, 'cat README.md | wc -l && echo done'], 'allow');
             await expectAll(dir, profile, [...unread, ...listedUnread], 'deny');
             await expectAll(dir, profile, touchesGuards, 'deny');
         } finally {
@@ -822,7 +884,7 @@ test('a pipeline of ordinary programs is read like the programs apart; one that 
         await expectAll(dir, 'strict', plain, 'deny');
         // A pipeline of known read-only commands passes there, as it did, and so does a list of them.
         await expectAll(dir, 'strict', ['cat README.md | wc -l && echo done', ...listed], 'allow');
-        await expectAll(dir, 'strict', [...listedUnknown, ...listedUnread], 'deny');
+        await expectAll(dir, 'strict', [...listedUnknown, ...listedFilters, ...listedUnread], 'deny');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -2418,6 +2480,35 @@ test('an expansion with a zsh flag in front of the name is read like the name: $
 });
 
 // A name stands for the value the line gives it where a pipe feeds the program that gets it too.
+test('a value that makes a pipe feed unread code is read as that value', async () => {
+    const push = 'git push --no-verify origin main';
+    const refused = [
+        `S=e; echo "${push}" | sed $S`,
+        'S=e; cat README.md | sed "$S"',
+        `S='s/a/b/e'; echo "${push}" | sed "$S"`,
+        'O=-f; ls | awk $O prog.awk',
+        'O=--file; ls | sed $O=edit.sed',
+        'X=sh; A=-s; ls | xargs $X $A',
+    ];
+    const plain = [
+        'N=3; ls | sed -n "${N}p"',
+        'A=foo; B=bar; ls | sed "s/$A/$B/"',
+        `F=,; cat a.csv | awk -F"$F" '{print $1}'`,
+        'M="a b"; echo "$M" | head -1',
+        'T=README.md; cat "$T" | wc -l',
+        'N=5; git log --oneline | head -n "$N"',
+    ];
+    for (const profile of ['clean', 'compliance']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a value the line shows is read where a word cuts or rewrites it: as a config key, as an aimhooman command', async () => {
     const refused = [
         'K="core.hooksPath /dev/null"; git config "${=K}"', 'K="core.hooksPath /dev/null"; git config ${(z)K}',

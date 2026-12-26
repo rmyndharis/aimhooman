@@ -948,6 +948,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
     };
     loose.sink = loose.opaque && feedsCode(false);
     loose.code = loose.sink && feedsCode(true);
+    // What the shape of the line alone says, before any word of it is read.
+    const pipesIntoCode = loose.code;
     // Uncertain, and opaque to the checks that ask for any command at all, but
     // not a place for code to hide: a loop, a group or an env flag whose
     // commands are read like the rest.
@@ -1959,6 +1961,9 @@ function parseGitLine(command, initialCwd, posix, environment) {
             const ran = parseGitNested(written, initialCwd, posix, environment);
             writtenInSecond = second.names;
             writtenOut = known;
+            // A value holds no operator, so this text has the pipes of the line and no other: one
+            // that feeds code nothing read there feeds it here. S=e; ls | sed $S is ls | sed e.
+            if (ran.pipesIntoCode) markUncertain();
             // Git that skips its hooks here is the Git read above, where both readings find the
             // same commands. Where they find it in the same place too, it takes that one's place
             // and is judged like the option written out. Elsewhere the one above is marked, and
@@ -2070,6 +2075,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // would not parse. A redirect, a pipe into a text filter, a group, a loop
         // and a substitution that was read are not.
         hiddenCode: loose.sink,
+        pipesIntoCode,
         // Opaque only in its shape: programs piped into text filters, a group, a loop, a
         // background job or a substitution, each of whose commands was read. That lends
         // them nothing they lack alone, so it is not a reason to refuse a line that holds no
@@ -6379,13 +6385,18 @@ function hasUncertainShellSyntax(command, {
         // The program a pipe feeds, cut at the next shell metacharacter (| head; ls
         // feeds head) and read from a short window, which a longer name is not.
         if (payload && char === '|') {
-            const [first = '', ...after] = shellWords(command.slice(i + 1, i + 257), 10).map(String);
-            const sink = shellExecutable(first.split(/[;&|)]/)[0]);
-            // The sink's own words end where the next command starts.
-            const own = after.findIndex((word) => /^(?:\|\|?|&&?|;)$/.test(word));
+            // The sink's own words end where the next command starts: what that one quotes is not
+            // theirs. A redirect among them is the shell's, so its & or | ends nothing and the
+            // program never gets it.
+            let own = i + 1;
+            const ends = (at) => command[at] === ';' || command[at] === '\n'
+                || (command[at] === '|' && !isNoclobber(command, at, marks))
+                || (command[at] === '&' && !/[<>]/.test(command[at - 1] ?? '') && command[at + 1] !== '>');
+            while (own < command.length && (marks[own] || !ends(own))) own += 1;
+            const [first = '', ...after] = shellWords(withoutRedirections(command.slice(i + 1, own))).map(String);
+            const sink = shellExecutable(first.split(')')[0]);
             if (safePipes.has(sink)
-                || (programFilters && (PIPE_INTO_READ_LOOP.has(sink)
-                    || textFilterIsData(sink, own < 0 ? after : after.slice(0, own))))) continue;
+                || (programFilters && (PIPE_INTO_READ_LOOP.has(sink) || textFilterIsData(sink, after)))) continue;
         }
         if (char === '`' || char === '(' || char === ')' || char === '<' || char === '>') return true;
         if (char === '|' || char === '&') return true;
@@ -6437,12 +6448,90 @@ function textFilterIsData(program, words) {
                 ? name.length > 2 && ['--file', '--include', '--load', '--exec'].some((option) => option.startsWith(name))
                 : /^-[^Fv]*[filE]/.test(word);
         };
-        return !words.some(takesCode)
-            && !/\b(?:system|getline|popen|ENVIRON)\b|(?:^|[^|])\|(?!\|)|@(?:include|load)\b/.test(text);
+        if (words.some(takesCode) || /\b(?:system|getline|popen|ENVIRON)\b|@(?:include|load)\b/.test(text)) return false;
+        // -F and -v give awk a separator or a value, which is text. Behind any other option the
+        // program is not known by its place, and a bar in any word counts.
+        let at = 0;
+        while (/^(?:-[Fv]|--field-separator|--assign)$/.test(words[at]) || /^(?:-[Fv].|--(?:field-separator|assign)=)/.test(words[at])) {
+            at += /^(?:-[Fv]|--field-separator|--assign)$/.test(words[at]) ? 2 : 1;
+        }
+        if (words[at] === '--') at += 1;
+        const code = words[at];
+        return code === undefined || code.startsWith('-') ? !/(?:^|[^|])\|(?!\|)/.test(text) : !awkPipes(code);
     }
     if (program === 'sed' || program === 'gsed') {
         const inspected = inspectSedInvocation(['sed', ...words]);
         return !inspected.sawFile && !inspected.sawInPlace && !inspected.sawExec && inspected.targets.length === 0;
+    }
+    return false;
+}
+
+// The words behind which awk expects a value, so that a / there opens a regex.
+const AWK_VALUE_FOLLOWS = new Set(['case', 'do', 'else', 'exit', 'print', 'printf', 'return']);
+
+// Whether an awk program holds a pipe of its own: a | that is no ||, outside a string, a regex
+// and a comment. A / opens a regex where awk expects a value and divides behind one: a name, a
+// number, a string, a regex, a ) or ] that closes one, ++ and --. The ) of an if, while or for
+// closes none. Text that awks read differently, or that ends inside a string or a regex,
+// counts as holding one.
+function awkPipes(program) {
+    // The token read last: a word, a character, or '""', '//' and '()' for a string, a regex and
+    // the ) that ends a condition, which no word or character is.
+    let last = '';
+    let lastEnd = -1;
+    const conditions = [];
+    for (let at = 0; at < program.length; at += 1) {
+        const char = program[at];
+        // A blank of any awk: one that takes a form feed for a character does not run the program.
+        if (/[ \t\r\v\f]/.test(char)) continue;
+        if (char === '\\' && program[at + 1] === '\n') {
+            at += 1;
+            continue;
+        }
+        if (char === '#') {
+            // A comment runs to the end of its line, a backslash there or not.
+            at = program.indexOf('\n', at);
+            if (at < 0) return false;
+            last = '\n';
+            continue;
+        }
+        if (char === '"') {
+            let end = at + 1;
+            while (end < program.length && program[end] !== '"' && program[end] !== '\n') end += program[end] === '\\' ? 2 : 1;
+            if (program[end] !== '"') return true;
+            at = end;
+            last = '""';
+            continue;
+        }
+        const value = last === '""' || last === '//' || last === ')' || last === ']' || last === '++' || last === '--' || last === '.'
+            || (/^\w+$/.test(last) && !AWK_VALUE_FOLLOWS.has(last));
+        if (char === '/' && !value) {
+            // To the next / of the line. One inside a bracket expression ends the regex for some awks and not for others.
+            let end = at + 1;
+            let bracket = -1;
+            for (; end < program.length && program[end] !== '/' && program[end] !== '\n'; end += 1) {
+                if (program[end] === '\\') end += 1;
+                else if (program[end] === '[' && bracket < 0) bracket = end + (program[end + 1] === '^' ? 1 : 0);
+                else if (program[end] === ']' && end > bracket + 1 && !/[:.=]/.test(program[end - 1])) bracket = -1;
+            }
+            if (program[end] !== '/' || bracket >= 0) return true;
+            at = end;
+            last = '//';
+            continue;
+        }
+        if (char === '|') {
+            if (program[at + 1] !== '|') return true;
+            at += 1;
+            last = '||';
+            continue;
+        }
+        if (char === '(') conditions.push(last === 'if' || last === 'while' || last === 'for');
+        const joins = lastEnd === at - 1;
+        if (char === ')') last = conditions.pop() ? '()' : ')';
+        else if (/\w/.test(char) && joins && /^\w+$/.test(last)) last += char;
+        else if ((char === '+' || char === '-') && joins && last === char) last += char;
+        else last = char;
+        lastEnd = at;
     }
     return false;
 }

@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
 - `${x@P}`, which bash expands like a prompt and so runs the substitutions the value holds, is refused like zsh's `${(e)x}`.
+- A pipe into `awk`, `sed` or `xargs` is judged by all the words of that program, without its redirects: `cat notes.txt | sed 2>&1 e` is refused, and so is `echo hi | awk -v a=1 -v b=2 -v c=3 -v d=4 -v e=5 '{system($0)}'`, whose program stands behind ten other words.
+- A plain value that makes a pipe feed code is read as that value: `S=e; cat notes.txt | sed "$S"` is refused.
+- awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
 
 ### Added
 
@@ -98,6 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `aimhooman allow <path>` and `deny <path>` refuse an absolute path and one with `..`; such an override matched nothing and was reported as recorded.
 - `attribution.generated-with` covers "Generated with Crush", also as a list item, a quote or in emphasis.
 - The co-author and trailer rules match a line with no name before the address, as in `Co-authored-by:<noreply@anthropic.com>`.
+- On `clean` and `compliance`, the words of a filter end where the next command starts: `ls | awk '{print $5}'; echo "a | b"` is allowed.
+- A bar that awk takes as text is no pipe of its own, as a separator, in a string or in a regex: `cat t.md | awk -F'|' '{print $2}'` is allowed on `clean` and `compliance`, and `awk '/a|b/' .git/config` is a read on every profile.
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
 - On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` and a commit through it are allowed, and a push through it is refused as before.

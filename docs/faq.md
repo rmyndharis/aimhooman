@@ -92,7 +92,10 @@ those files is allowed. A script the line runs is read the same way, by its name
 (`bash release.sh`, `make deploy`, `npm run release`) or when the line writes it first with
 `echo`, `printf` or a heredoc. The guard runs nothing. A name stands for the value the line
 or the script gives it, so `G=.git; H=hooks; rm -rf $G/$H` is read as the path it makes and
-`CMD="git push --no-verify"; $CMD` as that push. A script that builds its command in pieces
+`CMD="git push --no-verify"; $CMD` as that push. That holds for a plain value: with a quote, a
+`$`, a backslash, a glob character or a brace in it, a value is one the guard does not know, so
+the code of another language kept in a name (`P='{system($0)}'; awk "$P"`) is not read as the
+same code on the line is. A script that builds its command in pieces
 (`CMD="$CMD --no-verify"`) is refused when it spells the option, `core.hooksPath` or an
 `aimhooman` subcommand that loosens the policy anywhere in its text. What a script takes from
 outside is out of its sight: a command or a path it reads from a file or is handed as an
