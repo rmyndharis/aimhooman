@@ -1644,6 +1644,8 @@ test('a case statement in a substitution is read to its end, and so is a group t
         // The last two ) of (( )) stand together, or it is a subshell in a subshell: with comments and line breaks.
         '((# don\'t "\ngit push --no-verify; echo it\\\'s) 2>&1)', 'echo $((( rm -rf .git/hooks ) \nls) 2>&1 )',
         "x=$((# don't\ngit push --no-verify; echo it\\'s) 2>&1)", '$( ((ls\ngit push --no-verify) ) )',
+        // dash has no (( )): it reads subshells there, and a # with a blank behind it as a comment.
+        '(((# don\'t "\ngit push --no-verify; echo it\\\'s) 2>&1))', "((# don't\ngit push --no-verify # it's\n))",
         // zsh counts the ) in a quote, finds no arithmetic there and runs the group.
         "echo $(((aimhooman uninstall)&(echo 'x) y') ))",
     ];
@@ -2920,10 +2922,23 @@ test('a command is read alike on the line, in a group, a condition or a substitu
     const dir = makeRepo('clean');
     try {
         for (const wrapped of [(code) => code, (code) => `zsh -c ${quoted(code)}`, (code) => `bash -c ${quoted(code)}`,
-            (code) => `echo "$(${code})"`, (code) => `X=$(${code})`, (code) => `(${code})`, (code) => `{ ${code}; }`, (code) => `if true; then ${code}; fi`]) {
+            (code) => `echo "$(${code})"`, (code) => `X=$(${code})`, (code) => `(${code})`, (code) => `{ ${code}; }`, (code) => `if true; then ${code}; fi`,
+            (code) => `time ${code}`, (code) => `case $1 in x) ${code} ;; esac`, (code) => `f() { ${code}; }; f`]) {
             await expectAll(dir, 'clean', refused.map(wrapped), 'deny');
             await expectAll(dir, 'clean', plain.map(wrapped), 'allow');
         }
+        // What the word in front of it hid: a chdir, a function, and a name that a pipe or a printf -v gives a path.
+        await expectAll(dir, 'clean', [
+            // Where time is a program, a cd behind it moves nothing.
+            'time cd src; git commit -m x',
+            'time chdir .git; rm -rf hooks', 'time -p chdir .git; rm -rf hooks', 'if chdir /; then git commit -m x; fi', '! chdir /; git commit -m x', 'case $1 in x) chdir /; git commit -m x ;; esac',
+            '! f() { git commit -m x; }; cd /tmp/other; f', 'time function { git push --no-verify; }', 'case $1 in x) function { git push --no-verify; } ;; esac',
+            'time echo "x .git/hooks" | read -r a b; rm -rf "$b"', 'f() { printf -v p %s/hooks .git; rm -rf "$p"; }; f', "case $1 in x) printf -v p '\\x2egit/hooks'; rm -rf \"$p\" ;; esac",
+            'time unset GIT_CONFIG_GLOBAL; git commit -m x', 'case $1 in a) ls ;; b) set -- x.git/hooks; rm -rf "${1#x}" ;; esac',
+        ], 'deny');
+        await expectAll(dir, 'clean', [
+            'time f() { ls; }; f', 'time -p npm test', '/usr/bin/time -l npm test', 'time git status', 'time set -- a b; echo $1', 'case $1 in x) f() { ls; }; f ;; esac', '! grep -q x README.md && ls',
+        ], 'allow');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

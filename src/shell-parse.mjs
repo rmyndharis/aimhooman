@@ -236,10 +236,10 @@ const SOURCED_COMMAND = /(?:^|[\n;&|(])[^\S\n]*(?:eval|source|\.)\s/;
 // word before {, as in echo {} > f.json, is an ordinary command.
 // A function's name in front of its body, after what opens a group: f() { ls; }, my-f () (ls),
 // (function f { ls; }). In zsh the name can be left out, and the function runs at once.
-const FUNCTION_NAME = /((?:[\s({]|(?:!|do|else|then)(?=\s))*)(?:function(?=[\s({])(?:\s+[^\s(){};&|<>"'$`=]+)*(?:\s*\(\s*\))?|[^\s(){};&|<>"'$`=]+\s*\(\s*\))\s*/gy;
+const FUNCTION_NAME = /((?:[\s({]|(?:!|do|else|then|time)(?=\s)|(?:case\s+[^\s()]+\s+(?:in|\{)\s+)?[^\s(){};&|<>"'$`=]+\)(?=\s))*)(?:function(?=[\s({])(?:\s+[^\s(){};&|<>"'$`=]+)*(?:\s*\(\s*\))?|[^\s(){};&|<>"'$`=]+\s*\(\s*\))\s*/gy;
 // NAME=value words where a word begins, and the command word after them on the line, if any.
 const ASSIGNMENTS_BEFORE = /(?<![^\s;&|(){}])((?:[A-Za-z_]\w*=[^\s;&|()`]*[^\S\n]*)+)([^\s;&|()`]+)?/g;
-const SHELL_FUNCTION = /(?:^|[;&\n({]|(?<![\w-])(?:then|do|else)\s)[^\S\n]*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{/;
+const SHELL_FUNCTION = /(?:^|[;&\n(){!]|(?<![\w-])(?:then|do|else|time)\s)[^\S\n]*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{/;
 
 // A payload the parser cannot read in full: substitution, a subshell, brace
 // group or function, control flow, an input redirect, a background job, a
@@ -410,11 +410,15 @@ export function stripShellComments(text) {
         // ${x:- #}, ${(#)x} and an arithmetic body such as $((##A)) hold a # that is
         // not a comment (zsh reads ##A as a character code).
         let end = null;
-        if (budget > 0) {
-            end = char === '(' && text[i + 1] === '(' && (i === 0 || /[\s;&|(){]/.test(text[i - 1]))
-                ? closingArithmetic(text, i + 2)
-                : contextEnd(text, i);
-        }
+        if (budget > 0 && char === '(' && text[i + 1] === '(' && (i === 0 || /[\s;&|(){]/.test(text[i - 1]))) {
+            end = closingArithmetic(text, i + 2);
+            // No arithmetic has a blank behind such a #. A shell without (( )), as dash is, reads two
+            // subshells there and a comment in them.
+            if (end >= 0 && /(?:^|[\s(])#\s/.test(text.slice(i + 2, end))) {
+                budget -= end - i;
+                end = null;
+            }
+        } else if (budget > 0) end = contextEnd(text, i);
         if (end !== null && end >= 0) {
             out += text.slice(i, end + 1);
             i = end;
@@ -498,7 +502,7 @@ export function normalizeShellLine(command) {
 
 // chdir where a command starts. It is cd in zsh and in cmd, and no command in bash, so what
 // follows may run in either place: cd -L is read as going there without being sure of it.
-const CHDIR = /((?:^|[;&|({\n]|\b(?:then|do|else)[^\S\n])[^\S\n]*)chdir(?=[\s;&|)]|$)/gi;
+const CHDIR = /((?:^|[;&|(){!\n]|\b(?:do|elif|else|if|then|time(?:[^\S\n]+-p)?|until|while)[^\S\n])[^\S\n]*)chdir(?=[\s;&|)]|$)/gi;
 
 // That line with $((1 + 2)) as the number it is, and no operator where the shell reads none. In
 // cmd a command follows the do of a for with nothing between them.
@@ -573,7 +577,8 @@ function* gitPathFlow(text) {
     let place = [];
     for (const unit of shellUnits(text)) {
         const words = shellWords(unit.text);
-        const at = words.findIndex((word) => !SHELL_CONTROL_PREFIXES.has(word) && !/^[({]+$/.test(word) && !isAssignment(word));
+        const from = openersBefore(words);
+        const at = words.findIndex((word, index) => index >= from && !/^[({]+$/.test(word) && !isAssignment(word));
         const program = shellExecutable(words[at] ?? '');
         const args = at < 0 ? [] : words.slice(at + 1);
         const named = args.filter(gitTail);
@@ -2229,13 +2234,27 @@ export function unwrapShellControl(input) {
         } else if (tokens.length > 1 && /^\(?[^()]*\)$/.test(tokens[0])) {
             // A case pattern such as a), *) or x|y) ahead of its command.
             count = 1;
-        } else if (tokens[0] === 'time' && opensCompound(tokens[tokens[1] === '-p' ? 2 : 1])) {
-            count = tokens[1] === '-p' ? 2 : 1;
+        } else if (tokens[0] === 'time') {
+            // No program is named time where a compound command, an assignment or a builtin that
+            // changes the shell follows: time set -- a b sets $1 here. The last two are no nesting.
+            const at = tokens[1] === '-p' ? 2 : 1;
+            if (isAssignment(tokens[at]) || CHANGES_THE_SHELL.has(tokens[at])) {
+                tokens.splice(0, at);
+                continue;
+            }
+            if (!opensCompound(tokens[at])) break;
+            count = at;
         } else break;
         keywords.push(tokens.splice(0, count)[0]);
     }
     return { tokens, keywords };
 }
+
+// A cd is left out: where time is a program, as in some sh, the line stays where it is.
+const CHANGES_THE_SHELL = new Set([
+    ...CURRENT_SHELL_MUTATORS, 'declare', 'export', 'local', 'mapfile', 'printf', 'read', 'readarray', 'readonly',
+    'set', 'shift', 'trap', 'typeset', 'unset',
+]);
 
 // The guard's own notes among the commands of a line: a script it is to read, an
 // aimhooman command, a write into its state. They are not Git, and a line that
@@ -5697,11 +5716,28 @@ function expandedWordRuns(rawTokens, assigned, cwd, reads) {
     )));
 }
 
-// The words of a command behind what opens a group or a condition in front of it: (set -- a,
-// { set -- a, then set -- a.
-function behindOpeners(words) {
+// How many words stand in front of the command of a unit: (set -- a, { set -- a, then set -- a,
+// time set -- a, f() { set -- a, case $1 in x) set -- a.
+function openersBefore(words) {
+    const opener = (at) => {
+        const word = words[at].replace(/^\(+(?=[^()])/, '');
+        if (word === 'time') return words[at + 1] === '-p' ? 2 : 1;
+        if (word === 'function' || words[at + 1] === '()') return 2;
+        if (word === 'case') return words[at + 2] === 'in' || words[at + 2] === '{' ? 3 : 0;
+        // A bracket, f() and the pattern of a branch: x).
+        return SHELL_CONTROL_PREFIXES.has(word) || /^(?:[({]|[^()]*\(\)|[^(]+\))$/.test(word) ? 1 : 0;
+    };
     let at = 0;
-    while (at < words.length - 1 && (words[at] === '{' || words[at] === '(' || SHELL_CONTROL_PREFIXES.has(words[at]))) at += 1;
+    while (at < words.length - 1) {
+        const step = opener(at);
+        if (!step) break;
+        at = Math.min(at + step, words.length - 1);
+    }
+    return at;
+}
+
+function behindOpeners(words) {
+    const at = openersBefore(words);
     const rest = at ? words.slice(at) : words;
     return rest[0]?.[0] === '(' && rest[0].length > 1 ? [rest[0].replace(/^\(+(?=.)/, ''), ...rest.slice(1)] : rest;
 }

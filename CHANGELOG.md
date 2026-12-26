@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
 - A command line handed to `tmux`, to `nix-shell --run` or to `osascript` is read as the commands it runs: `tmux send-keys 'git push --no-verify origin main' Enter` and `osascript -e 'do shell script "rm -rf .git/hooks"'` are refused.
 - What a line sets is read alike in a group, an `if`, a substitution and code given to another shell: `(set -- x.git/hooks; rm -rf "${1#x}")`, `X=$(A=.gi; B=t/hooks; rm -rf $A$B)` and `zsh -c 'S=e; cat notes.txt | sed "$S"'` are refused.
+- A command behind `time`, `!`, the pattern of a `case` or the name of a function is read like one that begins the line: `time set -- x.git/hooks; rm -rf "${1#x}"` is refused.
 - A commit inside `$(...)` is judged like one on the line where it stages as it commits: `X=$(git commit -m x $(cat flags.txt))` and `X=$(npm test & git commit -am x)` are refused.
 - A subcommand inside `$(...)` that a `git config` on the line can have made an alias is refused: `X=$(git config alias.p push; git p --no-verify origin main)`.
 - Git inside `$(...)` that is told to run code nothing shows is refused: `echo "$(git submodule foreach 'eval "$X"')"`.
