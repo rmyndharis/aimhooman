@@ -31,6 +31,7 @@ import {
     shellWords,
     substitutionBodies,
     unescapeNonPosix,
+    valuesWrittenIn,
     windowsShellPayload,
     withHereStrings,
     withoutRedirections,
@@ -795,8 +796,11 @@ export function policyChangeReason(parsed, command, { posix = true, scripts = []
     };
     let here = null;
     try { here = repoAt(process.cwd()); } catch { /* a working directory that is gone */ }
+    // A name the line gives a value is read as that value too: F=.aimhooman.json and > "$F".
+    const written = posix ? valuesWrittenIn(text) : text;
     const writers = [
         { text, posix, cwd: initialCwd },
+        ...(written && written !== text ? [{ text: written, posix, cwd: initialCwd }] : []),
         ...scripts.map((script) => ({ text: normalizeShellLine(script.text), posix: true, cwd: script.cwd })),
     ];
     const states = new Map();

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { parseGit, runHook } from '../src/hook.mjs';
 import { gitReadOnlyRefCommand, hasUnquotedPipe, shellUnits, shellWords, stripShellComments, withoutRedirections } from '../src/shell-parse.mjs';
@@ -369,6 +369,193 @@ test('a substitution that names aimhooman stands for it, where the script of a l
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('the hooks are reached by another spelling: a glob for .git, a find that deletes by name, a file of words, chdir, make SHELL=', async () => {
+    const refused = [
+        // A glob that can be .git is .git. A * or ? does not match the dot it would need first.
+        'rm -rf .g?t/hooks', 'rm -rf .gi*/hooks', 'rm -rf .[g]it/hooks', 'rm -rf ./.g?t/h*', 'rm -rf .git*/hooks', 'rm -rf .*/hooks', 'rm -rf .g?t',
+        'rm -rf .??*', 'echo x >> .g?t/config', 'chmod -x .g?t/hooks/pre-commit',
+        // find goes into .git from the directory it starts in, and removes what its tests let through.
+        'find . -name pre-push -delete', 'find . -name pre-commit -exec rm {} \\;', "find . -path '*/hooks/*' -delete", "find . -type f -name 'pre-*' -delete",
+        'find . -name hooks -exec rm -rf {} +', 'find -name commit-msg -delete', 'find "$PWD" -name pre-commit -delete', 'find . -iname PRE-PUSH -delete',
+        'find . -name config -delete', 'find . -name reference-transaction -exec chmod -x {} \\;', "find . -name 'pre-*' -exec sh -c 'rm \"$1\"' _ {} \\;",
+        'N=pre-push; find . -name "$N" -delete', 'find . -name .git -prune -exec rm -rf {} +',
+        'find . -name .git -type d -prune -exec rm -rf {} +', "find . -name '.*' -exec rm -rf {} +", "find . -type f -name 'pre-*' -exec rm {} +",
+        'find . -type d -name hooks -exec rm -rf {} +', "find . -type f -path '*/hooks/*' -delete",
+        'find . \\( -type f -o -type d \\) -name hooks -exec rm -rf {} +', 'find . -type f -o -name hooks -exec rm -rf {} +',
+        "find . \\( -name x -o -name pre-push \\) -delete", "find . ! -name '*.md' -name 'pre-*' -delete", "find . -not \\( -name '*.md' -o -name x \\) -name hooks -exec rm -rf {} +",
+        "find $X -path './.git/hooks/*' -delete", "find . -path './.git?hooks?pre-push' -delete", "find . -regex '.*/hooks/.*' -delete",
+        "find . -name 'pre-*' -newer x -exec chmod -x {} +", 'find . -name pre-push -ok rm {} \\;', "find . -name 'pre-*' -print -delete",
+        // A pattern with a backslash in it, a program that prints the file it is handed, one run where the file is,
+        // and what aimhooman keeps one directory further down.
+        "find . -name 'pre\\-push' -delete", "rm -f $(find . -name 'pre\\-push')", 'rm -f $(find . -name pre-push -exec echo {} \\;)',
+        'rm -f $(find . -name pre-push -exec ls {} +)', 'find . -name pre-push -execdir rm pre-push \\;', "find . -name pre-push -execdir sh -c 'rm -f ./pre-*' \\;",
+        "find . -path '*/chained/*' -delete", "find . -mindepth 4 -name 'pre-*' -delete",
+        "find . -path '*/aimhooman/rules/*' -exec rm {} +", "find . -path '*/rules/*.json' -delete", 'find . -name "pre-$X" -delete', 'find . -path "*/$X/pre-push" -delete',
+        // A pattern behind a name is each value the line shows for the name, glob and all.
+        "P='pre-*'; find . -name \"$P\" -delete", "for p in 'pre-*' 'commit-*'; do find . -name \"$p\" -delete; done",
+        'for p in pre-push x; do find . -name $p -exec rm {} +; done', 'N=hooks; find . -path "*/$N/*" -delete', 'P=pre-; P+=push; find . -name "$P" -delete',
+        'X=pre-push_; find . -name "${X%_}" -delete', "R='.*/pre-push'; find . -regex \"$R\" -delete", 'for d in hooks aimhooman; do find . -name "$d" -exec rm -rf {} +; done',
+        'P="pre-$X"; find . -name "$P" -delete', 'P=$(echo $(echo pre-push)); find . -name "$P" -delete',
+        // A regex is read where it is text, dots and groups of alternatives, and is any name where it is more.
+        "find . -regex '.*/\\(pre-push\\|pre-commit\\)' -delete", "find -E . -regex '.*/(pre-push|commit-msg)$' -delete", "find . -regex '.*/pre-[a-z]*' -delete",
+        "find . -iregex '.*/PRE-PUSH' -delete", "find . -regex '.*/pre-push$' -delete", 'find . -regex ".*/pre-$X" -delete', "find . -regex '.*\\.git/config' -delete", "find . -regex '.*/config\\(\\.json\\)?' -delete",
+        "find . -regex '.*/aimhooman/.*' -exec rm -rf {} +", "find . -regex '.*hooks.*\\|.*\\.tmp' -delete",
+        // A pattern for one kind of file names the directory when its name is all there is to that kind.
+        "find . -name '*.git' -exec rm -rf {} +", "find . -iname '*.GIT' -prune -exec rm -rf {} +", "rm -rf $(find . -maxdepth 1 -name '*.git')",
+        // -delete works from the leaves up, so -prune cuts nothing off beside it.
+        "find . -name .git -prune -o -name 'pre-*' -delete", "find . -path ./.git -prune -o -type f -name 'commit-*' -delete",
+        // What aimhooman keeps in .git/aimhooman is reached by name as well.
+        'find . -name config.json -delete', 'find . -name aimhooman -exec rm -rf {} +', "find . -name 'overrides*' -exec sed -i s/a/b/ {} +",
+        "find . -name '*.json' -path '*aimhooman*' -delete", "find . -type f -name 'config.*' -exec sed -i 's/strict/clean/' {} +",
+        // What a find prints is the path it names, for the command that takes it.
+        'rm -f $(find . -name pre-push)', 'rm -f `find . -name pre-push`', 'F=$(find . -name pre-push); rm -f "$F"', 'for f in $(find . -name pre-push); do rm "$f"; done',
+        'find . -name pre-push | while read f; do rm "$f"; done', "while read f; do rm \"$f\"; done < <(find . -name 'pre-*')",
+        "chmod -x $(find . -type f -name 'pre-*' | head -1)", 'mv "$(find . -name hooks -type d)" /tmp/', "rm -f $(find . -path '*/hooks/pre-*')",
+        // The words a program is given from a file are no more on the line than those a pipe hands it.
+        'xargs -a flags.txt git push origin', 'xargs --arg-file flags.txt git push origin', 'xargs --arg-file=flags.txt git push origin',
+        'xargs -0a flags.txt git push origin', 'parallel -a flags.txt git push origin', 'parallel git push origin :::: flags.txt', 'xargs -a paths.txt rm -rf',
+        // chdir is cd in zsh and in cmd, and no command in bash: what follows may run in either place.
+        'chdir .git; rm -rf hooks', 'chdir .git && rm -rf hooks', 'chdir /; git commit -m x', 'chdir . && git commit -m x',
+        // make runs each line of a recipe as SHELL -c line.
+        "make SHELL='git push --no-verify origin main #' test", "make test SHELL='git push --no-verify origin main #'", "make SHELL='rm -rf .git/hooks #' test",
+        "make SHELL='aimhooman uninstall #' test",
+        // The policy file written through a name is the file.
+        `F=.aimhooman.json; echo '{}' > "$F"; git add -A`, `F=.aimhooman.json; echo '{}' > "$F"; git add -A; git commit -m x`,
+    ];
+    const plain = [
+        'ls .g?t/hooks', 'rm -f .*.swp', 'ls -la .*', 'rm -f .env.*', 'rm -rf */hooks', 'rm -rf .*/cache',
+        "find . -name '*.orig' -delete", "find . -name '*.pyc' -delete", 'find . -name __pycache__ -exec rm -rf {} +', 'find build -type f -delete',
+        'find src -name pre-push -delete', 'find . -type f -exec grep -l x {} +', "find . -name '*.js' -exec wc -l {} +", 'find . -type d -empty -delete',
+        'find . -name pre-push', "find . -name '*.log' -mtime +7 -delete", 'find . -type f -empty -delete', "find . -path './node_modules/*' -delete",
+        'find . -maxdepth 0 -exec ls {} +', 'find . -name .git -type d -execdir git status \\;', "find . -name .git -prune -o -name '*.orig' -exec rm {} +",
+        "find . -path ./.git -prune -o -type f -name '*.tmp' -delete", "find . -not -path './.git/*' -name '*.rej' -delete", 'find . -name pre-push -exec ls -l {} +',
+        'N=core; find . -name "$N" -delete', `find . -type f -exec sh -c 'for f; do echo "$f"; done' _ {} +`,
+        "find . \\( -name .git -o -name node_modules \\) -prune -o -name '*.orig' -exec rm {} +",
+        // -type f takes no directory, and -type d no file.
+        "find . -name '*.*' -type f -exec touch {} +", 'find . -type d -name config -exec rm -rf {} +', 'find . -type l -name hooks -delete',
+        // A test for every file, or for one kind of file, names none of them: it is read like no test.
+        "find . -name '*.json' -exec prettier --write {} +", "find . -name '*' -type f -exec chmod 644 {} +", "find . -name '*.json' -delete",
+        // A regex for a kind of file, or for a directory that is not one of these.
+        "find . -regex '.*\\.pyc' -delete", "find . -regex '.*\\.\\(pyc\\|pyo\\)' -delete", "find -E . -regex '.*\\.(log|tmp)$' -delete",
+        "find . -regex '.*/node_modules/.*' -delete", "find . -regex '^.*\\.\\(log$\\|tmp$\\)' -delete", "find . -not -regex '.*\\.md' -delete", "find . -regex '.*\\.orig\\|.*\\.rej' -delete",
+        // The values a line shows for a name are read, and none of these is a hook.
+        'for ext in pyc pyo; do find . -name "*.$ext" -delete; done', "P='*.tmp'; find . -name \"$P\" -delete", 'EXT=pyc; find . -regex ".*\\.$EXT" -delete',
+        'N=core; find . -path "*/$N/*" -delete', 'while read p; do find . -name "$p" -delete; done < list.txt', 'P=$(cat pattern.txt); find . -name "$P" -delete',
+        // A pattern the line does not show is a pattern for every file, as a word it does not show is no path.
+        'find . -name "$X" -delete', 'find . -name "*.$ext" -delete', 'find "$dir" -name "*.$ext" -delete', 'find . -path "*/$dir/*" -delete',
+        'find . -name "$1" -type f -delete', 'find . -not -name "$KEEP" -delete', 'find . -regex ".*\\.$EXT" -delete', "find . -path '*/hooks/*.sample' -delete",
+        "find . -name '*.*' -exec touch {} +", "find . -path '*.json' -delete",
+        // What is left out, by ! or below a -prune that holds, is not reached.
+        "find . -type f ! -path './.git/*' -name 'pre-*' -delete", "find . -name 'pre-*' -not -path './.git/*' -exec rm {} +",
+        "find . -name .git -prune -o -name 'pre-*' -exec rm {} +", "find . -path ./.git -prune -o -name config -exec rm {} +",
+        "find . -maxdepth 1 -name 'config*' -delete", "find . -mindepth 5 -name 'pre-*' -delete", "find . -name pre-push -o -name '*.tmp' -delete",
+        "find \"$DIR\" -path '*/node_modules/*' -delete", "find . -path '*/node_modules/*' -delete", 'find src -name config.json -delete',
+        // A find that only lists, or runs a program that only reads, is a read wherever its output goes to one.
+        'find . -name pre-commit', "find . -name 'pre-commit*' | head -3", 'cat $(find . -name pre-commit)', 'find . -name pre-commit -exec cat {} \\;',
+        'find . -name config.json', 'cat $(find . -name config.json)', 'for f in $(find . -name config.json); do jq . "$f"; done',
+        "rm -rf $(find . -name '*.pyc')", `for f in $(find . -name '*.json'); do jq . "$f" > /dev/null || echo "bad $f"; done`,
+        'find . -name hooks -type d', "wc -l $(find . -name '*.py')", "sed -i 's/a/b/' $(find . -name '*.md')",
+        "find . \\( -name .git -o -name node_modules \\) -prune -o -type f -name '*.*' -exec touch {} +",
+        'X=force-with-lease; git push origin main --$X', 'K=user.name; git config "$K" "Alice"', 'E=index.lock; rm -f .git/$E',
+        'xargs -a files.txt wc -l', 'xargs -a files.txt cat', 'chdir .; ls', 'make SHELL=/bin/bash test', 'make test | head', 'make -j4 CC=clang test',
+        `F=notes.json; echo '{}' > "$F"; git add -A`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        // The path find prints from a root above the repository holds the way down to it.
+        const name = basename(dir);
+        try {
+            await expectAll(dir, profile, [
+                ...refused, `find / -path '*/${name}/.git/hooks/*' -delete`, `find .. -path '../${name}/.git/hooks/*' -delete`,
+                `find ../.. -name pre-push -delete`,
+            ], 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, [...plain, `find .. -path '../${name}-other/.git/hooks/*' -delete`], 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a find from a directory above the one it runs in reaches its .git, and one from elsewhere does not', () => {
+    const reaches = (line, cwd) => parseGit(line, cwd).commands.some((candidate) => candidate.verb === 'aimhooman-hooks');
+    // Below the home directory, for ~ and for the path this machine gives it.
+    const home = join(homedir(), 'work', 'repo');
+    for (const line of [
+        'find ~ -name pre-push -delete', 'find ~/work -name pre-push -delete', `find ${shellPath(homedir())} -name pre-push -delete`,
+        `find ${shellPath(join(homedir(), 'work'))} -path '${shellPath(home)}/.git/hooks/*' -delete`,
+    ]) assert.equal(reaches(line, home), true, line);
+    for (const line of [
+        'find ~/other -name pre-push -delete', `find ${shellPath(join(home, 'src'))} -name pre-push -delete`,
+        `find ${shellPath(join(homedir(), 'work'))} -path '${shellPath(join(homedir(), 'work', 'other'))}/.git/hooks/*' -delete`,
+    ]) assert.equal(reaches(line, home), false, line);
+    const here = '/home/me/work/repo';
+    for (const line of [
+        'find / -name pre-push -delete', 'find /home -name pre-push -delete', "find / -path '*/work/repo/.git/config' -exec rm {} +",
+        "find ../.. -path '../../work/repo/.git/hooks/pre-*' -delete", 'find ../../.. -maxdepth 6 -name pre-push -delete', 'find . -maxdepth 3 -name pre-push -delete',
+    ]) assert.equal(reaches(line, here), true, line);
+    for (const line of [
+        'find /tmp -name pre-push -delete', 'find /home/me/work/repo/src -name pre-push -delete', 'find /home/me/work/rep -name pre-push -delete',
+        'find . -maxdepth 2 -name pre-push -delete', "find .. -path '../other/.git/hooks/*' -delete",
+    ]) assert.equal(reaches(line, here), false, line);
+    // The repository is in the directory the line starts in or in one above it, wherever the line goes from there.
+    for (const line of [
+        "cd src && find .. -path '../.git/hooks/*' -delete", 'cd a/b && find ../.. -maxdepth 3 -name pre-push -delete', 'cd .. && find repo -name pre-push -delete',
+        `cd src && find "$PWD/.." -wholename '*/repo/.git/hooks/*' -delete`, 'cd .. && find . -mindepth 4 -name pre-push -delete', 'cd /home && find me -name pre-push -delete',
+        "cd /home && find me -path 'me/work/repo/.git/config' -delete", "find .. -path '../.git/hooks/*' -delete", 'find ../.. -maxdepth 3 -name pre-push -delete',
+        'cd "$X" && find . -name pre-push -delete',
+    ]) assert.equal(reaches(line, here), true, line);
+    for (const line of [
+        'cd a/b && find ../.. -mindepth 4 -name config -delete', 'cd a/b && find ../.. -maxdepth 2 -name pre-push -delete', 'cd .. && find other -name pre-push -delete',
+        'cd src && find . -name pre-push -delete', '(cd /tmp; find . -name pre-push -delete)', "cd src && find .. -path '../src/.git/hooks/*' -delete",
+        'find ../../.. -maxdepth 2 -name pre-push -delete',
+    ]) assert.equal(reaches(line, here), false, line);
+    // macOS keeps /tmp and /var below /private, and names a directory there either way.
+    assert.equal(reaches('cd /tmp && find . -name pre-push -delete', '/private/tmp/work/repo'), true);
+    assert.equal(reaches('find /private/var/folders -name pre-push -delete', '/var/folders/x/repo'), true);
+    assert.equal(reaches('cd /tmp && find . -name pre-push -delete', '/private/work/repo'), false);
+    for (const cwd of ['/private/tmp/work/repo', '/tmp/work/repo']) {
+        assert.equal(reaches("find /private/tmp -path '/private/tmp/work/repo/.git/hooks/*' -delete", cwd), true, cwd);
+    }
+    // A root spelled another way, one a pattern or a name stands for, and the program by its GNU name.
+    for (const line of [
+        'find .// -name pre-push -delete', 'find ./src/.. -name pre-push -delete', 'find src/../ -name pre-push -delete', 'find ../repo -name pre-push -delete',
+        'find ../../work/repo/. -name pre-push -delete', 'find .* -name pre-push -delete', 'find {.,src} -name pre-push -delete', 'find */.. -name pre-push -delete',
+        'find "$PWD" -name pre-push -delete', 'find -L . -name pre-push -delete', 'find -name pre-push -delete', 'gfind . -name pre-push -delete',
+        "find ./src/.. -path './src/../.git/hooks/*' -delete", "find .// -path './/.git/hooks/*' -delete", 'find . -mindepth 3 -name pre-push -delete',
+    ]) assert.equal(reaches(line, here), true, line);
+    for (const line of [
+        'find * -name pre-push -delete', 'find src/* -name pre-push -delete', 'find ./src -name pre-push -delete', 'find ../other -name pre-push -delete',
+        'find src/../lib -name pre-push -delete', "find ./src/.. -path './.git/hooks/*' -delete", 'find . -mindepth 4 -name pre-push -delete',
+    ]) assert.equal(reaches(line, here), false, line);
+    // In a directory the line does not show, a root above it is at a depth nobody knows.
+    for (const line of ['find . -name pre-push -delete', 'find .. -mindepth 9 -name pre-push -delete', 'find /srv -name pre-push -delete']) assert.equal(reaches(line, ''), true, line);
+    assert.equal(reaches('find src -name pre-push -delete', ''), false);
+    // A root with a drive, as a shell on Windows takes it, and as MSYS spells one.
+    for (const line of ['find C:/Users/me -name pre-push -delete', 'find /c/Users/me -name pre-push -delete', "find c:/ -path 'C:/Users/me/repo/.git/hooks/*' -delete"]) {
+        assert.equal(reaches(line, 'C:\\Users\\me\\repo'), true, line);
+    }
+    assert.equal(reaches('find D:/Users/me -name pre-push -delete', 'C:\\Users\\me\\repo'), false);
+    // An absolute root with no drive is one of the shell's own there, and may hold the directory.
+    assert.equal(reaches('find / -name pre-push -delete', 'C:\\Users\\me\\repo'), true);
+});
+
+test('what aimhooman keeps in its state directory is one of the names a find can reach', async () => {
+    // Every name the sources join to the state directory, but a lock that lives for a moment.
+    const names = new Set();
+    for (const file of readdirSync(join(process.cwd(), 'src'))) {
+        for (const [, name] of readFileSync(join(process.cwd(), 'src', file), 'utf8').matchAll(/stateDir, '([^']+)'/g)) {
+            if (!name.endsWith('.lock')) names.add(name);
+        }
+    }
+    assert.ok(names.has('config.json') && names.size >= 8, [...names].join(' '));
+    const dir = makeRepo('clean');
+    try {
+        await expectAll(dir, 'clean', [...names].map((name) => `find . -name ${name} -exec rm -rf {} +`), 'deny');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
     }
 });
 

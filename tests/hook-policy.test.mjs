@@ -761,6 +761,9 @@ test('large commands are decided in time proportional to their length', async (t
         // This one is read twice, the second time with the values of its names written out.
         `${Array.from({ length: 600 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
         `${Array.from({ length: 3500 }, (_, i) => `G${i}=.git/hooks`).join('; ')}; rm -rf "$OUT"`,
+        // A find with thousands of tests, a pattern that is all stars, and values that hold values.
+        `find . ${'-name x -o -type f -o '.repeat(3000)}-name y -delete`,
+        `find . -path '${'*'.repeat(10)}x' -delete`,
         `A=aaaaaaaaaa; B=${'$A'.repeat(1000)}; C=${'$B'.repeat(300)}; echo ok`,
         // IFS given a character: the values are read a third time, as the words it cuts them into.
         `IFS=,; ${Array.from({ length: 600 }, (_, i) => `G${i}=a,b; ls $G${i}`).join('; ')}`,

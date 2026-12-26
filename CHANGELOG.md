@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code that starts a process through `Deno.Command`, Swift's `Process`, PHP's `shell_exec` or Ruby's `Open3` is read for the Git it runs.
 - A command an editor is handed as a word is read: `vim -c '!git push --no-verify origin main' -c q notes.txt` is refused, and so is the same behind `+` or `--cmd`.
 - `$RUNNER aimhooman uninstall` is refused like `aimhooman uninstall`: the word in front can be `node`, `npx` or nothing.
+- A glob that can be `.git` counts as `.git`: `rm -rf .g?t/hooks` and `rm -rf .*` are refused.
+- `find . -name pre-push -delete` is refused, and so is any `find` started in the repository or above it whose tests name one of aimhooman's hooks, the hooks directory, the Git config or a file of aimhooman's state and whose action removes it or hands it to a program that writes. A pattern for every file of one kind, as in `-name '*.json'`, names none of them.
+- Words that `xargs -a` or `parallel -a` takes from a file count like words from a pipe: `xargs -a flags.txt git push origin` is refused.
+- `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
+- `make SHELL='git push --no-verify origin main #' test` is refused: the value is the command line `make` runs.
+- `.aimhooman.json` written through a name and then added is refused: `F=.aimhooman.json; echo '{}' > "$F"; git add -A`.
 
 ### Added
 

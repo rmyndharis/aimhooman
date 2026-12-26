@@ -6,7 +6,7 @@
 // and among the commands of the installed Git, and a cd that may fail looks for its directory.
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, posix as posixPath, resolve } from 'node:path';
-import { pathCommandReachable } from './githooks.mjs';
+import { MANAGED_HOOKS, pathCommandReachable } from './githooks.mjs';
 import { gitShips, isDirectory } from './gitx.mjs';
 import { globToRegExp } from './rules.mjs';
 
@@ -33,12 +33,25 @@ let spelledAround = null;
 let writtenInSecond = new Set();
 let writtenOut = new Set();
 
+// The whole line being read and the directory it starts in, the values it shows for each name it
+// was asked about (valuesShown), and the texts spellFinds went through for it.
+let outerLine = '';
+let outerCwd = '';
+let shownInLine = new Map();
+const SPELLED_FINDS = new Set();
+
 // parseGit inspects a shell command line for staged-path, commit, policy-transition,
 // and branch/reference operations that need an agent-side guard decision. environment names
 // the risky variables set around the command that runs it.
 export function parseGit(cmd, initialCwd = process.cwd(), { posix = true, environment = [] } = {}) {
     const outermost = writtenInLine === null;
-    if (outermost) writtenInLine = new Map();
+    if (outermost) {
+        writtenInLine = new Map();
+        outerLine = String(cmd ?? '');
+        outerCwd = String(initialCwd ?? '');
+        shownInLine = new Map();
+        SPELLED_FINDS.clear();
+    }
     try {
         const parsed = parseGitNested(cmd, initialCwd, posix, environment);
         // A script's text is known once the whole line has been read, whatever
@@ -55,7 +68,13 @@ export function parseGit(cmd, initialCwd = process.cwd(), { posix = true, enviro
         }
         return { ...parsed, initialCwd };
     } finally {
-        if (outermost) writtenInLine = null;
+        if (outermost) {
+            writtenInLine = null;
+            outerLine = '';
+            outerCwd = '';
+            shownInLine = new Map();
+            SPELLED_FINDS.clear();
+        }
     }
 }
 
@@ -372,13 +391,18 @@ export function normalizeShellLine(command) {
     return normalizeAnsiCQuotes(stripShellComments(inlineHeredocs(joinOpenerContinuations(String(command ?? '')))));
 }
 
+// chdir where a command starts. It is cd in zsh and in cmd, and no command in bash, so what
+// follows may run in either place: cd -L is read as going there without being sure of it.
+const CHDIR = /((?:^|[;&|({\n]|\b(?:then|do|else)[^\S\n])[^\S\n]*)chdir(?=[\s;&|)]|$)/gi;
+
 // That line with $((1 + 2)) as the number it is, and no operator where the shell reads none. In
 // cmd a command follows the do of a for with nothing between them.
-function readableLine(command, posix, spelled) {
+function readableLine(command, posix, spelled, cwd = '') {
+    command = command.replace(CHDIR, '$1cd -L');
     if (!posix) return normalizeAnsiCQuotes(command).replace(/\)\s*do\s+/gi, '); ');
     // What ${NAME:=value} gives a name, which is no longer told from ${NAME:-value} below.
     const defaulted = [];
-    const line = separateGroups(maskPlainArithmetic(maskPatterns(spellGitDirectory(normalizeShellLine(command), defaulted))));
+    const line = separateGroups(maskPlainArithmetic(maskPatterns(spellGitDirectory(spellFinds(normalizeShellLine(command), cwd), defaulted))));
     return spellGitNames(line, defaulted, spelled);
 }
 
@@ -625,7 +649,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         : []);
     writtenOut = known;
     const spelled = [];
-    const cmd = calledFunctionBody(readableLine(command, posix, spelled));
+    const cmd = calledFunctionBody(readableLine(command, posix, spelled, initialCwd));
     // The paths spelled behind a name, here and in the lines around: asked by name, so that a
     // line in a line does not list them all again.
     const tailsAround = spelledAround;
@@ -1025,8 +1049,11 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // What a < hands over is not on the line to read, so it counts as what a pipe does: fine for
         // a program that takes data and for a loop that reads it, unless something before took code.
         if (readsFile && !(toks[0] === 'done' || takesInputAsData(toks))) markUncertain();
+        // So are the words xargs and parallel take from a file: xargs -a flags.txt git push.
+        if (readsWordsFromFile(toks) && !takesInputAsData(toks)) markUncertain();
         if (readsFile && stdinCode && (toks[0] === 'done' || unit.subshells.delta < 0)) markUncertain();
-        namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '));
+        namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '))
+            || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state));
         const dynamicAimhoomanState = !FILE_READERS.has(shellExecutable(toks[0]))
             && (/[$`]/.test(source) || place.expandedCwd)
             && assigned().state;
@@ -1290,6 +1317,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     if (admin) commands.push({ verb: 'aimhooman', ...admin, cwd: unwrapped.cwd });
                 });
                 for (const command of wrappedCommands(shellExecutable(g0), args)) texts.push(command.map(quoteShellWord).join(' '));
+                // make runs each line of a recipe as SHELL -c line: what SHELL= is given is a command line.
+                if (SHELL_CODE_PROGRAMS.has(shellExecutable(g0))) {
+                    texts.push(...args.flatMap((word) => /^SHELL=([^]*\s[^]*)$/.exec(word)?.[1] ?? []));
+                }
                 // Another program hands a command to a shell in a form of its own.
                 for (const text of [...texts]) {
                     const escaped = commandEscapes(text);
@@ -3575,6 +3606,7 @@ function writesProtectedPath(tokens, source, cwd = '', isPosix = true) {
         });
     };
     if ([...paths, ...targets].some(matchesProtected)) return true;
+    if (isFind(tokens[0]) && findInGit(tokens, cwd).harms.some((file) => !file.state)) return true;
     // Copying a file or directory named `config`, `config.worktree`, or `hooks`
     // directly into `.git` (or `.` while inside `.git`) writes `.git/config` or
     // `.git/hooks` even though the destination operand itself only names `.git`.
@@ -3602,6 +3634,388 @@ function writesProtectedPath(tokens, source, cwd = '', isPosix = true) {
     return false;
 }
 
+// What find meets in the Git directory of a repository it starts in or above: the directories it
+// walks into, then the files that hold a hook, the config or what aimhooman keeps. A rule file
+// there has a name of the user's own, which only a pattern takes.
+const STATE_FILES = ['config.json', 'ignored-notice.json', 'incomplete-notice.json', 'overrides.json', 'precommit-clean.json', 'refused-commits', 'reviews-shown.json'];
+const GIT_TREE = [
+    ...['', '/hooks', '/aimhooman', '/aimhooman/chained', '/aimhooman/rules'].map((below) => ({ below, type: 'd' })),
+    ...[
+        '/config', ...MANAGED_HOOKS.flatMap((name) => [`/hooks/${name}`, `/aimhooman/chained/${name}`]),
+        ...STATE_FILES.map((name) => `/aimhooman/${name}`), '/aimhooman/rules/\x02.json',
+    ].map((below) => ({ below, type: 'f' })),
+].map((file) => ({ ...file, name: `.git${file.below}`.split('/').at(-1), state: file.below.startsWith('/aimhooman') }));
+
+// A pattern for every file, or for every file of one kind, names none of them: *, *.*, *.json,
+// */*. The kind is kept, for the one name that is all kind: .git.
+const FIND_ANY_FILE = /^(?:\.\/)?(?:\*\/)*\*(\.\*|\.[^*?[\]{}$`/]+)?$/;
+
+// find's expression as a tree: -o binds least, then the tests that stand side by side, then !
+// and ( ). A test this does not know may hold, and the word behind it is its own unless it
+// starts another.
+function findExpression(words) {
+    let at = 0;
+    let depth = 0;
+    const inside = (read) => {
+        if ((depth += 1) > 64) throw new RangeError('find');
+        const inner = read();
+        depth -= 1;
+        return inner;
+    };
+    const one = () => {
+        const word = words[at++];
+        if (word === undefined) return { holds: 'T' };
+        if (/^\\?\($/.test(word)) {
+            const inner = inside(list);
+            if (/^\\?\)$/.test(words[at] ?? '')) at += 1;
+            return inner;
+        }
+        if (/^(?:\\?!|-not)$/.test(word)) return { not: inside(one) };
+        if (/^-(?:exec|execdir|ok|okdir)$/.test(word)) {
+            // The program ends at a ; or at the + behind {}.
+            let end = at;
+            while (end < words.length && !/^\\?;$/.test(words[end]) && !(words[end] === '+' && words[end - 1] === '{}')) end += 1;
+            const ran = words.slice(at, end);
+            at = end + 1;
+            // The program is handed the file, or runs in its directory and can reach it by a word
+            // that is its name. One that only reads can still print where the file is.
+            const handed = ran.some((part) => part.includes('{}'));
+            if (!ran.length || !(handed || word.endsWith('dir'))) return { acts: 'runs' };
+            const byName = handed ? null : [...new Set(ran.flatMap((part) => part.split(/\s+/)).map((piece) => piece.split('/').at(-1).toLowerCase()))];
+            return { acts: onlyReads(ran) ? 'shows' : 'harms', byName };
+        }
+        if (word === '-delete') return { acts: 'harms' };
+        if (/^-(?:print0?|ls)$/.test(word)) return { acts: 'prints' };
+        if (/^-(?:printf|fprint0?|fls|fprintf)$/.test(word)) {
+            at += word === '-fprintf' ? 2 : 1;
+            return { acts: 'prints' };
+        }
+        if (word === '-prune') return { prunes: true };
+        const test = /^-i?(?:(name)|(path|wholename)|regex)$/.exec(word);
+        if (test) return { test: test[1] ?? (test[2] ? 'path' : 'regex'), pattern: String(words[at++] ?? '') };
+        if (/^-x?type$/.test(word)) return { types: String(words[at++] ?? '') };
+        if (/^-(?:max|min)depth$/.test(word)) {
+            at += 1;
+            return { holds: 'T' };
+        }
+        if (/^-(?:depth|d|true|mount|xdev|follow|noleaf|daystart)$/.test(word)) return { holds: 'T' };
+        if (at < words.length && !/^(?:[-,]|\\?[()!]$)/.test(words[at])) at += 1;
+        return { holds: 'M' };
+    };
+    const all = () => {
+        const parts = [];
+        while (at < words.length && !/^(?:-o|-or|,|\\?\))$/.test(words[at])) {
+            if (/^-a(?:nd)?$/.test(words[at])) at += 1;
+            else parts.push(one());
+        }
+        return parts.length === 1 ? parts[0] : { all: parts };
+    };
+    const any = () => {
+        const parts = [all()];
+        while (/^-o(?:r)?$/.test(words[at] ?? '')) {
+            at += 1;
+            parts.push(all());
+        }
+        return parts.length === 1 ? parts[0] : { any: parts };
+    };
+    function list() {
+        const parts = [any()];
+        while (words[at] === ',') {
+            at += 1;
+            parts.push(any());
+        }
+        return parts.length === 1 ? parts[0] : { each: parts };
+    }
+    const whole = [];
+    while (at < words.length) {
+        // A ) that closes nothing.
+        if (/^\\?\)$/.test(words[at])) at += 1;
+        else whole.push(list());
+    }
+    return { all: whole };
+}
+
+// What the expression does with one file: T it holds, F it does not, M it may. seen takes what
+// was reached on the way: a test that names the file, what was done with it, and a -prune that
+// is sure to run.
+function findHolds(node, file, sure, seen) {
+    if (node.all) {
+        let value = 'T';
+        for (const part of node.all) {
+            const one = findHolds(part, file, sure && value === 'T', seen);
+            if (one === 'F') return 'F';
+            if (one === 'M') value = 'M';
+        }
+        return value;
+    }
+    if (node.any) {
+        let value = 'F';
+        for (const part of node.any) {
+            const one = findHolds(part, file, sure && value === 'F', seen);
+            if (one === 'T') return 'T';
+            if (one === 'M') value = 'M';
+        }
+        return value;
+    }
+    if (node.each) return node.each.reduce((_, part) => findHolds(part, file, sure, seen), 'T');
+    if (node.not) {
+        const one = findHolds(node.not, file, sure, seen);
+        return one === 'M' ? 'M' : one === 'T' ? 'F' : 'T';
+    }
+    if (node.acts) {
+        const reaches = !node.byName || node.byName.some((piece) => piece.includes(file.name) || matchesName(piece, file.name));
+        seen[!reaches ? 'runs' : node.acts === 'shows' ? 'prints' : node.acts] = true;
+        return node.acts === 'prints' ? 'T' : 'M';
+    }
+    if (node.prunes) {
+        seen.cut ||= sure;
+        return 'T';
+    }
+    if (node.types !== undefined) return /[$`]/.test(node.types) ? 'M' : node.types.includes(file.type) ? 'T' : 'F';
+    if (!node.test) return node.holds;
+    if (node.shown === undefined) node.shown = patternsShown(node);
+    // A test past reading, or a path from a root nobody knows, can be any of the files.
+    if (!node.shown || (node.test !== 'name' && file.path === null)) {
+        seen.named = true;
+        return 'M';
+    }
+    let value = 'F';
+    for (const pattern of node.shown) {
+        let takes;
+        if (node.test === 'name') takes = matchesName(pattern, file.name);
+        else {
+            // To find a / is a character like any other: * and ? take it too.
+            node.globs ??= new Map();
+            if (!node.globs.has(pattern)) node.globs.set(pattern, globToRegExp(pattern.replace(/\//g, '\x01')));
+            takes = node.globs.get(pattern).test(file.path.replace(/\//g, '\x01'));
+        }
+        if (!takes) continue;
+        value = node.open || node.test === 'regex' ? 'M' : 'T';
+        const anyFile = FIND_ANY_FILE.exec(pattern);
+        if (!anyFile || anyFile[1] === file.name) seen.named = true;
+    }
+    return value;
+}
+
+// The patterns a test of find stands for, in lower case: its own where the line shows it whole. A
+// name in it is each value the line shows for the name, and any text besides, which is what an
+// expansion the line does not show can be: a star. A name the second reading writes out is read
+// there. Null where the patterns are past listing, or the test is a regex past reading.
+function patternsShown(node) {
+    const text = withoutWrittenOut(node.pattern);
+    if (text.includes('\0')) return [];
+    // A $ with nothing to expand behind it is the end of a regex.
+    node.open = /`|\$[\w{(@*#?!$-]/.test(text);
+    let texts = [text];
+    const asked = new Set();
+    for (const [all, bare, braced, changed] of text.matchAll(/\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)([^{}]*)\})/g)) {
+        if (asked.has(all)) continue;
+        asked.add(all);
+        const given = valuesShown(bare ?? braced);
+        // A value the line builds, or shows and then cuts: ${NAME%_}.
+        if (!given || (changed && given.length)) return null;
+        texts = texts.flatMap((one) => [one, ...given.map((value) => one.replaceAll(all, () => value))]);
+        if (texts.length > 64) return null;
+    }
+    const any = node.test === 'regex' ? '.*' : '*';
+    texts = texts.map((one) => (node.open ? one.replace(EXPANSION_IN_NAME, any) : one).toLowerCase());
+    if (node.test === 'regex') {
+        const patterns = texts.map(regexAsPatterns);
+        return patterns.includes(null) ? null : patterns.flat();
+    }
+    // A backslash in a pattern stands for the character behind it, and two stars for one.
+    return texts.map((one) => one.replace(/\\(.)/g, '$1').replace(/\*{2,}/g, '*'));
+}
+
+// The values the whole line gives a name: each NAME=value and each word of for NAME in, as it is
+// written, with the expansions in it. Null where it builds one, NAME+=, gives one this cannot
+// read, or was asked about more names than it is gone through for. What a name holds from
+// elsewhere (read, the environment) is no part of this.
+const GIVEN_WORD = String.raw`(?:[^\s;&|()<>'"$\x60\\]|'[^'\n]*'|"[^"\\\n]*"|\$\([^()\n]*\)|\x60[^\x60\n]*\x60|\$\{[^{}\n]*\}|\$)*`;
+function valuesShown(name) {
+    if (shownInLine.has(name)) return shownInLine.get(name);
+    let values = null;
+    if (shownInLine.size < 64 && !new RegExp(String.raw`(?<![\w$])${name}\+=`).test(outerLine)) {
+        values = [];
+        for (const [, value, rest] of outerLine.matchAll(new RegExp(String.raw`(?<![\w$])${name}=(${GIVEN_WORD})(.?)`, 'g'))) {
+            if (rest && !/[\s;&|)]/.test(rest)) {
+                values = null;
+                break;
+            }
+            values.push(value);
+        }
+        for (const [, list] of values ? outerLine.matchAll(new RegExp(String.raw`\b(?:for|select)\s+${name}\s+in\b([^;\n]*)`, 'g')) : []) {
+            values.push(...list.match(new RegExp(GIVEN_WORD.slice(0, -1) + '+', 'g')) ?? []);
+        }
+        values &&= [...new Set(values.map((value) => value.replace(/["']/g, '')))];
+    }
+    shownInLine.set(name, values);
+    return values;
+}
+
+// A regex made of text, . and .* and of groups of such alternatives, as the patterns that take
+// every path it takes. Null for one that holds more: a class, a count, an escape. Either
+// spelling of a group counts, \( \| \) and ( | ): a path in .git has neither sign in it.
+function regexAsPatterns(regex) {
+    let texts = [regex];
+    const group = /\\?\(((?:[^()\\]|\\[^()])*?)\\?\)(?![*+?{]|\\[+?{])/;
+    for (let found = true, groups = 0; found; groups += 1) {
+        if (groups > 16) return null;
+        found = false;
+        texts = texts.flatMap((text) => {
+            const at = group.exec(text);
+            if (!at) return [text];
+            found = true;
+            return at[1].split(/\\?\|/).map((part) => `${text.slice(0, at.index)}${part}${text.slice(at.index + at[0].length)}`);
+        });
+        if (texts.length > 64) return null;
+    }
+    texts = texts.flatMap((text) => text.split(/\\?\|/)).map((text) => text.replace(/^\^/, '').replace(/\$$/, ''));
+    if (texts.length > 64 || texts.some((text) => !/^(?:\.\*|\\[./_-]|[\w./ -])*$/.test(text))) return null;
+    return texts.map((text) => text.replace(/\\([./_-])|\.\*|\./g, (all, escaped) => escaped ?? (all === '.*' ? '*' : '?')).replace(/\*{2,}/g, '*'));
+}
+
+// What a find that starts in or above the directory it runs in does with the hooks, the config
+// and what aimhooman keeps: the files below .git that one of its tests names and that it prints
+// (prints), and those it removes or hands to a program that can write (harms). find . -name
+// pre-push -delete names a hook, find . -type f -delete names nothing, as rm -rf . does not.
+const FIND_READ = new WeakMap();
+// find, or GNU find under the name it has beside another.
+const isFind = (word) => /^g?find$/.test(shellExecutable(word));
+function findInGit(tokens, cwd = '') {
+    const before = FIND_READ.get(tokens);
+    if (before?.cwd === cwd) return before.found;
+    let found;
+    try {
+        found = readFind(tokens, cwd);
+    } catch {
+        // An expression nested past reading: every file counts.
+        found = { prints: GIT_TREE, harms: tokens.some((word) => /^-(?:delete|exec|execdir|ok|okdir)$/.test(word)) ? GIT_TREE : [] };
+    }
+    FIND_READ.set(tokens, { cwd, found });
+    return found;
+}
+
+// Where find comes by a Git directory from one root, as it prints the path, and how deep below
+// the root that is. The repository is in the directory the whole line starts in or in one above
+// it, so a root reaches it from any of those: ., .., src/.., /, ~, and after cd src, .. again. A
+// root below them reaches nothing. Where the line does not show the directory, path and depth
+// are unknown, and a root the shell still has to expand can be any of the usual ones.
+// macOS keeps /tmp, /var and /etc below /private and names a directory there either way.
+const samePlace = (path) => path.replace(/^\/private(?=\/(?:tmp|var|etc)(?:\/|$))/, '');
+
+function gitDirectoriesFrom(given, here, base) {
+    const drive = /^[a-z]:/.exec(base)?.[0] ?? '';
+    // /c/Users is C:/Users where the directory has a drive.
+    const written = (/^~(?:\/|$)/.test(given) ? `${homedir()}${given.slice(1)}` : given).replace(/\\/g, '/').toLowerCase()
+        .replace(/^\/([a-z])(?=\/|$)/, (all, letter) => (drive ? `${letter}:` : all));
+    const root = samePlace(written);
+    const lead = written.endsWith('/') ? written : `${written}/`;
+    const repository = base.slice(drive.length).split('/').filter(Boolean);
+    if (/[$`*?[\]{}]/.test(root)) {
+        // A pattern takes no name that starts with a dot unless it starts with one itself.
+        if (!/[$`{}]/.test(root) && !/^[.~/]|^[a-z]:|(?:^|\/)\.\.(?:\/|$)/.test(root)) return [];
+        return [`${lead}.git`, './.git', ...(base ? [`${base}/.git`] : []), ...repository.slice(-3).map((_, up, last) => `${'../'.repeat(last.length - up)}${last.slice(up).join('/')}/.git`)]
+            .map((path) => ({ path, depth: null }));
+    }
+    const rootDrive = /^[a-z]:/.exec(root)?.[0] ?? '';
+    const absolute = root.startsWith('/', rootDrive.length);
+    // An absolute root where nobody knows the directory, or one whose drive the line does not show.
+    if (absolute && (!base || (drive && !rootDrive))) return [{ path: null, depth: null }];
+    if (rootDrive !== (absolute ? drive : '')) return [];
+    const parts = absolute ? [] : here.slice(drive.length).split('/').filter(Boolean);
+    for (const part of root.slice(rootDrive.length).split('/')) {
+        if (part === '..') {
+            // Above a directory nobody knows.
+            if (!parts.length && !here) return [{ path: null, depth: null }];
+            parts.pop();
+        } else if (part && part !== '.') parts.push(part);
+    }
+    // In a directory nobody knows, the root that is that directory may hold the repository.
+    if (!base) return parts.length ? [] : [{ path: `${lead}.git`, depth: 1 }];
+    if (parts.length > repository.length || parts.some((part, at) => part !== repository[at])) return [];
+    const down = repository.slice(parts.length);
+    if (down.length > 16) return [{ path: null, depth: null }];
+    return Array.from({ length: down.length + 1 }, (_, deep) => ({ path: `${lead}${down.slice(0, deep).map((part) => `${part}/`).join('')}.git`, depth: deep + 1 }));
+}
+
+function readFind(tokens, cwd) {
+    // The options that stand before the roots.
+    let from = 1;
+    while (/^-[HLPEXdsx]+$/.test(tokens[from] ?? '')) from += 1;
+    const args = tokens.slice(from);
+    const first = args.findIndex((word) => /^(?:-|\\?[(!]$)/.test(word));
+    const words = first < 0 ? [] : args.slice(first);
+    const [here, base] = [cwd, outerCwd || cwd].map((directory) => samePlace(String(directory || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()));
+    const roots = first < 0 ? args : args.slice(0, first);
+    const starts = (roots.length ? roots : ['.']).flatMap((given) => gitDirectoriesFrom(given, here, base));
+    if (!starts.length) return { prints: [], harms: [] };
+    const tree = findExpression(words);
+    // An expression with more tests or longer patterns than can be tried on each file names them all.
+    let tests = 0;
+    let length = 0;
+    words.forEach((word, at) => {
+        if (!/^-i?(?:name|path|wholename|regex)$/.test(word)) return;
+        tests += 1;
+        length += words[at + 1]?.length ?? 0;
+    });
+    if (tests * starts.length > 4000 || length * starts.length > 16 * 1024) throw new RangeError('find');
+    const limit = (option) => {
+        const at = words.lastIndexOf(option);
+        return at < 0 || !/^\d+$/.test(words[at + 1] ?? '') ? null : Number(words[at + 1]);
+    };
+    const deepest = limit('-maxdepth');
+    const shallowest = limit('-mindepth');
+    // -delete works from the leaves up, and so does -depth: -prune then cuts nothing off.
+    const prunes = !tokens.some((word) => /^-(?:delete|depth|d)$/.test(word));
+    // With no action of its own find prints what its expression holds for.
+    const printsAll = !words.some((word) => /^-(?:delete|exec|execdir|ok|okdir|print0?|printf|ls|fls|fprint0?|fprintf)$/.test(word));
+    const prints = new Set();
+    const harms = new Set();
+    for (const { path, depth } of starts) {
+        const cut = [];
+        for (const entry of GIT_TREE) {
+            if (cut.some((below) => entry.below.startsWith(`${below}/`))) continue;
+            const level = depth === null ? null : depth + entry.below.split('/').length - 1;
+            if (level !== null && deepest !== null && level > deepest) continue;
+            if (level !== null && shallowest !== null && level < shallowest) continue;
+            const seen = {};
+            const value = findHolds(tree, { ...entry, path: path === null ? null : `${path}${entry.below}` }, true, seen);
+            if (prunes && seen.cut && entry.type === 'd') cut.push(entry.below);
+            if (!seen.named) continue;
+            if (seen.harms) harms.add(entry);
+            if (seen.prints || (printsAll && value !== 'F')) prints.add(entry);
+        }
+    }
+    return { prints: [...prints], harms: [...harms] };
+}
+
+// The line with the path in .git that a find prints spelled out behind the substitution that
+// holds it, as it is behind $(git rev-parse --git-dir): rm -f $(find . -name pre-push) names
+// the hook for rm. What a substitution holds inside it is spelled first, and a text that was
+// spelled is not gone through again when the substitution cut from it is read.
+function spellFinds(text, cwd, depth = 0) {
+    if (depth > 8 || !/(?<![\w.-])g?find(?![\w.-])/.test(text) || SPELLED_FINDS.has(`${cwd}\0${text}`)) return text;
+    let spelled = '';
+    let from = 0;
+    for (const { start, end, inner } of substitutionSpans(text, true)) {
+        const open = text[start] === '`' ? 1 : 2;
+        if (inner === null || text.slice(start + open, end - 1) !== inner) continue;
+        const found = shellUnits(inner, { escape: true }).flatMap((unit) => {
+            const words = shellWords(unit.text, Infinity, { escape: true });
+            const at = words.findIndex((word) => !isAssignment(word) && !/^(?:command|env|exec|nice|nohup|sudo|time)$/.test(word));
+            return at >= 0 && isFind(words[at]) ? findInGit(words.slice(at), cwd).prints.filter((file) => !file.state) : [];
+        });
+        const tail = found.length && !text.startsWith('/.git/', end) ? `/.git${found[0].below || '/'}` : '';
+        spelled += `${text.slice(from, start + open)}${spellFinds(inner, cwd, depth + 1)}${text[end - 1]}${tail}`;
+        from = end;
+    }
+    spelled += text.slice(from);
+    if (SPELLED_FINDS.size >= 256) SPELLED_FINDS.clear();
+    SPELLED_FINDS.add(`${cwd}\0${spelled}`);
+    return spelled;
+}
+
 function interpreterCodeTouchesHooks(tokens, cwd = '') {
     const program = interpreterCode(tokens);
     if (!program?.code) return false;
@@ -3622,7 +4036,8 @@ function belowGit(word) {
     const text = String(word || '');
     if (!text || /[\r\n\t]|^\s|\s$/.test(text)) return null;
     const segments = posixPath.normalize(text.replace(/\\/g, '/')).replace(NESTED_GIT, '.git/').replace(/\/+$/, '').toLowerCase().split('/');
-    const at = segments.indexOf('.git');
+    // A glob that can be .git is .git: .g?t, .gi*, .*. A * or ? does not match the dot it would need first.
+    const at = segments.findIndex((segment) => segment === '.git' || (segment[0] === '.' && /[*?[]/.test(segment) && !/\s/.test(segment) && globMatches(segment, '.git')));
     return at < 0 || (at > 0 && /\s$/.test(segments[at - 1])) ? null : segments.slice(at + 1);
 }
 
@@ -4081,6 +4496,7 @@ function mayChangeAimhoomanState(tokens, source, cwd, isPosix = true) {
     const executable = shellExecutable(unescapeNonPosix(tokens[0], isPosix));
     const reader = FILE_READERS.has(executable);
     if (inState && (!reader || targets.length)) return true;
+    if (isFind(tokens[0]) && findInGit(tokens, cwd).harms.some((file) => file.state)) return true;
     const argPaths = [];
     if (!reader) {
         const hasTargetDirFlag = COPY_TARGET_DIR_COMMANDS.has(executable) || executable === 'mv';
@@ -4931,15 +5347,21 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
 // Where a line expands a name and does nothing to its value. zsh reads on after $NAME:h and $NAME[1].
 const PLAIN_EXPANSION = /\$(?:([A-Za-z_]\w*)(?!\w|:[A-Za-z]|\[)|\{([A-Za-z_]\w*)\})/g;
 
+// The line with each name it gives one plain value written out as that value wherever it expands
+// the name: after G=.git and H=hooks, rm -rf $G/$H is rm -rf .git/hooks. A name given the value of
+// such names holds what they hold, so P=$G/$H is written out in the next round. In single quotes
+// too: a shell that is handed the text expands it there. Null where the values make the line
+// longer than it is read a second time for.
+export function valuesWrittenIn(line) {
+    const { text, over } = valuesWritten(line);
+    return over ? null : text;
+}
+
 // How much longer a line may get with its values written out. A value that holds values grows
 // with each round: A=aaaa; B=$A$A$A; C=$B$B$B.
 const MAX_WRITTEN_GROWTH = 64 * 1024;
 
-// The line with each name it gives one plain value written out as that value wherever it expands
-// the name: after G=.git and H=hooks, rm -rf $G/$H is rm -rf .git/hooks. A name given the value of
-// such names holds what they hold, so P=$G/$H is written out in the next round. In single quotes
-// too: a shell that is handed the text expands it there.
-// It comes with the names it wrote out, and whether it stopped for the length.
+// That text, the names it wrote out, and whether it stopped for the length.
 function valuesWritten(line, as = (value) => value) {
     const names = new Set();
     if (!line.includes('$') || !line.includes('=')) return { text: line, names, over: false };
@@ -7050,6 +7472,20 @@ function readsStdinAsCode(tokens) {
     // node --check x.js names a script, though --check might take a value.
     const script = scriptOperand(tokens);
     return script !== null && readsInput(script.operand ?? script.skipped);
+}
+
+// Whether xargs or parallel is told to take its words from a file: -a, --arg-file, ::::.
+function readsWordsFromFile(tokens) {
+    const program = shellExecutable(tokens[0]);
+    if (!/^(?:g?xargs|parallel)$/.test(program)) return false;
+    for (let at = 1; at < tokens.length; at += 1) {
+        const word = tokens[at];
+        if (/^(?:-[0prtx]*a|--arg-file(?:=|$))/.test(word) || (program === 'parallel' && /^::::/.test(word))) return true;
+        // The command xargs runs starts at its first word that is no option.
+        if (program !== 'parallel' && !word.startsWith('-')) return false;
+        if (/^-[0prtx]*[EILPdns]$/.test(word)) at += 1;
+    }
+    return false;
 }
 
 // Programs that print, store or send what they are fed, and run none of it.
