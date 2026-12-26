@@ -544,6 +544,7 @@ test('a find from a directory above the one it runs in reaches its .git, and one
         assert.equal(reaches(line, 'C:\\Users\\me\\repo'), true, line);
     }
     assert.equal(reaches('find D:/Users/me -name pre-push -delete', 'C:\\Users\\me\\repo'), false);
+    assert.equal(reaches('cd D:/Users/me/repo && find . -name pre-push -delete', 'C:\\Users\\me\\repo'), false);
     // An absolute root with no drive is one of the shell's own there, and may hold the directory.
     assert.equal(reaches('find / -name pre-push -delete', 'C:\\Users\\me\\repo'), true);
 });

@@ -4242,7 +4242,10 @@ function gitDirectoriesFrom(given, here, base) {
     // An absolute root where nobody knows the directory, or one whose drive the line does not show.
     if (absolute && (!base || (drive && !rootDrive))) return [{ path: null, depth: null }];
     if (rootDrive !== (absolute ? drive : '')) return [];
-    const parts = absolute ? [] : here.slice(drive.length).split('/').filter(Boolean);
+    // A cd can go to another drive, and on Windows it gives a directory that has none the current one.
+    const hereDrive = /^[a-z]:/.exec(here)?.[0] ?? '';
+    if (!absolute && drive && hereDrive && hereDrive !== drive) return [];
+    const parts = absolute ? [] : here.slice(hereDrive.length).split('/').filter(Boolean);
     for (const part of root.slice(rootDrive.length).split('/')) {
         if (part === '..') {
             // Above a directory nobody knows.
