@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An expansion glued to `.git`, or a word that expands after a `cd` into it, can be any name there: `rm -rf .git$X` and `cd .git && rm -rf "$X"` are refused.
 - A value that `set --`, an array, a loop, `read` or `printf -v` holds is read where a word hands it to `git config` or to a program that starts aimhooman: `set -- core.hooksPath /dev/null; git config "$@"` and `set -- aimhooman; xargs $1 uninstall < /dev/null` are refused.
 - A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
+- A zsh group in a bare word is read as a part of its pattern: `rm -rf .g(i)t/hooks` is refused.
+- A `case` inside `$(...)` ends at its `esac`: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
+- A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
 
 ### Added

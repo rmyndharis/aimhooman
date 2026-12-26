@@ -2504,10 +2504,17 @@ test('a read cuts what it is fed into its names, and a printf -v gives its name 
         'read -r a b <<< "x .git/hooks"; rm -rf "$b"', 'IFS=: read -r a b <<< "x:.git/hooks"; rm -rf "$b"',
         'IFS=x read -r a b <<< "ax.git/hooks"; rm -rf "$b"', 'read -r a b <<EOF\nx .git/hooks\nEOF\nrm -rf "$b"',
         'echo "x .git/hooks" | read -r a b; rm -rf "$b"', 'while read -r a b; do rm -rf "$b"; done <<< "x .git/hooks"',
-        `printf -v p '%.10s' .git/hooksXYZ; rm -rf "$p"`, `printf -v p '%.*s' 10 .git/hooksXYZ; rm -rf "$p"`,
+        `printf -v p '%.10s' .git/hooksXYZ; rm -rf "$p"`, `printf -v p '\\x2egit/hooks'; rm -rf "$p"`,
+        `printf -v p '%b' '\\x2egit/hooks'; rm -rf "$p"`, `printf -v p '%.*s' 10 .git/hooksXYZ; rm -rf "$p"`,
+        `printf -v p '\\056git/hooks'; rm -rf "$p"`,
+        // The same characters, printed where the path is used.
+        `rm -rf "$(printf '\\x2egit/hooks')"`, `rm -rf $(echo -e '\\x2egit/hooks')`, `p=$(printf '\\x2egit/hooks'); rm -rf "$p"`,
+        `p=$(echo -e '\\056git/hooks'); rm -rf "$p"`, `python3 -c 'import os; os.remove("\\x2egit/hooks/pre-commit")'`,
+        `node -e 'require("fs").rmSync("\\u002egit/hooks", { recursive: true })'`,
     ];
     const plain = [
-        `rm -rf "$(printf '%s' build)"`,
+        `printf '\\033[1mbold\\033[0m\\n'; rm -rf "$OUT"`, `echo -e "\\x1b[31mred\\x1b[0m"; rm -rf "$OUT"`, `sed 's/\\(a\\)\\(b\\)/\\2\\1/' f > g`,
+        `rm -rf "$(printf '%s' build)"`, `p=$(printf 'x\\x2fy'); rm -rf "$p"`,
         'read -r a b <<< "x y"; rm -rf "$b"', 'echo "a b" | read -r a b; echo "$b"', `printf -v p '%s/%s' build out; rm -rf "$p"`,
         `printf -v ts '%(%Y)T' -1; echo "$ts"`, 'read -r first rest <<< "$(git log --oneline -1)"; echo "$first"',
     ];
@@ -2575,6 +2582,31 @@ test('what set, an array, a loop, a read or a printf -v holds is read where a wo
         'for f in src/*.mjs bin/aimhooman.mjs; do node --check $f || echo "SYNTAX $f"; done', 'set -- bin/aimhooman.mjs; node --check "$1"',
         'for f in bin/aimhooman.mjs; do wc -l "$f"; done', 'for f in bin/aimhooman.mjs; do cp "$f" "$BACKUP"; done',
         'for f in a b; do xargs -n1 echo "$f" < list.txt; done', 'set -- bin/aimhooman.mjs init; node "$@"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a group in a glob can spell a name, a case in a substitution ends at its esac, and a $ that expands nothing is text', async () => {
+    const refused = [
+        // zsh reads a group in a word as a part of the pattern.
+        'rm -rf .g(i)t/hooks', 'rm -rf .gi(t)/hooks', 'echo x > .g(i)t/config', 'rm -rf .git/h(o)oks', 'rm -rf .git/(hooks|x)',
+        'rm -rf .(git|svn)/hooks', 'rm -rf (.git)/hooks',
+        // The ) of a pattern closes nothing.
+        '$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main',
+        'git push origin main $(case x in x) echo --no-verify;; esac)', 'X=$(case x in x) echo y;; esac); git push --no-verify origin main',
+    ];
+    const plain = [
+        'echo "$(case $x in a) echo one;; *) echo other;; esac)"', 'n=$(case $x in a) echo 1;; esac); echo "$n"',
+        // A $ at the end of a pattern.
+        'grep -n "S=(.git/aimhooman)" tests/hook-policy.test.mjs; pgrep -fl "zsh$" | head -5', `H=.git/hooks; ls "$H"; awk '/x$/ { n += 1 } END { print n }' f > out.txt`,
     ];
     for (const profile of ['clean', 'strict']) {
         const dir = makeRepo(profile);

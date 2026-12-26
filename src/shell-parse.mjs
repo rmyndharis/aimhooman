@@ -159,6 +159,16 @@ function cutWhere() {
     return cutOnLine;
 }
 
+// Where a text expands something: a $ at the end of a pattern, as in "zsh$", expands nothing.
+const EXPANDS = /\$[\w{(@*#?!$=~^-]|`/;
+
+// A group glued behind a part of a word, or in front of one: x(a|b), (a|b)x. A $( ), an array and
+// a subshell are none.
+const GLOB_GROUP = /(?<=[\w./\]*?~@+!-])\([^()\s;&<>`$'"]+\)|(?<![\w$=<>()])\([^()\s;&<>`$'"]+\)(?=[\w./*?[~-])/g;
+
+// A character spelled by its number: \x2e, \u002e, \056.
+const ESCAPED_CHARACTER = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{4})|([0-3]?[0-7]{1,2}))/g;
+
 // The hooks, the config or aimhooman's state below a .git, spelled anywhere in a value: x.git/hooks
 // is the hooks of a bare repository as it stands, and .git/hooks once an expansion trims the x.
 const HELD_PATH = /\.git\/(h(?!ead)|config|aimhooman)/i;
@@ -966,7 +976,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
     const prefixTouchesHooks = (tokens, text, cwd) => (onlyReads(tokens)
         ? writesProtectedPath(tokens, text, cwd, posix) : commandMayTouchHooks(tokens, text, cwd, posix))
         || ((!FILE_READERS.has(shellExecutable(tokens[0])) && (insideGitDirectory(cwd)
-            || ((/[$`]/.test(text) || place.expandedCwd) && assigned().hooks)))
+            || ((EXPANDS.test(text) || place.expandedCwd) && assigned().hooks)))
             || ((redirectTargets(text, { escape: posix }).some((target) => /[$`]/.test(target))
                 || (place.expandedCwd && redirectTargets(text, { escape: posix }).length > 0))
                 && assigned().hooks));
@@ -980,7 +990,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             return true;
         }
         const targets = redirectTargets(text, { escape: posix });
-        return ((!reader && (/[$`]/.test(text) || place.expandedCwd))
+        return ((!reader && (EXPANDS.test(text) || place.expandedCwd))
             || targets.some((target) => /[$`]/.test(target))
             || (place.expandedCwd && targets.length > 0))
             && assigned().paths;
@@ -1230,7 +1240,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '))
             || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state));
         const dynamicAimhoomanState = !FILE_READERS.has(shellExecutable(toks[0]))
-            && (/[$`]/.test(source) || place.expandedCwd)
+            && (EXPANDS.test(source) || place.expandedCwd)
             && assigned().state;
         let unitPushedState = redirectInfo.pushedState;
         if (!unitPushedState
@@ -1976,6 +1986,22 @@ function parseGitLine(command, initialCwd, posix, environment) {
     // may as well be code for another program, so nothing else in it counts.
     for (const code of posix && parseDepth === 1 ? keptSubscripts(command) : []) {
         mergeGitRun({ commands: guardTamperNotes(parseGitNested(code, initialCwd, posix, environment), true) }, initialCwd);
+    }
+    // printf, echo -e and the strings of most languages take \x2e, \056 and \u002e for the
+    // character. With those that spell a part of a name written out, the line adds the same.
+    if (posix && parseDepth === 1 && command.includes('\\')) {
+        const spelledOut = command.replace(ESCAPED_CHARACTER, (all, hex, wide, octal) => {
+            const char = String.fromCodePoint(parseInt(hex ?? wide ?? octal, octal ? 8 : 16));
+            return /[\w./~-]/.test(char) ? char : all;
+        });
+        if (spelledOut !== command) mergeGitRun({ commands: guardTamperNotes(parseGitNested(spelledOut, initialCwd, posix, environment), true) }, initialCwd);
+    }
+    // zsh reads a ( ) glued into a bare word as a part of its pattern: .g(i)t is .git, and so is
+    // .(git|svn). With each such group as the * it can be, the line adds the same.
+    if (posix && parseDepth === 1 && command.includes('(')) {
+        const marks = quoting(command);
+        const globbed = command.replace(GLOB_GROUP, (all, at) => (marks[at] ? all : '*'));
+        if (globbed !== command) mergeGitRun({ commands: guardTamperNotes(parseGitNested(globbed, initialCwd, posix, environment), true) }, initialCwd);
     }
     // A function runs where it is called, and was read where it is written.
     if (changedDirectory && definesFunction) loose.code = true;
@@ -8483,9 +8509,22 @@ export function shellWords(s, limit = Infinity, { escape = true } = {}) {
     // Where the blanks kept so far stand in the word, until what holds them closes.
     let kept = [];
     let previous = '';
+    // A $( ) that holds a case statement, from its ( to its end: the ) of a pattern closes nothing there.
+    const held = escape && s.includes('$(') && /\bcase\b/.test(s)
+        ? new Map(substitutionSpans(s).filter((span) => span.inner !== null && s[span.start] === '$').map((span) => [span.start + 1, span.end - 1]))
+        : null;
+    let heldFrom = -1;
+    let heldTo = -1;
+    let next = 0;
     for (const c of s) {
         const before = previous;
         previous = '';
+        const at = next;
+        next += c.length;
+        if (held && at > heldTo && held.has(at)) {
+            heldFrom = at;
+            heldTo = held.get(at);
+        }
         if (escaped) {
             // A backslash-newline outside single quotes is a shell line
             // continuation: drop both characters instead of folding the newline
@@ -8524,7 +8563,7 @@ export function shellWords(s, limit = Infinity, { escape = true } = {}) {
                 started = false;
             }
         } else {
-            if (escape) {
+            if (escape && !(at > heldFrom && at < heldTo)) {
                 const inside = open.at(-1);
                 if (c === '`') {
                     if (inside === '`') open.pop();
