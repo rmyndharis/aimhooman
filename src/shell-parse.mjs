@@ -496,6 +496,9 @@ function functionBodies(text) {
     return bodies;
 }
 
+// Where a path in .git is spelled behind a substitution already.
+const SPELLED_BEHIND = /["']?\/\.git(?![\w.-])/y;
+
 // A name the line gives a path in a .git stands for that path wherever the line expands the name:
 // after G=$(git rev-parse --git-dir), rm -rf "$G/hooks" reads as rm -rf "$G/.git/hooks", and after
 // H=.git/hooks, rm -rf "$H" as rm -rf "$H/.git/hooks". A substitution that prints such a path has
@@ -516,16 +519,27 @@ function spellGitNames(text, defaulted, written) {
             }
         };
         let spans = substitutionSpans(text).filter((span) => span.inner !== null);
-        for (const { start, end, inner } of [...spans].reverse()) {
-            const [tail, ...others] = text[start] === '<' || text[start] === '>' || /^["']?\/\.git(?![\w.-])/.test(text.slice(end)) ? [] : unique(printedBy(inner).map(gitTail));
+        // Each pass below goes over the text once, whatever the number of substitutions.
+        let pieces = [];
+        let from = 0;
+        for (const { start, end, inner } of spans) {
+            SPELLED_BEHIND.lastIndex = end;
+            const [tail, ...others] = text[start] === '<' || text[start] === '>' || SPELLED_BEHIND.test(text) ? [] : unique(printedBy(inner).map(gitTail));
+            if (!tail) continue;
             // With a / behind it, as spellGitDirectory writes it: a cd there is followed into the .git.
-            if (tail) text = `${text.slice(0, end)}${others.length ? '/.git' : tail}/${text.slice(end)}`;
+            pieces.push(text.slice(from, end), others.length ? '/.git' : tail, '/');
+            from = end;
         }
+        if (from) text = `${pieces.join('')}${text.slice(from)}`;
         // Every substitution is one word of its command here.
         spans = substitutionSpans(text).filter((span) => span.inner !== null);
-        const masked = spans.reduceRight((line, { end, inner }) => (
-            `${line.slice(0, end - 1 - inner.length)}${'X'.repeat(inner.length)}${line.slice(end - 1)}`
-        ), text);
+        pieces = [];
+        from = 0;
+        for (const { end, inner } of spans) {
+            pieces.push(text.slice(from, end - 1 - inner.length), 'X'.repeat(inner.length));
+            from = end - 1;
+        }
+        const masked = `${pieces.join('')}${text.slice(from)}`;
         const loops = [];
         const fed = [];
         const bodies = /\(\s*\)|\bfunction\s/.test(masked) ? functionBodies(masked) : [];

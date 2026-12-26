@@ -773,6 +773,9 @@ test('large commands are decided in time proportional to their length', async (t
     // 33, and 319 or more when what is kept is compared as text. A CI job took up to twice that.
     row('$(a) '.repeat(128000), lineUnits, 2);
     row('$(echo a # c\n) '.repeat(128000), lineUnits, 4);
+    // Substitutions that print a path in .git each have it spelled behind them, and the line is
+    // not built again for each one: about 180 pieces here, and 900 or more when it is.
+    row(`echo ${'$(echo .git/x) '.repeat(64000)}`, parseGit, 18);
     t.diagnostic(`the slowest row: ${worst.told}`);
     const dir = makeHookRepo('clean', 'aim-hook-large-');
     try {
