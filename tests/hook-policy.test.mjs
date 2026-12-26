@@ -765,6 +765,10 @@ test('large commands are decided in time proportional to their length', async (t
         `find . ${'-name x -o -type f -o '.repeat(3000)}-name y -delete`,
         `find . -path '${'*'.repeat(10)}x' -delete`,
         `A=aaaaaaaaaa; B=${'$A'.repeat(1000)}; C=${'$B'.repeat(300)}; echo ok`,
+        // A value that ends in an expansion, and names with an open subscript: neither is tried in every way it could be cut.
+        `P=${'a'.repeat(28)}$X; echo "$P"`,
+        'PATH=/opt/tool-chain/build/bin:$PATH node build.mjs; git status',
+        `G=x; ${'a['.repeat(32000)}; rm -rf "$G"`,
         // IFS given a character: the values are read a third time, as the words it cuts them into.
         `IFS=,; ${Array.from({ length: 600 }, (_, i) => `G${i}=a,b; ls $G${i}`).join('; ')}`,
     ]) row(command);

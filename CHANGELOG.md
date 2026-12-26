@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
 - `make SHELL='git push --no-verify origin main #' test` is refused: the value is the command line `make` runs.
 - `.aimhooman.json` written through a name and then added is refused: `F=.aimhooman.json; echo '{}' > "$F"; git add -A`.
+- A word that zsh cuts or rewrites with a flag is read as zsh reads it: `G=x:.git/hooks; rm -rf ${(s.:.)G}` and `G="x .git/hooks"; rm -rf ${=G}` are refused.
+- A value that `read` or `printf -v` puts in a name is read: `read -r a b <<< "x .git/hooks"; rm -rf "$b"` and `printf -v G '%s %s' x .git/hooks; rm -rf $G` are refused.
+- What a function is called with is read where its body trims it: `f() { rm -rf "${1#x}"; }; f x.git/hooks` is refused.
+- An expansion glued to `.git`, or a word that expands after a `cd` into it, can be any name there: `rm -rf .git$X` and `cd .git && rm -rf "$X"` are refused.
+- A value that `set --`, an array, a loop, `read` or `printf -v` holds is read where a word hands it to `git config` or to a program that starts aimhooman: `set -- core.hooksPath /dev/null; git config "$@"` and `set -- aimhooman; xargs $1 uninstall < /dev/null` are refused.
 - A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
 

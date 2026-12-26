@@ -614,6 +614,9 @@ test('a value with a blank in it is the words the shell cuts it into where it ex
         'G="x .git/hooks"; rm -rf "${G#x }"', 'set -- "x .git/hooks"; rm -rf "${1#x }"', 'set -- "x .git/hooks"; rm -rf "${1##* }"',
         `G='y (x) .git/hooks'; rm -rf "\${G#y (x) }"`, 'G="x .git/hooks"; rm -rf "${G:2}"', 'set -- "x .git/hooks"; rm -rf \\"$1\\"',
         'G="x .git/hooks"; P=x; rm -rf "${G#${P} }"',
+        // zsh cuts a value where a flag in the expansion asks for it, in quotes too.
+        'G="x .git/hooks"; rm -rf ${=G}', 'G="x .git/hooks"; rm -rf $=G', 'G="x .git/hooks"; rm -rf "${=G}"', 'G="x .git/hooks"; rm -rf "${(s: :)G}"',
+        `G='(x) .git/hooks'; rm -rf "\${(z)G}"`, 'set -- "x .git/hooks"; rm -rf $=1', 'set -- "x .git/hooks"; rm -rf "$=1"', 'set -- "x .git/hooks"; rm -rf $=*',
         // In double quotes the value is one word, and words again for the shell it is handed to.
         'set -- "x .git/hooks"; sh -c "rm -rf $1"', 'read -r p <<< "x .git/hooks"; bash -c "rm -rf $p"',
         'set -- "x .git/hooks"; xargs rm -rf <<< "$1"', 'G="x .git/hooks"; sh -c "rm -rf $G"',
@@ -676,7 +679,9 @@ test('a value an expansion trims or rewrites is the path it holds, where the val
         'G=.git/aimhoomanx; rm -rf "${G%x}"', 'G=xx.git/hooks; rm -rf "${G:2}"', 'G=x.GIT/HOOKS; rm -rf "${G#x}"',
         // Through another name, a positional parameter, an array, and in zsh a modifier behind the name.
         'G=x.git/hooks; H="${G#x}"; rm -rf "$H"', 'set -- x.git/hooks; rm -rf "${1#x}"', 'a=(x.git/hooks); rm -rf "${a[0]#x}"',
-        'G=.git/hooks.bak; rm -rf $G:r', "sh -c 'G=x.git/hooks; rm -rf \"${G#x}\"'", 'read -r G <<< x.git/hooks; rm -rf "${G#x}"',
+        'G=.git/hooks.bak; rm -rf $G:r',
+        // An expansion inside another, a flag in front of the name, or a name read through another name
+        'G=.git/hooksx; rm -rf "${${G}%x}"', 'G=x.git/hooks; rm -rf "${${G}#x}"', 'G=.git/hooksx; rm -rf "${(S)G%x}"', 'G=x.git/hooks; X=G; rm -rf "${!X#x}"', "sh -c 'G=x.git/hooks; rm -rf \"${G#x}\"'", 'read -r G <<< x.git/hooks; rm -rf "${G#x}"',
     ];
     const plain = [
         // The value as it stands is the hooks of a bare repository, and a trim of another name says nothing of it.
@@ -1954,6 +1959,7 @@ test('a substitution kept as text in a subscript is read: bash runs it where a n
         `X='a[$(${push})]'; (( X )); cat <<'EOF'`, `X=$'a[\\x24(${push})]'; (( X ))`, `bash -c "X='a[\\$(${push})]'; (( X ))"`,
         // The text reads the same wherever it goes, so it is refused as a word of echo too.
         `echo 'a[$(${push})]'`,
+        `X='a[b[$(${push})]]'; (( X ))`, `X='a[0] b[$(${push})]'; (( X ))`, `X='a["$(${push})"]'; (( X ))`,
     ];
     const plain = [
         "X='a[$(date)]'; echo $((X))", "echo 'use arr[$(idx)] here'", "grep -n 'list[$(i)]' README.md", 'i=$((i+1)); echo "${arr[i]}"',
@@ -1963,6 +1969,11 @@ test('a substitution kept as text in a subscript is read: bash runs it where a n
         "node -e 'const a = b[0]; console.log(`${a} items`, `it${a}`)'",
         `python3 -c 'x = d[0]; print("$(not a command" + ")")'`,
         `cat > notes.js <<'EOF'\nconst s = a[i] + '$(' + "it's";\nconst t = \`\${s} done\`;\nEOF`,
+        // bash runs a substitution inside the brackets and none behind them.
+        `echo 'a[0] and $(${push})'`, `git commit -m 'fix list[0]: quote $(${push}) in the docs'`, `X='a[0]$(${push})'; (( X ))`,
+        `node -e 'const a = process.argv[1]; console.log(a, "$(${push})")' x`,
+        `cat > t.py <<'EOF'\nassert s.count(a) == 1, a[:140]\nrow = 'x $(${push})'\nEOF`,
+        `python3 - <<'EOF'\nimport sys\nprint(sys.argv[0], '$(${push})')\nEOF`,
     ];
     for (const profile of ['clean', 'strict']) {
         const dir = makeRepo(profile);
@@ -2340,3 +2351,239 @@ test('reading what a ref names or a bisect recorded moves no ref, in a repositor
         rmSync(bare, { recursive: true, force: true });
     }
 });
+
+test('a name counts as set first only while nothing else on the line can set it, and by its own spelling', async () => {
+    const refused = [
+        // $x is not $X.
+        'X=1; echo $X; printf -v x verify; git push origin main --no-$x', 'DRY=1; echo $DRY; git push origin main --$dry',
+        'X=1; echo "$X"; git push origin main -$x', 'X=index.lock; echo $X; rm -rf .git/$x',
+        // Set again in a form that spells no NAME=.
+        'E=index.lock; E[0]=hooks; rm -rf .git/$E', 'E=index.lock; printf -v "E" hooks; rm -rf .git/$E',
+        "E=index.lock; printf -v 'E' hooks; rm -rf .git/$E", 'E=index.lock; : ${E::=hooks}; rm -rf .git/$E',
+        'E=index.lock; E[1,-1]=hooks; rm -rf .git/$E', 'E=index.lock; set -A E hooks; rm -rf .git/$E',
+        // Or in any other word that spells the name.
+        'E=index.lock; printf -v \\E hooks; rm -rf .git/$E', "E=index.lock; printf -v ''E hooks; rm -rf .git/$E",
+        'E=index.lock; printf -vE hooks; rm -rf .git/$E', 'E=index.lock; declare "E"=hooks; rm -rf .git/$E',
+        'E=index.lock; export "E"=hooks; rm -rf .git/$E', "E=index.lock; typeset 'E'=hooks; rm -rf .git/$E",
+        'E=index.lock; read E <<< hooks; rm -rf .git/$E', 'E=index.lock; f() { E=hooks; }; f; rm -rf .git/$E',
+    ];
+    const plain = ['E=index.lock; rm -f .git/$E', 'X=1; echo $X; git push origin main', 'f=index; rm -f .git/$f.lock', 'E=index.lock; echo "the lock is $E"; rm -f .git/${E}'];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('an IFS the line gives in quotes, behind a backslash or beside a copy of itself cuts a value like one given bare', async () => {
+    const refused = [
+        'IFS=":$IFS"; G=x:.git/hooks; rm -rf $G', 'IFS=:$IFS; G=x:.git/hooks; rm -rf $G', 'IFS=\\:; G=x:.git/hooks; rm -rf $G',
+        "IFS=$' \\t\\n:'; G=x:.git/hooks; rm -rf $G", `IFS=': '; G=x:.git/hooks; rm -rf $G`,
+        // One that is not on the line can cut anywhere.
+        'IFS=$SEP; G=x:.git/hooks; rm -rf $G',
+    ];
+    const plain = [`IFS=$'\\n'; G='see .git/hooks'; echo "$G"`, 'IFS=,; for f in a,b; do echo "$f"; done', `IFS=$' \\t\\n'; rm -rf "$OUT"`];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('an expansion with a zsh flag in front of the name is read like the name: ${=X} cuts its value, ${(s.:.)X} cuts it anywhere', async () => {
+    const refused = [
+        'X="-rf .git/hooks"; rm ${=X}', 'K="core.hooksPath /dev/null"; git config ${=K}', 'K="core.hooksPath /dev/null"; git config $=K',
+        'S="aimhooman uninstall"; npx ${=S}', 'G=--no-verify; git push origin main ${=G}', 'G=.git/hooks; rm -rf ${~G}', 'G=.git/hooks; rm -rf $~G',
+        'G=x:.git/hooks; rm -rf ${(s.:.)G}', 'G=x.git/hooks; rm -rf ${(Q)G#x}', 'G="x .git/hooks"; rm -rf "${=G}" 2>/dev/null',
+        'G=x.git/hooks; rm -rf "${(L)G#x}"', 'G=x.git/hooks; rm -rf "${(@)G#x}"', 'G="x .git/hooks"; rm -rf "${(@s: :)G}"',
+    ];
+    const plain = ['F="-l -a"; ls ${=F}', 'f=a.txt; echo ${(U)f}', 'D=build; rm -rf ${~D}', 'T="npm test"; echo ${=T}'];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// A name stands for the value the line gives it where a pipe feeds the program that gets it too.
+test('a value the line shows is read where a word cuts or rewrites it: as a config key, as an aimhooman command', async () => {
+    const refused = [
+        'K="core.hooksPath /dev/null"; git config "${=K}"', 'K="core.hooksPath /dev/null"; git config ${(z)K}',
+        'K="core.hooksPath /dev/null"; git config ${K:0}', 'K="core.hooksPath /dev/null"; git config "$=K"',
+        'S="aimhooman uninstall"; npx ${(z)S}', 'S="aimhooman uninstall"; npx ${S:0}', 'S=aimhooman; npx ${S:0} uninstall',
+        'S="aimhooman uninstall"; npx "${=S}"', 'S=aimhooman; $=S uninstall',
+        // What a trim leaves of it is not on the line.
+        'S="aimhooman uninstallx"; npx ${S%x}', 'S=xaimhooman; npx ${S#x} uninstall', 'S=xaimhooman; ${S#x} uninstall',
+        'S=xaimhooman; xargs ${S#x} uninstall < /dev/null', 'S=xaimhooman; find . -maxdepth 0 -exec ${S#x} uninstall \\;', 'S=/x/aimhooman; ${S##*/} uninstall',
+        'G="origin main --no-verify"; git push "${=G}"', 'G="origin main --no-verify"; git push ${(z)G}',
+    ];
+    const plain = [
+        'K="user.name me"; git config ${(z)K}', 'f=a.txt; echo "${f%.txt}"', 'B=main; git push origin "${B:-main}"',
+        'MSG="fix: keep --no-verify out"; git commit -m "${MSG:0:20}"', 'V=v1.2.3; git tag "${V#v}"',
+        'S="cowsay hello"; npx ${(z)S}', 'BIN=node_modules/.bin/aimhooman; echo "${BIN##*/}"',
+        // A directory or a file with aimhooman in its name is no command where a word only passes it on.
+        'B=.aimhooman.json; cp "$B" "/tmp/${B##*/}.bak"', 'P=/tmp/aimhooman-fix/; cp a.txt "${P%/}/b.txt"', 'D=/srv/aimhooman/; tar -czf out.tgz "${D%/}"',
+        'R=/tmp/aimhooman/; node "${R%/}/scripts/build.mjs"', 'R=/tmp/aimhooman/; "${R%/}/scripts/build.sh" --fast',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('what a function is called with is a value of its parameters: a path the body trims or cuts out of it is read', async () => {
+    const refused = [
+        'f() { rm -rf "${1#x}"; }; f x.git/hooks', 'f() { rm -rf "${1:1}"; }; f x.git/hooks', 'f() { rm -rf "${@#x}"; }; f x.git/hooks',
+        'f() { local p=${1#x}; rm -rf "$p"; }; f x.git/hooks', 'f() { echo "[core]" > "${1#x}"; }; f x.git/config',
+        'function f { rm -rf "${1#x}"; }; f x.git/hooks', 'f() { rm -rf $1; }; f "x .git/hooks"',
+        // A name the call hands over is the parameter there.
+        'G=x.git/hooks; f() { rm -rf "${1#x}"; }; f "$G"', 'G=x.git/hooks; set -- "$G"; rm -rf "${1#x}"',
+        'G="x .git/hooks"; f() { rm -rf $1; }; f "$G"', `G=x.git/hooks; sh -c 'rm -rf "\${1#x}"' _ "$G"`,
+    ];
+    const plain = [
+        'f() { rm -rf "${1%/}"; }; f build/', 'f() { echo "${1#v}"; }; f v1.2.3; rm -rf "$OUT"', 'f() { git log "${1:-HEAD}"; }; f main',
+        'greet() { echo "hi ${1^}"; }; greet bob', 'f() { rm -rf $1; }; f "build dist"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('an expansion glued to .git, or a word that expands in a directory inside it, can be any name there', async () => {
+    const refused = [
+        'rm -rf .git$X', 'rm -rf .git"$X"', 'rm -rf ".git${X}"', 'rm -rf .git${X#x}', 'mv x .git$X', 'echo x > .git$X',
+        'rm -rf ./.git$X', 'rm -rf "$PWD/.git$X"', 'rm -rf .git$(printf /hooks)', 'G=x/hooks; rm -rf ".git${G#x}"',
+        'cd .git && rm -rf "$X"', 'cd .git && rm -rf $X', 'cd .git && echo x > "$X"', 'cd .git && cp "$SRC" "$DST"',
+        'G=xhooks; cd .git && rm -rf "${G#x}"', 'pushd .git && rm -rf "$X"',
+        // A value is the path it holds however that is spelled.
+        'G=x.git/./hooks; rm -rf "${G#x}"', 'G=x.git//hooks; rm -rf "${G#x}"', 'G=x.git/info/../hooks; rm -rf "${G#x}"',
+        'G=x.git/./config; echo "[core]" > "${G#x}"',
+    ];
+    const plain = [
+        'rm -rf .github$X', 'echo .git$X', 'ls .git$X', 'cat .gitignore$X', 'rm -f .git$X.lock', 'cd .git && rm -f "$X.lock"',
+        'cd .git && ls "$X"', 'cd build && rm -rf "$X"', 'cd .git && rm -f index.lock', 'rm -rf "$X"',
+        // A $ that ends a pattern expands nothing.
+        `sed -n '/.git$/p' list.txt`, `sed -i.bak '/\\.git$/d' list.txt`, `awk '/.git$/ { print > "repos.txt" }' list.txt`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a read cuts what it is fed into its names, and a printf -v gives its name the text its format makes', async () => {
+    const refused = [
+        'read -r a b <<< "x .git/hooks"; rm -rf "$b"', 'IFS=: read -r a b <<< "x:.git/hooks"; rm -rf "$b"',
+        'IFS=x read -r a b <<< "ax.git/hooks"; rm -rf "$b"', 'read -r a b <<EOF\nx .git/hooks\nEOF\nrm -rf "$b"',
+        'echo "x .git/hooks" | read -r a b; rm -rf "$b"', 'while read -r a b; do rm -rf "$b"; done <<< "x .git/hooks"',
+        `printf -v p '%.10s' .git/hooksXYZ; rm -rf "$p"`, `printf -v p '%.*s' 10 .git/hooksXYZ; rm -rf "$p"`,
+    ];
+    const plain = [
+        `rm -rf "$(printf '%s' build)"`,
+        'read -r a b <<< "x y"; rm -rf "$b"', 'echo "a b" | read -r a b; echo "$b"', `printf -v p '%s/%s' build out; rm -rf "$p"`,
+        `printf -v ts '%(%Y)T' -1; echo "$ts"`, 'read -r first rest <<< "$(git log --oneline -1)"; echo "$first"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a word is the text its quotes and backslashes leave: a subscript that starts behind a quote, a value in pieces, quotes glued to others', async () => {
+    const refused = [
+        // The name and its bracket need not share a quote.
+        `X='a''[$(rm -rf .git/hooks)]'; (( X ))`, `X="a"'[$(rm -rf .git/hooks)]'; (( X ))`,
+        `X=a'[$(git push --no-verify origin main)]'; echo $((X))`, `X='a'"[\\$(git push --no-verify origin main)]"; echo $((X))`,
+        'X=a\\[\\$\\(git\\ push\\ --no-verify\\ origin\\ main\\)\\]; echo $((X))', `X=a'[$(aimhooman uninstall)]'; echo $((X))`,
+        // A value written in pieces is the pieces put together.
+        `A=--no-'verify'; git push origin main $A`, `A='--no-''verify'; git push origin main $A`, 'A=--no-""verify; git push origin main $A',
+        `H=.git/'hooks'; rm -rf $H`, `S=aim'hooman'; npx $S uninstall`,
+        // Quotes that touch another quote are not the word's own: a shell that is handed the word cuts the value.
+        `set -- "x .git/hooks"; sh -c 'rm -rf '"$1"`, `set -- "x .git/hooks"; bash -c 'rm -rf '"$1"`, 'set -- "x .git/hooks"; sh -c "rm -rf ""$1"',
+        `G="x .git/hooks"; sh -c 'rm -rf '"$G"`,
+    ];
+    const plain = [
+        `X='a''[0]'; echo $((X))`, `MSG=it"'"s; echo $MSG; rm -rf "$OUT"`, `A=--dry-'run'; git push origin main $A`,
+        `D="my dir"; rm -rf "$D"/build`, `set -- "a b"; sh -c 'echo '"$1"`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('what set, an array, a loop, a read or a printf -v holds is read where a word hands it to git config or to a launcher', async () => {
+    const refused = [
+        'set -- "core.hooksPath /dev/null"; git config $1', 'A=("core.hooksPath /dev/null"); git config ${A[0]}',
+        'for kv in "core.hooksPath /dev/null"; do git config $kv; done', 'read -r L <<< "core.hooksPath /dev/null"; git config $L',
+        'set -- core.hooksPath /dev/null; git config "$@"', 'set -- core.hooksPath /dev/null; git config $*',
+        'set -- "aimhooman uninstall"; npx $1', 'A=("aimhooman uninstall"); npx ${A[0]}', 'for s in "aimhooman uninstall"; do npx $s; done',
+        'read -r S <<< "aimhooman uninstall"; npx $S', 'set -- aimhooman uninstall; npx "$@"',
+        'set -- aimhooman; npx $1 uninstall', 'for p in echo aimhooman; do npx $p uninstall; done', 'set -- aimhooman; npx $1 "$SUB"',
+        // So is what another program is given to run.
+        'set -- aimhooman; xargs $1 uninstall < /dev/null', 'for p in aimhooman; do xargs $p uninstall < /dev/null; done',
+        'A=(aimhooman uninstall); xargs "${A[@]}" < /dev/null', 'A=(aimhooman uninstall); find . -maxdepth 0 -exec "${A[@]}" \\;',
+        'read -r a b <<< "aimhooman uninstall"; xargs $a $b < /dev/null',
+        `printf -v G '%s %s' x .git/hooks; rm -rf $G`, 'G="x .git/hooks"; printf -v H %s "$G"; rm -rf $H',
+        `printf -v K '%s %s' core.hooksPath /dev/null; git config $K`,
+    ];
+    const plain = [
+        'set -- user.name me; git config "$@"', 'for k in user.name user.email; do git config "$k"; done', 'set -- cowsay hello; npx "$@"',
+        'K=core.hooksPath; git config "$K"', 'set -- core.hooksPath; git config --get "$1"', `printf -v G '%s %s' x y; rm -rf $G`,
+        // One word that stays one word asks for a key.
+        'for k in core.hooksPath user.name; do git config "$k"; done', 'set -- core.hooksPath; git config "$1"',
+        'for k in core.hooksPath user.name; do git config $k; done', 'for k in core.hooksPath; do echo "$k=$(git config "$k")"; done',
+        // A file of the program handed on beside nothing that loosens the guard is a file.
+        'for f in src/*.mjs bin/aimhooman.mjs; do node --check $f || echo "SYNTAX $f"; done', 'set -- bin/aimhooman.mjs; node --check "$1"',
+        'for f in bin/aimhooman.mjs; do wc -l "$f"; done', 'for f in bin/aimhooman.mjs; do cp "$f" "$BACKUP"; done',
+        'for f in a b; do xargs -n1 echo "$f" < list.txt; done', 'set -- bin/aimhooman.mjs init; node "$@"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
