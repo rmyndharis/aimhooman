@@ -241,6 +241,53 @@ test('a name the line gives a value is read as that value too: what is joined fr
     }
 });
 
+test('a command a program runs from the text it is given is read: a line behind !, what syscmd holds, a process the code starts', async () => {
+    const skip = 'git push --no-verify origin main';
+    const refused = [
+        // ed, ex, vim, dc and ftp run the rest of a line that starts with !, mail one that starts with ~!.
+        `ed -s README.md <<'EOF'\n!${skip}\nq\nEOF`, `ed -s README.md <<< $'!${skip}\\nq'`, `dc <<< '!${skip}'`, `dc <<'EOF'\n!${skip}\nEOF`,
+        `ex -s <<< '!${skip}'`, `vim -es <<'EOF'\n!${skip}\nq\nEOF`, `ftp -n <<'EOF'\n!${skip}\nEOF`, `mail -s x a@b <<'EOF'\n~!${skip}\nEOF`,
+        `foo <<< '!${skip}'`, `foo -c '!${skip}'`, `ed -s README.md <<'EOF'\n  ! ${skip}\nq\nEOF`,
+        "ed -s README.md <<'EOF'\n!aimhooman uninstall\nq\nEOF", "ed -s README.md <<'EOF'\n!rm -rf .git/hooks\nq\nEOF",
+        "ed -s README.md <<'EOF'\n!git -c core.hooksPath=/dev/null commit -m x\nq\nEOF",
+        // An editor is handed the same line as a word: behind -c, behind --cmd, or with a + in front.
+        `vim -c '!${skip}' -c q notes.txt`, `ex -c '!${skip}' notes.txt`, `vim +'!${skip}' notes.txt`, `ex +'!${skip}' notes.txt`,
+        `vim --cmd '!${skip}' notes.txt`, "vim +'!rm -rf .git/hooks' notes.txt",
+        // m4 runs what syscmd and esyscmd hold, in its own quotes or in none.
+        `m4 <<< 'syscmd(${skip})'`, `m4 - <<< 'syscmd(${skip})'`, `m4 <<'EOF'\nsyscmd(\`${skip}')\nEOF`, `m4 <<'EOF'\nesyscmd(\`${skip}')\nEOF`,
+        "m4 <<< 'syscmd(rm -rf .git/hooks)'", "m4 <<< 'esyscmd(aimhooman uninstall)'", "m4 <<'EOF'\nsyscmd(`rm -rf .git/hooks')\nEOF",
+        // Code that starts a process by another name than system, exec or spawn.
+        `deno eval "new Deno.Command('git',{args:['push','--no-verify']}).outputSync()"`,
+        "deno run - <<'EOF'\nnew Deno.Command('git',{args:['push','--no-verify']}).outputSync()\nEOF",
+        "deno <<'EOF'\nnew Deno.Command('git',{args:['push','--no-verify']}).outputSync()\nEOF",
+        `deno run --allow-run - <<< 'new Deno.Command("git",{args:["push","--no-verify"]}).outputSync()'`,
+        `deno eval "Deno.run({cmd:['git','push','--no-verify']})"`,
+        `swift - <<'EOF'\nimport Foundation\nlet p = Process(); p.launchPath="/usr/bin/git"; p.arguments=["push","--no-verify"]; p.launch()\nEOF`,
+        `swift -e 'import Foundation; let p = Process(); p.launchPath="/usr/bin/git"; p.arguments=["push","--no-verify"]; p.launch()'`,
+        `php -r 'shell_exec("${skip}");'`, `php -r 'passthru("${skip}");'`, `php -r 'proc_open("${skip}", [], $p);'`,
+        `python3 -c "import os; os.posix_spawn('/usr/bin/git', ['git','push','--no-verify'], os.environ)"`,
+        `Rscript -e 'system2("git", c("push","--no-verify"))'`, `elixir -e 'System.cmd("git", ["push","--no-verify"])'`,
+        `ruby -e 'require "open3"; Open3.capture2("${skip}")'`,
+    ];
+    const plain = [
+        // The same programs with nothing to run in their text, and text that is only kept.
+        "ed -s README.md <<'EOF'\n1d\nw\nq\nEOF", "sqlite3 db <<'EOF'\nselect 1;\nEOF", "dc <<< '2 3 + p'", "m4 <<< 'define(X, 1)X'",
+        `cat > notes.txt <<'EOF'\n!${skip}\nsyscmd(rm -rf .git/hooks)\nEOF`, `gh pr comment 1 --body-file - <<'EOF'\n!${skip}\nEOF`,
+        "deno run - <<'EOF'\nconsole.log(1)\nEOF", "swift - <<'EOF'\nprint(1)\nEOF", `node -e "process.stdout.write('${skip}')"`,
+        `python3 -c "print('${skip}')"`, `deno eval "console.log('${skip}')"`,
+        "date +'%Y-%m-%d %H:%M'", "vim +'normal ggdG' notes.txt", 'vim +42 notes.txt', "vim -c 'set nu' notes.txt",
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('an expansion in the place of a protected name can be that name: below .git, in an option, in a config key', async () => {
     const refused = [
         // A value that is not in force where the name expands leaves .git/ itself: one given to

@@ -1243,7 +1243,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 const texts = args.flatMap((word, index) => {
                     if (!/\s/.test(word)) return [];
                     if (wholeLine || SHELL_LINE_OPTION.test(args[index - 1] ?? '')) return [word];
-                    const attached = /^(?:-\w*c=?|--(?:call|command)=)/.exec(word);
+                    // An editor takes the same behind a +: vim +'!git push'.
+                    const attached = /^(?:-\w*c=?|--(?:call|cmd|command)=|\+)/.exec(word);
                     return attached ? [word.slice(attached[0].length)] : [];
                 });
                 // parallel gives its command the inputs after :::.
@@ -1275,6 +1276,11 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     if (admin) commands.push({ verb: 'aimhooman', ...admin, cwd: unwrapped.cwd });
                 });
                 for (const command of wrappedCommands(shellExecutable(g0), args)) texts.push(command.map(quoteShellWord).join(' '));
+                // Another program hands a command to a shell in a form of its own.
+                for (const text of [...texts]) {
+                    const escaped = commandEscapes(text);
+                    if (escaped !== text) texts.push(escaped);
+                }
                 // A word the shell expands can be Git here too: xargs $(which git) push --no-verify.
                 const expands = args.findIndex((word) => /[$`]/.test(word));
                 if (expands >= 0) {
@@ -6818,8 +6824,9 @@ function interpreterOptions(program, words, from) {
         } else if (word.startsWith('--')) {
             const option = options.find((name) => word.startsWith(`${name}=`));
             if (option) codes.push(word.slice(option.length + 1));
-            // An option this table does not know may take the next word as its value.
-            else if (letters !== undefined && !word.includes('=') && !next.startsWith('-')) {
+            // An option this table does not know may take the next word as its value, unless
+            // that word is the one that holds the code: deno run --allow-run eval.
+            else if (letters !== undefined && !word.includes('=') && !next.startsWith('-') && !options.includes(next)) {
                 skipped = next || undefined;
                 end += 1;
             }
@@ -6944,13 +6951,24 @@ function interpretedCommitInvocation(words, initialCwd) {
         || interpretedArgumentCommitInvocation(found.code, found.rest, initialCwd);
 }
 
-// Code that can start a process: a system, exec, spawn or popen call, Python's
-// subprocess, Node's child_process, Perl's qx and pipe open, awk's getline,
-// and the backtick and %x of Ruby and Perl. print('git push') starts nothing.
-const CODE_RUNS_COMMANDS = /\b(?:child_process|exec\w*|getline|open|popen|qx|spawn\w*|subprocess|system)\b|`|%x/;
+// Code that can start a process: a system, exec, spawn or popen call, alone or behind an
+// underscore (shell_exec, proc_open, posix_spawn), Python's subprocess, Node's child_process,
+// Perl's qx and pipe open, awk's getline, PHP's passthru, the Command and Process of Deno, Swift
+// and others, Ruby's Open3, Elixir's System.cmd, and the backtick and %x of Ruby and Perl.
+// print('git push') starts nothing.
+const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\b(?:Command|Deno\.run|Open3|Process\w*|System\.cmd|os:cmd)\b|`|%x/;
+
+// A text with the commands in it that a program other than a shell hands to one, in the form a
+// shell reads: the rest of a line that starts with ! (ed, ex, dc, ftp) or ~! (mail), and what
+// m4's syscmd( ) and esyscmd( ) hold, in m4's quotes or in none.
+function commandEscapes(text) {
+    return text
+        .replace(/^[^\S\n]*~?![^\S\n]*/gm, '')
+        .replace(/\be?syscmd\(`?([^()]*?)'?\)/g, ' $1 ');
+}
 
 // The word before a whole shell line: su -c, npx --call, yarn exec.
-const SHELL_LINE_OPTION = /^(?:-\w*c|--call|--command|exec)$/;
+const SHELL_LINE_OPTION = /^(?:-\w*c|--call|--cmd|--command|exec)$/;
 
 // Programs whose code is shell commands outright, such as a make recipe.
 const SHELL_CODE_PROGRAMS = new Set(['gmake', 'make']);
@@ -7397,7 +7415,8 @@ function embeddedGitTexts(code) {
         if (isGitExecutable(words[0])) words[0] = 'git';
         for (let next = at + 1; next < pieces.length && words.length < 64; next += 1) {
             if (pieces[next][0]) words.push(pieces[next][1]);
-            else if (!/^[\s,[]*$/.test(pieces[next][1])) break;
+            // The words can stand in a list of their own: { args: [ ... ] }, p.arguments = [ ... ], c( ... ).
+            else if (!/^[\s,;[{]*(?:[\w.]+\s*[:=(])?[\s[]*$/.test(pieces[next][1])) break;
         }
         if (words.length > 1) texts.push(words.map(quoteShellWord).join(' '));
     });
