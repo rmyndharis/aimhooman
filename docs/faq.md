@@ -71,10 +71,12 @@ what the guard cannot read:
   (`git push origin "$(git branch --show-current)"`), or after another program on the line
   (`npm test && git push`); the same holds for one inside `$(...)`, where
   `OUT=$(git push origin main 2>&1)` runs and `OUT=$(git push origin main | tail -1)` does not
-- a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`,
+- a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`
+  (inside `$(...)` only where it is an alias, or a `git config` on the line can make it one),
   and one that writes past the hooks (`git send-pack`, `git fast-import`)
 - a commit that stages at commit time (`git commit -a`, or a `git add` before it on the
-  line) when the line also sends something to the background
+  line) when the line also sends something to the background, and a commit with a word from a
+  substitution that is not its message (`git commit -m x $(cat flags.txt)`), inside `$(...)` too
 - a loop, a group or a substitution that names `.git`
 - a line that ends inside a quote
 

@@ -374,9 +374,10 @@ function hookPreToolUse(input) {
     for (const found of parsed.nestedMutations ?? []) {
         // A subcommand Git does not ship is an alias or an extension. An alias is read as it is
         // read outside the substitution; an extension is a program like any other that a
-        // substitution may run, unless the environment can have made it an alias.
+        // substitution may run, unless the environment or a git config on the line can have made
+        // it an alias.
         let nested = found;
-        if (found.verb === 'unknown' && !found.inlineAliasRisk && LITERAL_SUBCOMMAND.test(found.subcommand)) {
+        if (found.verb === 'unknown' && !found.inlineAliasRisk && !parsed.setsAlias && LITERAL_SUBCOMMAND.test(found.subcommand)) {
             if (!found.environmentRisk?.length && readGitAlias(found.cwd, found.subcommand) === null
                 && gitShips(found.subcommand) === false) continue;
             nested = resolveAliasCandidate(found);
@@ -417,6 +418,11 @@ function hookPreToolUse(input) {
             return emitDecision('deny', `aimhooman cannot verify target repository policy and guards: ${e.message}`);
         }
         if (nested.verb === 'commit' && nested.hooksPathOverride) return emitDecision('deny', HOOKS_PATH_REASON);
+        // A commit that stages as it commits is refused as it is on the line: with a word a
+        // substitution makes, which may skip pre-commit, or beside a job, which may still write.
+        if (nested.verb === 'commit' && nested.futureIndex && (nested.indirect || nested.optionsUncertain || nested.hiddenCode)) {
+            return emitDecision('deny', UNSEEN_STAGING_REASON);
+        }
         if (nested.verb === 'push' && (nested.noVerify || (nested.expansionMaySkipHooks && spellsNoVerify(executorCommand)))) {
             return emitDecision('deny', PUSH_SKIPS_HOOK_REASON);
         }
@@ -827,13 +833,7 @@ function hookPreToolUse(input) {
                 'aimhooman cannot verify a commit after an earlier command replaces the Git index; run the index-changing command separately so the final staged snapshot can be scanned.'
             );
         }
-        return emitDecision(
-            'deny',
-            'aimhooman cannot verify a commit that stages files at commit time ' +
-            '(-a/--all/-u/--patch or a preceding git add) while --no-verify or shell ' +
-            'indirection bypasses the pre-commit guard; run the commit directly without ' +
-            '--no-verify, or stage the files first. AI works, hoomans ship.',
-        );
+        return emitDecision('deny', UNSEEN_STAGING_REASON);
     }
     if (blocks.length === 0) {
         if (profile !== 'strict' && potentialCommit && prefixHookBypass) {
@@ -1238,6 +1238,12 @@ const PUSH_RECEIVER_REASON =
 const HOOKS_PATH_REASON =
     'aimhooman cannot verify the managed pre-commit and reference-transaction guards for '
     + 'git commit when the command overrides the hooks path; run the commit without the override.';
+
+const UNSEEN_STAGING_REASON =
+    'aimhooman cannot verify a commit that stages files at commit time '
+    + '(-a/--all/-u/--patch or a preceding git add) while --no-verify or shell '
+    + 'indirection bypasses the pre-commit guard; run the commit directly without '
+    + '--no-verify, or stage the files first. AI works, hoomans ship.';
 
 const STRICT_NESTING_REASON =
     'aimhooman cannot safely verify a strict Git commit inside shell nesting, a pipeline, a background job, or executable indirection; run the Git command directly.';

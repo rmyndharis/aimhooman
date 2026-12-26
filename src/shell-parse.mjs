@@ -1033,13 +1033,15 @@ function parseGitLine(command, initialCwd, posix, environment) {
     // git init takes no hooks away, but a commit after it runs those of the repository it made.
     let hooksRenewed = false;
     let policyTransitionRisk = false;
+    // Whether the line can give Git an alias: what git <name> then runs is not in the config yet.
+    let setsAlias = false;
+    // Whether code the line hands to a shell has a pipe into code in it.
+    let pipesBelow = false;
     // What Git runs for the line (an --exec, a command-valued config key or
     // environment variable) is read as a sh -c payload is. Git picks where it
     // runs, so a guarded Git command in it has no known target. Only what it
     // can do to Git counts against the rest of the line; a pager or a test
     // run does not, and neither does a read-only listing such as git branch.
-    // Whether code the line hands to a shell has such a pipe in it.
-    let pipesBelow = false;
     const mergeGitRun = (ran, cwd) => {
         pipesBelow ||= Boolean(ran.pipesIntoCode || ran.pipesBelow);
         for (const candidate of ran.commands) {
@@ -1088,7 +1090,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
         loose.sink ||= unread;
         loose.code ||= unread || (!settled.has(index) && !movesNothing(ran));
         prefixRisk ||= unread;
+        setsAlias ||= Boolean(ran.setsAlias);
         const { cwd, targetUncertain, pathDialectUncertain } = substitutionPlaces[index];
+        // Git told to run code that nothing shows: git submodule foreach 'eval "$X"'.
+        if (posix && ran.commands.some((candidate) => candidate.unreadable)) commands.push(unreadableCommand(cwd));
         // A ref update in a pipe, a group or a loop of the substitution is that shape to the hook.
         const shaped = Boolean(ran.opaqueCommitHiding || ran.hiddenCode);
         nestedMutations.push(...[
@@ -1097,7 +1102,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 && (candidate.verb !== 'unknown' || candidate.inlineAliasRisk || candidate.subcommand)
                 && (candidate.verb === 'add'
                     || (isProtectedMutation(candidate) && !gitReadOnlyRefCommand(candidate.verb, candidate.args || [])))
-            )).map((candidate) => ({ ...candidate, shapeRisk: shaped })),
+            )).map((candidate) => ({ ...candidate, shapeRisk: shaped, hiddenCode: Boolean(ran.hiddenCode) })),
             ...(ran.nestedMutations || []),
         ].map((candidate) => ({
             ...candidate,
@@ -1328,6 +1333,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             loose.opaque ||= parsed.opaqueCommitHiding || Boolean(parsed.unreadable);
             loose.sink ||= parsed.opaqueSink;
             loose.code ||= unread;
+            setsAlias ||= Boolean(parsed.setsAlias);
             // Its $1 is an argument like that of any other program.
             const given = toks.slice(toks.indexOf(nested) + 1);
             if (toks.includes(nested) && directlyTampersHooks([toks[0], ...given], given.join(' '), unwrapped.cwd)) {
@@ -1898,8 +1904,12 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 prefixRisk = true;
                 const risk = gitConfigHookRisk(verbArgs, toks, source, cwd, posix);
                 const { subcommand, positionals } = parseGitConfigArgs(verbArgs);
+                const key = positionals[subcommand ? 1 : 0];
+                // An alias, a file that can hold one, a key the line does not show, or none in an editor.
+                setsAlias ||= key === undefined || dynamicConfigKey(key)
+                    || positionals.some((word) => /^(?:alias|include(?:if)?)(?:\.|$)/i.test(word));
                 const dynamicHookConfig = (verbArgs.some((arg) => /[$`]/.test(arg)) && assigned().hooks)
-                    || (dynamicConfigKey(positionals[subcommand ? 1 : 0]) && assigned().namesHooksPath);
+                    || (dynamicConfigKey(key) && assigned().namesHooksPath);
                 prefixHooksRisk ||= risk.touches || dynamicHookConfig;
                 if (risk.tampers || dynamicHookConfig) commands.push({ verb: 'aimhooman-hooks', cwd });
                 if (!unitPushedState && gitConfigStateRisk(verbArgs, cwd)) {
@@ -2106,6 +2116,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // would not parse. A redirect, a pipe into a text filter, a group, a loop
         // and a substitution that was read are not.
         hiddenCode: loose.sink,
+        setsAlias,
         pipesIntoCode,
         pipesBelow,
         // Opaque only in its shape: programs piped into text filters, a group, a loop, a
@@ -2129,7 +2140,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         commands: reached,
         // What the line exports reaches a substitution that runs after it.
         nestedMutations: nestedMutations.map((candidate) => (
-            inEnvironment({ ...candidate, shapeRisk: candidate.shapeRisk || shapeAround() }, functionRisk)
+            inEnvironment({ ...candidate, shapeRisk: candidate.shapeRisk || shapeAround(), hiddenCode: candidate.hiddenCode || loose.sink }, functionRisk)
         )),
         started,
     };
