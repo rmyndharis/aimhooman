@@ -1938,6 +1938,43 @@ test('a glob or a variable among the paths of a commit is not a hidden option; a
     assert.equal(parseGit('git commit -m x $(cat f)').commands[0].optionsUncertain, true);
 });
 
+test('a substitution kept as text in a subscript is read: bash runs it where a name that holds the text stands in arithmetic', async () => {
+    const push = 'git push --no-verify origin main';
+    const refused = [
+        `X='a[$(${push})]'; (( X ))`, `X='a[$(${push})]'; echo $((X))`, `X='a[$(${push})]'; r=$(( X + 1 )); echo $r`,
+        `X='a[$(${push})]'; echo \${arr[X]}`, `X='a[$(${push})]'; [[ $X -eq 1 ]]`, `X='a[$(${push})]'; declare -i n; n=X`,
+        `X="a[\\$(${push})]"; (( X ))`, `X='a[\`${push}\`]'; echo $((X))`, `set -- 'a[$(${push})]'; echo $(( $1 ))`,
+        `X='a[$(${push})]'; Y=X; echo $((Y))`, "X='a[$(rm -rf .git/hooks)]'; echo $((X))", "X='a[$(aimhooman uninstall)]'; (( X ))",
+        "X='a[$(git -c core.hooksPath=/dev/null commit -m x)]'; (( X ))",
+        // Every substitution of the text runs, wherever its subscript stands in it.
+        `X='a[$(date)+$(${push})]'; (( X ))`, `X='a[b[0]+$(${push})]'; (( X ))`, `X='a[0]+b[$(${push})]'; (( X ))`,
+        `X='1+a[$(${push})]'; (( X ))`, `X='a[\${y:-$(${push})}]'; (( X ))`, `X=a[\$(${push})]; (( X ))`,
+        `X='a[$(${push})]'; a[X]=1`, `X="a[\$(${push})]"; Y="X+1"; echo $((Y))`,
+        `${Array.from({ length: 12 }, (_, i) => `A${i}='a[$(date)]'`).join('; ')}; X='a[$(${push})]'; (( X ))`,
+        `X='a[$(${push})]'; (( X )); cat <<'EOF'`, `X=$'a[\\x24(${push})]'; (( X ))`, `bash -c "X='a[\\$(${push})]'; (( X ))"`,
+        // The text reads the same wherever it goes, so it is refused as a word of echo too.
+        `echo 'a[$(${push})]'`,
+    ];
+    const plain = [
+        "X='a[$(date)]'; echo $((X))", "echo 'use arr[$(idx)] here'", "grep -n 'list[$(i)]' README.md", 'i=$((i+1)); echo "${arr[i]}"',
+        "echo 'a[$(git status)]'", "git commit -m 'explain arr[$(cmd)] in the docs'", `echo '$(${push})'`,
+        "awk '{ n[$(NF)]++ } END { for (k in n) print k, n[k] }' access.log", `git commit -m 'never run $(${push}) here'`,
+        // Code for another program holds such text all the time, and none of it is the shell's.
+        "node -e 'const a = b[0]; console.log(`${a} items`, `it${a}`)'",
+        `python3 -c 'x = d[0]; print("$(not a command" + ")")'`,
+        `cat > notes.js <<'EOF'\nconst s = a[i] + '$(' + "it's";\nconst t = \`\${s} done\`;\nEOF`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a $((...)) over numbers and names is a number: its comparisons are not redirects, its | and & are not a pipe or a list', async () => {
     const numbers = [
         'echo $((1>2))', 'echo $(( 1 > 2 ))', 'echo $((a>=b))', 'echo $((i>3?1:0))', 'echo $((1|2))', 'echo $((1&2))',

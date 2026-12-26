@@ -705,6 +705,33 @@ function spelledThroughout(text, name, tail) {
     return !new RegExp(String.raw`(?<![\w./-])${name}(?![\w./-])`).test(text.replace(known, ' '));
 }
 
+// What the substitutions run that a line keeps as text in a word with a subscript: 'a[$(...)]',
+// or the same with a backslash before the $ or the backtick. bash works out the value of a name
+// where the name stands in arithmetic, and runs every substitution in a subscript of that value:
+// after X='a[$(cmd)]', (( X )), $(( X )), ${list[X]} and [[ $X -eq 1 ]] run cmd. zsh runs none.
+function keptSubscripts(line) {
+    if (!line.includes('[') || !/\$\(|`|\$'/.test(line)) return [];
+    const text = line.includes("$'") ? normalizeAnsiCQuotes(line) : line;
+    const marks = quoting(text);
+    const kept = new Set();
+    let subscript = false;
+    for (let at = 0; at < text.length; at += 1) {
+        const char = text[at];
+        if (!marks[at] && /[\s;&|()<>]/.test(char)) subscript = false;
+        else if (char === '[' && /\w/.test(text[at - 1] ?? '')) subscript = true;
+        else if (subscript && (marks[at] === SINGLE || marks[at] === ESCAPED) && (char === '`' || (char === '$' && text[at + 1] === '('))) {
+            // The rest of what is kept: to the quote that ends it, or the end of the word.
+            const single = marks[at] === SINGLE;
+            let stop = at + 1;
+            while (stop < text.length && (single ? marks[stop] === SINGLE : marks[stop] || !/[\s;&|<>]/.test(text[stop]))) stop += 1;
+            const rest = single ? text.slice(at, stop) : text.slice(at, stop).replace(/\\([`$"\\])/g, '$1');
+            for (const { start, inner } of substitutionSpans(rest)) if (inner !== null && rest[start] !== '<' && rest[start] !== '>') kept.add(inner);
+            at = stop - 1;
+        }
+    }
+    return [...kept];
+}
+
 function parseGitLine(command, initialCwd, posix, environment) {
     const second = posix && parseDepth === 1 ? valuesWritten(command) : null;
     if (second) writtenInSecond = second.over ? new Set() : second.names;
@@ -1848,6 +1875,11 @@ function parseGitLine(command, initialCwd, posix, environment) {
             }
             mergeGitRun({ commands: guardTamperNotes(ran, true).filter((candidate) => !same || NOTE_VERBS.has(candidate.verb)) }, initialCwd);
         }
+    }
+    // What bash can run from a kept subscript adds the same, each piece read by itself: the text
+    // may as well be code for another program, so nothing else in it counts.
+    for (const code of posix && parseDepth === 1 ? keptSubscripts(command) : []) {
+        mergeGitRun({ commands: guardTamperNotes(parseGitNested(code, initialCwd, posix, environment), true) }, initialCwd);
     }
     // A function runs where it is called, and was read where it is written.
     if (changedDirectory && definesFunction) loose.code = true;
