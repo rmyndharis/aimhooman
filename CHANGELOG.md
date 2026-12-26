@@ -107,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A commit message reached through a symlink is repaired where the link leads.
 - `commit-msg` keeps its temporary index in the Git directory, so a user who cannot write `.git/aimhooman` can commit; `uninstall --purge-state` removes one a killed commit left.
 - Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
+- `uninstall` leaves the blank lines in front of its block in `.git/info/exclude` and `.gitignore`; it removed them.
 - A lock held by a live process is no longer taken for a dead one under another time zone or locale, and this release and 0.7.3 keep each other's holder while its process lives.
 - A hook whose pinned Node no longer starts says to run `aimhooman init`; it showed only the loader's error.
 - The agent guard no longer fails with "posix.join is not a function" on `cd .git && ls > out.txt`.

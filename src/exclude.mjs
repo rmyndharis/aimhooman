@@ -113,14 +113,12 @@ function blockLines(existing, range) {
         .filter(Boolean);
 }
 
+// What stands in front of the block is the user's, blank lines too: it stays as it is.
 function stripBlock(s) {
     const range = managedRange(s);
     if (!range) return s;
     const { start, end } = range;
-    let before = s.slice(0, start).replace(/\n+$/, '');
-    if (before) before += '\n';
-    const rest = s.slice(end + END.length).replace(/^\r?\n/, '');
-    return before + rest;
+    return s.slice(0, start) + s.slice(end + END.length).replace(/^\r?\n/, '');
 }
 
 // The user's lines can be in any encoding, so the file is read and written as latin1: one

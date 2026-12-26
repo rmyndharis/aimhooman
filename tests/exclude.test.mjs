@@ -131,7 +131,8 @@ test('the lines around the managed block keep their bytes, whatever their encodi
     const file = join(dir, 'exclude');
     const patterns = ['.caf\u00e9/**', '.two/**'];
     try {
-        for (const own of [Buffer.from('caf\u00e9/\n', 'latin1'), Buffer.from('caf\u00e9/\n'), Buffer.from('one\r\ntwo\r\n')]) {
+        // Blank lines at the end of them are lines too.
+        for (const own of [Buffer.from('caf\u00e9/\n', 'latin1'), Buffer.from('caf\u00e9/\n'), Buffer.from('one\r\ntwo\r\n'), Buffer.from('one\n\n\n'), Buffer.from('\n')]) {
             writeFileSync(file, own);
             applyExclude(file, patterns.slice(0, 1));
             applyExclude(file, patterns);
@@ -141,6 +142,11 @@ test('the lines around the managed block keep their bytes, whatever their encodi
             removeExclude(file);
             assert.equal(readFileSync(file).compare(own), 0, 'removed');
         }
+        // The block starts on a line of its own, so a last line without an end gets one, and keeps it.
+        writeFileSync(file, 'one');
+        applyExclude(file, patterns);
+        removeExclude(file);
+        assert.equal(readFileSync(file, 'utf8'), 'one\n');
         // An editor that writes the whole file with \r\n ends the block with one too.
         writeFileSync(file, 'one\n');
         applyExclude(file, patterns);
