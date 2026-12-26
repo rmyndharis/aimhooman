@@ -124,7 +124,7 @@ function matchGlob(tokens, input) {
                 const character = input[index];
                 if ((token.type === 'literal' && character === token.value)
                     || (token.type === 'any' && character !== '/')
-                    || (token.type === 'class' && token.regexp.test(character))) {
+                    || (token.type === 'class' && character !== '/' && token.regexp.test(character))) {
                     next[index + 1] = 1;
                 }
             }
@@ -497,13 +497,15 @@ export function matchesPath(rule, p) {
     return !rule.exceptRes.some((re) => re.test(candidate));
 }
 
-export function matchesContent(rule, line, path) {
-    if (rule.kind === 'code') {
-        const normalized = normalizeGitPath(path);
-        const candidate = rule.pathCaseInsensitive ? normalized.toLowerCase() : normalized;
-        if (rule.pathRes.length && !rule.pathRes.some((re) => re.test(candidate))) return false;
-        if (rule.exceptRes.some((re) => re.test(candidate))) return false;
-    }
+// Whether a code rule is one for this file. The answer is the same for every line of the file.
+export function coversPath(rule, path) {
+    const normalized = normalizeGitPath(path);
+    const candidate = rule.pathCaseInsensitive ? normalized.toLowerCase() : normalized;
+    if (rule.pathRes.length && !rule.pathRes.some((re) => re.test(candidate))) return false;
+    return !rule.exceptRes.some((re) => re.test(candidate));
+}
+
+export function matchesContent(rule, line) {
     const input = String(line);
     if (rule.source === 'local' && input.length > MAX_LOCAL_MATCH_INPUT) return false;
     return rule.contentRes.some((re) => re.test(input));

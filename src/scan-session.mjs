@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { gitBuf } from './gitx.mjs';
-import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { gitEnvironment, childLimit } from './git-environment.mjs';
 
 export const DEFAULT_SCAN_LIMITS = Object.freeze({
     maxFileBytes: 2 << 20,
@@ -343,7 +343,7 @@ function collectLineRanges(repo, entries) {
                 cwd: repo.root,
                 env,
                 encoding: 'utf8',
-                timeout: GIT_TIMEOUT_MS,
+                ...childLimit(),
                 maxBuffer: 16 * 1024 * 1024,
                 stdio: ['pipe', 'pipe', 'pipe'],
             });

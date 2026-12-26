@@ -2659,6 +2659,40 @@ test('a moved Node pin stops the operation while a Node exists to run the remedy
     }
 });
 
+// The pinned file is there and no longer starts: a library it loads went with an upgrade of
+// another package. The loader says what is missing and nothing of the remedy.
+test('a Node pin that no longer starts stops the operation and names the remedy', { skip: process.platform === 'win32' }, () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-broken-node-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const { root, hookPath } = repoWithMovedNodePin(base);
+            const broken = join(base, 'node');
+            writeFileSync(broken, '#!/bin/sh\necho "dyld: Library not loaded" >&2\nkill -ABRT $$\n');
+            chmodSync(broken, 0o755);
+            writeFileSync(hookPath, readFileSync(hookPath, 'utf8').replace(/^AIMHOOMAN_NODE=.*$/m, `AIMHOOMAN_NODE='${broken}'`));
+            const out = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: dirname(process.execPath) },
+            });
+            assert.equal(out.status, 134, 'the status of the interpreter is the hook\'s');
+            assert.match(out.stderr, /pinned Node interpreter did not finish/);
+            assert.match(out.stderr, /aimhooman init/);
+            // A CLI that ran and refused has said why itself.
+            writeFileSync(broken, '#!/bin/sh\nexit 10\n');
+            const refused = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: dirname(process.execPath) },
+            });
+            assert.equal(refused.status, 10);
+            assert.doesNotMatch(refused.stderr, /did not finish/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 test('a moved Node pin allows the operation when no Node exists to run the remedy', () => {
     const base = mkdtempSync(join(tmpdir(), 'aim-hooks-no-node-'));
     try {
@@ -2710,6 +2744,12 @@ test('commit-msg fast path skips the Node spawn only with a clean message, no lo
             const anchored = drive();
             assert.equal(anchored.status, 0, anchored.stderr);
             assert.match(anchored.stderr, /guard unavailable/);
+
+            // A byte that is no UTF-8 in front of the anchor hides it from no search.
+            writeFileSync(message, Buffer.concat([Buffer.from([0x75, 0x70, 0x20, 0xff, 0xfe, 0x20]), Buffer.from('Co-authored-by: Claude <noreply@anthropic.com>\n')]));
+            const bytes = drive();
+            assert.equal(bytes.status, 0, bytes.stderr);
+            assert.match(bytes.stderr, /guard unavailable/);
 
             // A local pack can declare message rules the anchors do not cover,
             // so its mere presence disables the fast path.

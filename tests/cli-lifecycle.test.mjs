@@ -479,6 +479,23 @@ test('a non-regular exclude file still fails the uninstall loudly', {
     }
 });
 
+test('an override that no path can match is not reported as recorded', () => {
+    const repo = createRepo('clean');
+    try {
+        for (const command of ['allow', 'deny']) {
+            for (const path of [join(repo.root, 'AGENTS.md'), '../AGENTS.md', 'docs/../AGENTS.md']) {
+                const result = run(repo, [command, path]);
+                assert.equal(result.status, 20, `${command} ${path}: ${result.stdout}`);
+                assert.match(result.stderr, /named from the root of the repository/);
+            }
+        }
+        const overrides = jsonOutput(run(repo, ['override', 'list', '--json']));
+        assert.deepEqual([overrides.allow, overrides.deny], [[], []]);
+    } finally {
+        cleanup(repo);
+    }
+});
+
 test('override list, replacement, removal, reset, and path normalization are stable', () => {
     const repo = createRepo('clean');
     try {
@@ -1531,6 +1548,39 @@ test('status and doctor name a dispatcher an earlier release wrote, and init ref
     }
 });
 
+// A commit-msg dispatcher from an earlier release looks for fewer tools: it leaves a message
+// this release would repair, and the final guard stops the commit. The refusal says which
+// command brings the hooks up to date.
+test('a commit the final guard stops names hooks an earlier release wrote', () => {
+    const repo = createRepo('clean');
+    try {
+        writeFileSync(join(repo.root, 'a.txt'), 'a\n');
+        git(repo, ['add', 'a.txt']);
+        const message = 'Add a file\n\nCo-authored-by: Amp <amp@ampcode.com>';
+        const hook = join(repo.root, '.git', 'hooks', 'commit-msg');
+        const current = readFileSync(hook, 'utf8');
+        const placeholder = '0'.repeat(64);
+        const older = current
+            .replace(/^# aimhooman-hook-fingerprint: .*$/m, `# aimhooman-hook-fingerprint: ${placeholder}`)
+            .replace('ampcode|amp-thread|[^a-z]amp|', '');
+        assert.notEqual(older.length, current.length, 'the dispatcher holds the anchors this test takes out');
+        writeFileSync(hook, older.replace(placeholder, createHash('sha256').update(older).digest('hex')), { mode: 0o755 });
+
+        const stopped = commitWithHooks(repo, ['-m', message]);
+        assert.notEqual(stopped.status, 0);
+        assert.match(stopped.stderr, /was rejected before refs changed/);
+        assert.match(stopped.stderr, /hooks were written by an earlier release; run 'aimhooman init'/);
+
+        assert.equal(run(repo, ['init']).status, 0);
+        const repaired = commitWithHooks(repo, ['-m', message]);
+        assert.equal(repaired.status, 0, repaired.stderr);
+        assert.doesNotMatch(repaired.stderr, /earlier release/);
+        assert.doesNotMatch(git(repo, ['log', '-1', '--format=%B']), /ampcode/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
 test('init requires Git 2.28 while accepting vendor suffixes, and doctor reports an old runtime', {
     skip: process.platform === 'win32',
 }, () => {
@@ -1583,6 +1633,59 @@ test('init requires Git 2.28 while accepting vendor suffixes, and doctor reports
         assert.match(result.stdout, /x runtime .*Git 2\.28\.0\+ required/);
     } finally {
         cleanup(oldRepo, supportedRepo);
+    }
+});
+
+test('no diff setting hides a staged artifact from the hooks', () => {
+    // git diff leaves out what these settings tell it to, and the worktree of an agent that
+    // was added is a submodule to it.
+    const settings = {
+        'diff.ignoreSubmodules': [['diff.ignoreSubmodules', 'all']],
+        'diff.external': [['diff.external', 'true'], ['diff.trustExitCode', 'true']],
+        '.gitmodules': [],
+    };
+    for (const [name, config] of Object.entries(settings)) {
+        const repo = createRepo('clean');
+        try {
+            const worktree = join(repo.root, '.claude/worktrees/one');
+            mkdirSync(worktree, { recursive: true });
+            git(repo, ['init', '-q', worktree]);
+            git(repo, ['-C', worktree, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'inner']);
+            for (const [key, value] of config) git(repo, ['config', key, value]);
+            if (name === '.gitmodules') writeFileSync(join(repo.root, '.gitmodules'), '[submodule "one"]\n\tpath = .claude/worktrees/one\n\turl = ./one\n\tignore = all\n');
+            const stage = () => {
+                writeFileSync(join(repo.root, 'app.js'), `${Math.random()}\n`);
+                git(repo, ['add', '-f', '.'], { stdio: 'pipe' });
+            };
+            stage();
+            git(repo, ['commit', '-q', '-m', 'Add the app'], { stdio: 'pipe' });
+            assert.doesNotMatch(git(repo, ['ls-tree', '-r', '--name-only', 'HEAD']), /\.claude/, `${name}: unstaged by pre-commit`);
+            stage();
+            assert.throws(() => git(repo, ['commit', '-q', '--no-verify', '-m', 'Add more'], { stdio: 'pipe' }), /\.claude\/worktrees\/one/, `${name}: refused by the final guard`);
+        } finally {
+            cleanup(repo);
+        }
+    }
+});
+
+test('a user who cannot write to the state directory can still commit', {
+    skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, () => {
+    // The second user of a shared clone: init made .git/aimhooman theirs to read only.
+    const repo = createRepo('clean');
+    const state = join(repo.root, '.git', 'aimhooman');
+    try {
+        chmodSync(state, 0o500);
+        for (const [message, kept] of [['Move the cursor', 'Move the cursor'], [ATTRIBUTION, ATTRIBUTION.split('\n')[0]]]) {
+            writeFileSync(join(repo.root, 'app.js'), `${message}\n`);
+            git(repo, ['add', 'app.js']);
+            git(repo, ['commit', '-q', '-m', message]);
+            assert.equal(git(repo, ['log', '-1', '--format=%B']).trim(), kept);
+        }
+        assert.deepEqual(readdirSync(join(repo.root, '.git')).filter((name) => /index-/.test(name)), []);
+    } finally {
+        chmodSync(state, 0o700);
+        cleanup(repo);
     }
 });
 
@@ -1651,12 +1754,19 @@ test('--purge-state removes a message backup left in a linked worktree', () => {
         const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
         const bak = join(common, 'worktrees', 'linked', 'COMMIT_EDITMSG.aimhooman-bak');
         assert.ok(existsSync(bak), 'the linked worktree strip should leave a backup');
+        // A commit killed while its message was judged leaves the index it read the tree with.
+        const left = [common, dirname(bak)].map((dir) => join(dir, 'aimhooman-index-killed'));
+        for (const dir of left) {
+            mkdirSync(dir);
+            writeFileSync(join(dir, 'index'), 'x');
+        }
 
         // Uninstalling from the main worktree disarms the linked one too, so its
         // residue has to go with it or "state purged" is false.
         const purged = run(repo, ['uninstall', '--purge-state']);
         assert.equal(purged.status, 0, purged.stderr);
         assert.equal(existsSync(bak), false, 'the linked worktree backup survived --purge-state');
+        for (const dir of left) assert.equal(existsSync(dir), false, `${dir} survived --purge-state`);
     } finally {
         rmSync(linkedBase, { recursive: true, force: true });
         cleanup(repo);

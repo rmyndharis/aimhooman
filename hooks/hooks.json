@@ -20,7 +20,8 @@
                     {
                         "type": "command",
                         "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/aimhooman.mjs\" hook pre-tool-use",
-                        "timeout": 60
+                        "timeout": 60,
+                        "onFailure": "block"
                     }
                 ]
             }

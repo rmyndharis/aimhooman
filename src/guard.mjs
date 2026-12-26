@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { gitEnvironment, GIT_TIMEOUT_MS } from './git-environment.mjs';
+import { gitEnvironment, childLimit } from './git-environment.mjs';
 import {
     introducedCommits,
     stagedPaths,
@@ -573,7 +573,7 @@ function commitTree(repo, revision) {
             env: gitEnvironment(),
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: GIT_TIMEOUT_MS,
+            ...childLimit(),
         }).trim();
     } catch {
         return null;

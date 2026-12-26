@@ -20,6 +20,8 @@ recommend instead.
 | `attribution.copilot-coauthor` | copilot | ai-attribution | message | block | block | allow | Unwanted AI co-author attribution (Copilot). |
 | `attribution.codex-coauthor` | codex | ai-attribution | message | block | block | allow | Unwanted AI co-author attribution (Codex). |
 | `attribution.cursor-coauthor` | cursor | ai-attribution | message | block | block | allow | Unwanted AI co-author attribution (Cursor). |
+| `attribution.tool-coauthor` | generic | ai-attribution | message | block | block | allow | Unwanted AI co-author attribution (aider, Amp, Crush, Qwen Code). |
+| `attribution.tool-trailer` | generic | ai-attribution | message | block | block | allow | Unwanted AI tool trailer in the message. |
 | `attribution.bot-coauthor` | generic | ai-attribution | message | review | review | allow | Unwanted bot co-author attribution. |
 | `attribution.generated-with` | generic | ai-attribution | message | block | block | allow | Unwanted AI generation attribution in the message. |
 | `attribution.ai-noreply` | generic | ai-attribution | message | review | review | allow | AI service noreply email in the message. |
@@ -31,6 +33,7 @@ recommend instead.
 | `copilot.session-state` | copilot | ephemeral-state | path | block | block | block | Copilot local state is not repository content. |
 | `cursor.session-state` | cursor | ephemeral-state | path | block | block | block | Cursor session artifacts are local, not repository content. |
 | `aider.history` | aider | ephemeral-state | path | block | block | block | Aider chat history and caches are local, not repository content. |
+| `crush.session-state` | generic | ephemeral-state | path | block | block | block | Crush sessions, logs, and saved plans are local, not repository content. |
 | `specstory.history` | specstory | ephemeral-state | path | block | block | block | SpecStory history and session state are local, not repository content. |
 | `continue.sessions` | continue | ephemeral-state | path | block | block | block | Continue session artifacts are local, not repository content. |
 | `generic.agent-instructions` | generic | ambiguous-instructions | path | review | block | review | Agent instruction files may be intentional team config. Review before committing. |

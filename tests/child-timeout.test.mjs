@@ -68,15 +68,15 @@ function lineOf(source, index) {
 // the name to the nearest declaration ABOVE the call. Nearest-preceding is not a real
 // scope model — a parameter named like an earlier local still resolves to that local —
 // so a name declared more than once is treated as unresolvable and fails the gate.
-function setsTimeout(source, call) {
-    if (/\btimeout\s*:/.test(stripComments(call.text))) return true;
+function setsTimeout(source, call, timeout = /\btimeout\s*:|\.\.\.childLimit\(/) {
+    if (timeout.test(stripComments(call.text))) return true;
     const passed = call.text.match(/,\s*([A-Za-z_$][\w$]*)\s*,?\s*\)$/);
     if (!passed) return false;
     const declarations = source.slice(0, call.index).match(
         new RegExp(`\\b(?:const|let|var)\\s+${passed[1]}\\s*=\\s*\\{[\\s\\S]*?\\n\\s*\\};`, 'g'),
     );
     if (declarations?.length !== 1) return false;
-    return /\btimeout\s*:/.test(stripComments(declarations[0]));
+    return timeout.test(stripComments(declarations[0]));
 }
 
 // execFileSync has no default timeout, so a child that never exits blocks its caller
@@ -94,6 +94,20 @@ test('every execFileSync in src/ and bin/ sets a timeout', () => {
     }
     assert.ok(checked >= 20, `expected to inspect the known call sites, saw ${checked}`);
     assert.deepEqual(offenders, [], `execFileSync without a timeout:\n${offenders.join('\n')}`);
+});
+
+// The agent hook has to answer before its host stops waiting, so a child it starts may run
+// only for what is left of that time, and is then stopped whether it agrees or not. src/ is
+// what the hook loads; the calls in bin/ belong to the other commands.
+test('every execFileSync in src/ is stopped by the time the hook has left', () => {
+    const offenders = [];
+    for (const [path, source] of guardedSources()) {
+        if (!path.startsWith('src/')) continue;
+        for (const call of callArguments(source, path)) {
+            if (!setsTimeout(source, call, /\.\.\.childLimit\(/)) offenders.push(`${path}:${lineOf(source, call.index)}`);
+        }
+    }
+    assert.deepEqual(offenders, [], `execFileSync with a limit of its own:\n${offenders.join('\n')}`);
 });
 
 // Match the import rather than call text: `.exec(` on a RegExp is unrelated to

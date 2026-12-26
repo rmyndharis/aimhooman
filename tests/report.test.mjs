@@ -174,6 +174,8 @@ test('human report escapes control characters in paths', () => {
     const cr = human([{ ...nonSecret, path: 'weird\rname', text: 'bell\x07end\x7f' }], 'professional');
     assert.match(cr, /weird\\rname/);
     assert.match(cr, /bell\\x07end\\x7f/);
+    // U+009B opens an escape sequence too, in a terminal that reads the C1 controls.
+    assert.match(human([{ ...nonSecret, path: 'odd\u009b2Kname' }], 'professional'), /odd\\x9b2Kname/);
 });
 
 test('incomplete-scan message escapes control characters in skipped paths', () => {

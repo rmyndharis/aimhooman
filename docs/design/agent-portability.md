@@ -60,6 +60,28 @@ aimhooman emits one JSON object that satisfies every host: Claude and Codex read
 `hookSpecificOutput.permissionDecision`, Copilot reads the top-level
 `permissionDecision`. No host detection is needed.
 
+## Hook time
+
+A host that gets no answer in time runs the tool call, so the guard answers before its
+host stops waiting. A check has four fifths of the timeout in the host file, and a command
+whose check is not done by then is refused: 60 seconds in `hooks/hooks.json`, 30 in
+`.github/hooks/aimhooman.json`, which passes its number to the hook in
+`AIMHOOMAN_HOOK_SECONDS`. If you change the timeout in a host file, set that variable to
+the same number where the hook runs. A tool that runs no command is never refused for time.
+
+A copy of `.github/hooks/aimhooman.json` from 0.7.3 or earlier sets 5 seconds and passes
+nothing, so a Copilot payload that comes without the variable has 5: copy the new file
+into a repository that has the old one. A refusal for time says so there.
+
+The guard cannot answer when it cannot run: `node` is missing, the hook fails before it has
+read the payload, or a child it waits for cannot be killed. `hooks/hooks.json` therefore
+sets `onFailure` to `block` on the guard, and Claude Code 2.1.295 or later then blocks the
+tool call where it used to run it. A `node` that is missing or cannot run the hook blocks
+every tool call until it is fixed or the plugin is turned off. Earlier versions ignore the
+key, and so does Codex 0.166.0, which reads the same file. The Copilot CLI has no such
+setting: it refuses a tool call when the hook exits with an error, and runs it when the
+hook runs out of time.
+
 ## The `--no-verify` gap
 
 `git commit --no-verify` skips the ordinary `pre-commit` and `commit-msg` hooks.

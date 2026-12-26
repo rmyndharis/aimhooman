@@ -13,9 +13,9 @@
       {
         "type": "command",
         "matcher": ".*",
-        "bash": "if command -v aimhooman >/dev/null 2>&1; then aimhooman hook pre-tool-use; else exit 0; fi",
-        "powershell": "if (Get-Command aimhooman -ErrorAction SilentlyContinue) { & aimhooman hook pre-tool-use; exit $LASTEXITCODE } else { exit 0 }",
-        "timeoutSec": 5
+        "bash": "if command -v aimhooman >/dev/null 2>&1; then AIMHOOMAN_HOOK_SECONDS=30 aimhooman hook pre-tool-use; else exit 0; fi",
+        "powershell": "if (Get-Command aimhooman -ErrorAction SilentlyContinue) { $env:AIMHOOMAN_HOOK_SECONDS = '30'; & aimhooman hook pre-tool-use; exit $LASTEXITCODE } else { exit 0 }",
+        "timeoutSec": 30
       }
     ]
   }

@@ -97,8 +97,9 @@ refuse it. `strict` refuses a line it cannot read whole.
 
 What stays refused is what can actually get past the scan. Git as a pipe sink
 (`cat patch | git apply`) reads stdin, which can drive `apply`/`am`/`hash-object`.
-Pipe-to-shell, subshells, `eval`, command substitution, and readers that execute their
-own input stay opaque. `git commit --no-verify`, an explicit `core.hooksPath` override,
+Pipe-to-shell, `eval`, `source`, and readers that execute their own input stay opaque. A
+subshell, a group, a loop or a substitution is judged by the commands in it, except under
+`strict`, which refuses them. `git commit --no-verify`, an explicit `core.hooksPath` override,
 and `git push` refuse on the tiers that own them. The boundary that decides whether a
 commit is scanned is the pre-commit and reference-transaction hook, never a denial of the
 shell line that reads the repo. Refusing the read taught agents to drop the `&&` gate
@@ -107,8 +108,9 @@ rather than run the command on its own, which is the friction this tier exists t
 ### Components
 
 1. **Rule catalog** — `rules/paths.json`, `rules/attribution.json`,
-   `rules/markers.json`. Covers Claude, Codex, Copilot, Cursor, Aider, SpecStory,
-   Continue, Playwright MCP, Remember, and Superpowers.
+   `rules/markers.json`. Covers Claude, Codex, Copilot, Cursor, Aider, Crush, SpecStory,
+   Continue, Playwright MCP, Remember, and Superpowers, and the attribution lines of Amp
+   and Qwen Code.
    Community extends via PR (core); personal extensions via
    `<common-git-dir>/aimhooman/rules/*.json` (local, shared by linked worktrees,
    loaded after core, and only able to add restrictions).
@@ -119,8 +121,8 @@ rather than run the command on its own, which is the friction this tier exists t
 3. **Git boundary** — the `pre-commit` hook scans staged paths; for any AI
    artifact it removes it from the index, then lets the commit proceed only when
    that repair succeeds. `commit-msg` removes complete exact high-confidence attribution lines
-   (on `clean`), keeps them (on `compliance`), or blocks (on `strict`). An unterminated
-   exact final line stops unchanged; broader attribution candidates remain review notices.
+   (on `clean`), keeps them (on `compliance`), or blocks (on `strict`); broader attribution
+   candidates remain review notices.
    `commit-msg` evaluates the message and full snapshot against a pinned would-be
    tree. The `reference-transaction` hook checks guard integrity during Git
    2.54's early `preparing` callback, then independently scans every introduced

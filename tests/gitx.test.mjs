@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync, mkdirSync, symlinkSync, truncateSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync, mkdirSync, symlinkSync, truncateSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import {
     GitRevisionError,
     GitTargetReadError,
@@ -11,6 +11,7 @@ import {
     fetchedCommit,
     fetchHeadObjects,
     fetchHeld,
+    gitBuf,
     introducedCommits,
     localCommitters,
     mergeHeads,
@@ -25,6 +26,7 @@ import {
     trackedEntries,
     unmergedPaths,
     unstagePaths,
+    withIndexFromTree,
 } from '../src/gitx.mjs';
 import { loadConfig, loadOverrides, saveConfig, saveOverrides } from '../src/state.mjs';
 import { newEngine } from '../src/scan.mjs';
@@ -132,6 +134,58 @@ test('unstagePaths removes paths from the index', () => {
         assert.equal(stagedPaths(repo).length, 2);
         unstagePaths(repo, ['.playwright-mcp/trace.json']);
         assert.equal(stagedPaths(repo).length, 1);
+    } finally {
+        process.chdir(realCwd);
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A name is read as UTF-8, with a mark in the place of each byte that is none. Git is handed
+// the bytes the index holds, with a HEAD and without one.
+test('unstagePaths removes a path whose name is not UTF-8', () => {
+    for (const withHead of [true, false]) {
+        const dir = withHead ? freshRepo() : mkdtempSync(join(tmpdir(), 'aim-gitx-bytes-'));
+        if (!withHead) execFileSync('git', ['init', '-q'], { cwd: dir });
+        const realCwd = process.cwd();
+        process.chdir(dir);
+        try {
+            writeFileSync(join(dir, 'notes.md'), 'xx');
+            execFileSync('git', ['add', 'notes.md'], { cwd: dir });
+            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: '{}', encoding: 'utf8' }).trim();
+            const name = Buffer.concat([Buffer.from('.claude/session-'), Buffer.from([0xff]), Buffer.from('.json')]);
+            execFileSync('git', ['update-index', '-z', '--index-info'], {
+                cwd: dir, input: Buffer.concat([Buffer.from(`100644 ${blob}\t`), name, Buffer.from([0])]),
+            });
+            const repo = openRepo();
+            assert.deepEqual(stagedPaths(repo).sort(), ['.claude/session-\uFFFD.json', 'notes.md']);
+            unstagePaths(repo, ['.claude/session-\uFFFD.json']);
+            assert.deepEqual(stagedPaths(repo), ['notes.md'], `with HEAD: ${withHead}`);
+        } finally {
+            process.chdir(realCwd);
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// A commit killed while its message was judged cannot remove its temporary index. The next
+// check removes one that is older than any check runs, and leaves one that may be in use.
+test('a temporary index a killed check left is removed by a later one', () => {
+    const dir = freshRepo();
+    const realCwd = process.cwd();
+    process.chdir(dir);
+    try {
+        const repo = openRepo();
+        const old = join(repo.gitDir, 'aimhooman-index-killed');
+        const live = join(repo.gitDir, 'aimhooman-index-in-use');
+        for (const left of [old, live]) {
+            mkdirSync(left);
+            writeFileSync(join(left, 'index'), 'x');
+        }
+        const yesterday = new Date(Date.now() - 24 * 3600 * 1000);
+        utimesSync(old, yesterday, yesterday);
+        const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).trim();
+        assert.equal(withIndexFromTree(repo, tree, () => 'ran'), 'ran');
+        assert.deepEqual(readdirSync(repo.gitDir).filter((name) => name.startsWith('aimhooman-index-')), ['aimhooman-index-in-use']);
     } finally {
         process.chdir(realCwd);
         rmSync(dir, { recursive: true, force: true });
@@ -426,9 +480,10 @@ test('unstagePaths restores tracked files rather than deleting them when the pat
         }
         const pathspecs = Buffer.from(paths.join('\0') + '\0');
         assert.ok(pathspecs.length > 65536, 'fixture must exceed the 64 KiB pipe buffer');
-        const stage = () => execFileSync('git', [
+        // Through gitBuf, which hands Git an input of this length as a file.
+        const stage = () => gitBuf([
             '--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul',
-        ], { cwd: dir, input: pathspecs });
+        ], dir, pathspecs);
 
         stage();
         commit(dir, 'track the fixture');
@@ -458,10 +513,10 @@ test('unstagePaths streams a path collection larger than the Windows command-lin
             writeFileSync(join(dir, path), 'x');
         }
         const pathspecs = Buffer.from(paths.join('\0') + '\0');
-        execFileSync('git', [
+        gitBuf([
             '--literal-pathspecs', 'add',
             '--pathspec-from-file=-', '--pathspec-file-nul',
-        ], { cwd: dir, input: pathspecs });
+        ], dir, pathspecs);
 
         const repo = openRepo(dir);
         assert.equal(stagedPaths(repo).length, paths.length);
@@ -551,6 +606,24 @@ test('creating a branch still scans commits that no local branch reaches', () =>
             { oldObjectId: ZERO, newObjectId: orphan, ref: 'refs/heads/feature' },
         ]);
         assert.deepEqual(introduced, [orphan], 'an unreached commit must still be scanned');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a new branch is measured against any number of branches', () => {
+    // As arguments the tips ran out of room, at about 780 branches on Windows.
+    const dir = freshRepo();
+    try {
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const tree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const made = git(dir, ['commit-tree', tree, '-p', base, '-m', 'made here']);
+        writeFileSync(join(dir, '.git/packed-refs'), Array.from({ length: 60_000 }, (_, at) => `${base} refs/heads/b${at}\n`).join(''));
+
+        const introduced = introducedCommits(openRepo(dir), [
+            { oldObjectId: ZERO, newObjectId: made, ref: 'refs/heads/feature' },
+        ]);
+        assert.deepEqual(introduced, [made]);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -763,10 +836,7 @@ test('any number of hand-made refs leaves what a fetch recorded counting, and wh
         const forged = git(dir, ['commit-tree', tree, '-p', base, '-m', 'forged']);
         git(dir, ['update-ref', '-m', FETCHED, 'refs/remotes/origin/main', oid]);
         const names = Array.from({ length: 1500 }, (_, index) => `refs/remotes/origin/stale/${'x'.repeat(40)}-${index}`);
-        execFileSync('git', ['update-ref', '--stdin'], {
-            cwd: dir,
-            input: names.map((name) => `create ${name} ${forged}\n`).join(''),
-        });
+        gitBuf(['update-ref', '--stdin'], dir, names.map((name) => `create ${name} ${forged}\n`).join(''));
         assert.deepEqual(fetchEvidence(openRepo(dir)), [oid]);
         assert.equal(fetchedCommit(openRepo(dir), oid), true);
         assert.equal(fetchedCommit(openRepo(dir), forged), false);
@@ -861,6 +931,18 @@ test('FETCH_HEAD lists what another repository sent and leaves out what this one
             '',
         ].join('\n'));
         assert.deepEqual(fetchHeadObjects(repo), ['1'.repeat(40), '2'.repeat(40), '3'.repeat(40)]);
+
+        // Git records an address without its .git, and reads a % that escapes nothing as itself.
+        const named = join(dir, '100%/here.git');
+        execFileSync('git', ['init', '-q', named]);
+        const here = openRepo(named);
+        writeFileSync(join(here.gitDir, 'FETCH_HEAD'), [
+            sent('a', join(dir, '100%/here')), sent('b', '../here'),
+            sent('c', `file://${dir}/100%/here`), sent('d', `file://${dir}/100%25/here`),
+            sent('1', `file://${dir}/100%/there`),
+            '',
+        ].join('\n'));
+        assert.deepEqual(fetchHeadObjects(here), ['1'.repeat(40)]);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
@@ -959,6 +1041,53 @@ test('unstagePaths removes its pathspec file when git rejects the pathspec', () 
             else process.env[name] = value;
         }
         rmSync(scratch, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// An input longer than a pipe surely takes is written while Git reads it, and on macOS that
+// write now and then does not end before the time of the call is over: of 9,000 calls each,
+// none did so with 16 KB, 20 with 64 KB and 10 with 200 KB, and none with a file.
+test('an input too long for a pipe reaches Git as a file that has no name', { skip: process.platform === 'win32' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-gitx-fed-'));
+    const saved = { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR };
+    const open = () => readdirSync('/dev/fd').length;
+    try {
+        mkdirSync(join(dir, 'tmp'));
+        // In the place of Git: what its input is, how many bytes it reads from it, and how many
+        // entries the temporary directory has while it runs.
+        writeFileSync(join(dir, 'git'), '#!/bin/sh\nif [ -f /dev/stdin ]; then printf "file "; else printf "pipe "; fi\ncat | wc -c | tr -d " \\n"\nprintf " %s" "$(ls "$TMPDIR" | wc -l | tr -d " ")"\n');
+        chmodSync(join(dir, 'git'), 0o755);
+        Object.assign(process.env, { PATH: `${dir}${delimiter}${saved.PATH}`, TMPDIR: join(dir, 'tmp') });
+        const before = open();
+        // A text is its bytes on either way in.
+        assert.equal(String(gitBuf([], dir, 'é'.repeat(4096))), 'pipe 8192 0');
+        // No entry while Git runs: a check that the hook's deadline cuts off runs no finally
+        // block, and would leave one.
+        assert.equal(String(gitBuf([], dir, Buffer.alloc(8193, 'a'))), 'file 8193 0');
+        assert.equal(String(gitBuf([], dir, 'é'.repeat(4097))), 'file 8194 0');
+        assert.equal(open(), before, 'the file of an input is closed after the call');
+        // Where no file can be made, through the pipe as before.
+        process.env.TMPDIR = join(dir, 'missing');
+        assert.equal(String(gitBuf([], dir, Buffer.alloc(8193, 'a'))), 'pipe 8193 0');
+    } finally {
+        for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('a long input is read whole by Git, and what Git says of one it refuses is kept', () => {
+    const dir = freshRepo();
+    try {
+        const content = Buffer.from('a line of the input\n'.repeat(20000));
+        writeFileSync(join(dir, 'same.txt'), content);
+        const expected = execFileSync('git', ['hash-object', '--no-filters', 'same.txt'], { cwd: dir, encoding: 'utf8' });
+        assert.equal(String(gitBuf(['hash-object', '--stdin'], dir, content)), expected);
+        assert.throws(() => gitBuf(['rev-list', '--stdin'], dir, content), (error) => error.status === 128 && /bad revision/.test(String(error.stderr)));
+    } finally {
         rmSync(dir, { recursive: true, force: true });
     }
 });

@@ -108,8 +108,8 @@ git commit -m "ship it"   # guarded automatically
 
 - **AI session/state artifacts**: `.claude/worktrees/`, `.codex/sessions/`, `.aider.chat.history.md`
   — catalog: [docs/catalog.md](docs/catalog.md). Just want the ignore list? [docs/ai-artifacts.gitignore](docs/ai-artifacts.gitignore).
-- **AI attribution** in commit messages (`Co-authored-by:` an AI, "Generated with" lines, AI noreply trailers) and **AI markers** left in code.
-- **Review-required** files: `.aimhooman.json`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`.
+- **AI attribution** in commit messages (`Co-authored-by:` or `Assisted-by:` an AI, "Generated with" lines, session links, AI noreply trailers) and **AI markers** left in code.
+- **Review-required** files: `.aimhooman.json`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CRUSH.md`, `QWEN.md`, `.github/copilot-instructions.md`, `.github/instructions/`, and the rule files of Cursor, Cline, Windsurf and Kiro.
 
 Secret scanning is out of scope since v0.3.0 — [docs/secrets.md](docs/secrets.md) has the why and the gitleaks setup.
 
