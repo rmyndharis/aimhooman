@@ -169,11 +169,41 @@ const GLOB_GROUP = /(?<=[\w./\]*?~@+!-])\([^()\s;&<>`$'"]+\)|(?<![\w$=<>()])\([^
 // Whether the text being read has its groups read as globs already, as code inside it then has.
 let groupsAreGlobs = false;
 
-// A bare text with each such group as the * it can be.
+// What a group is read for: the names of the hooks, the config and aimhooman's own, and the words
+// that skip or loosen them.
+const GROUPED_NAMES = [
+    ...MANAGED_HOOKS, '.git', 'git', 'hooks', 'modules', 'worktrees', 'config', 'config.worktree', '.gitconfig', 'gitconfig', '.config',
+    '.aimhooman', 'aimhooman', '.aimhooman.json', 'core.hookspath', '-n', '--no-ver', '--no-veri', '--no-verif', '--no-verify',
+    'allow', 'deny', 'init', 'override', 'policy-review', 'review', 'uninstall',
+];
+
+// A bare text with each such group as the * it can be, or the text itself where none of them can
+// make one of those names: open(p) in the Python a heredoc holds is worth no second reading.
 function withGroupsAsGlobs(text) {
     if (!text.includes('(')) return text;
     const marks = quoting(text);
-    return text.replace(GLOB_GROUP, (all, at) => (marks[at] ? all : '*'));
+    let globbed = '';
+    let from = 0;
+    const stars = [];
+    for (const { 0: group, index } of text.matchAll(GLOB_GROUP)) {
+        if (marks[index]) continue;
+        globbed += text.slice(from, index);
+        stars.push(globbed.length);
+        globbed += '*';
+        from = index + group.length;
+    }
+    globbed += text.slice(from);
+    const asked = new Set();
+    return stars.some((at) => {
+        // The part of a path or a word around it. No name is as long as what is looked at on each side.
+        const before = /[^\s/;&|<>(),=:]*$/.exec(globbed.slice(Math.max(0, at - 64), at))[0];
+        const behind = /^[^\s/;&|<>(),=:]*/.exec(globbed.slice(at, at + 64))[0];
+        const part = `${before}${behind}`.replace(/["'\\{}]/g, '').toLowerCase();
+        if (asked.has(part)) return false;
+        asked.add(part);
+        const start = /^[^*?[$`]*/.exec(part)[0];
+        return before.length === 64 || behind.length === 64 || GROUPED_NAMES.some((name) => name.startsWith(start) && matchesName(part, name));
+    }) ? globbed : text;
 }
 
 // A character spelled by its number: \x2e, \u002e, \056.
