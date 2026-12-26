@@ -239,7 +239,7 @@ const SOURCED_COMMAND = /(?:^|[\n;&|(])[^\S\n]*(?:eval|source|\.)\s/;
 const FUNCTION_NAME = /((?:[\s({]|(?:!|do|else|then)(?=\s))*)(?:function(?=[\s({])(?:\s+[^\s(){};&|<>"'$`=]+)*(?:\s*\(\s*\))?|[^\s(){};&|<>"'$`=]+\s*\(\s*\))\s*/gy;
 // NAME=value words where a word begins, and the command word after them on the line, if any.
 const ASSIGNMENTS_BEFORE = /(?<![^\s;&|(){}])((?:[A-Za-z_]\w*=[^\s;&|()`]*[^\S\n]*)+)([^\s;&|()`]+)?/g;
-const SHELL_FUNCTION = /(?:^|[;&\n])[^\S\n]*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{/;
+const SHELL_FUNCTION = /(?:^|[;&\n({]|(?<![\w-])(?:then|do|else)\s)[^\S\n]*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))\s*\{/;
 
 // A payload the parser cannot read in full: substitution, a subshell, brace
 // group or function, control flow, an input redirect, a background job, a
@@ -1038,7 +1038,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
     // runs, so a guarded Git command in it has no known target. Only what it
     // can do to Git counts against the rest of the line; a pager or a test
     // run does not, and neither does a read-only listing such as git branch.
+    // Whether code the line hands to a shell has such a pipe in it.
+    let pipesBelow = false;
     const mergeGitRun = (ran, cwd) => {
+        pipesBelow ||= Boolean(ran.pipesIntoCode || ran.pipesBelow);
         for (const candidate of ran.commands) {
             if (!gitReadOnlyRefCommand(candidate.verb, candidate.args || [])) {
                 if (candidate.verb === 'commit') {
@@ -1319,6 +1322,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             bypassHooks ||= parsed.bypassHooks || environmentRisk.length > 0;
             uncertainShell = true;
             loose.uncertain = true;
+            pipesBelow ||= Boolean(parsed.pipesIntoCode || parsed.pipesBelow);
             // A group, a loop or a job in it is no more than one on the line, once all of it was read.
             const unread = parsed.opaqueCommitHiding && !parsed.shapeOnly;
             loose.opaque ||= parsed.opaqueCommitHiding || Boolean(parsed.unreadable);
@@ -1983,7 +1987,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
             writtenOut = known;
             // A value holds no operator, so this text has the pipes of the line and no other: one
             // that feeds code nothing read there feeds it here. S=e; ls | sed $S is ls | sed e.
-            if (ran.pipesIntoCode) markUncertain();
+            if (ran.pipesIntoCode || (ran.pipesBelow && !pipesBelow)) {
+                markUncertain();
+                prefixRisk = true;
+            }
             // Git that skips its hooks here is the Git read above, where both readings find the
             // same commands. Where they find it in the same place too, it takes that one's place
             // and is judged like the option written out. Elsewhere the one above is marked, and
@@ -2009,7 +2016,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
     }
     // What bash can run from a kept subscript adds the same, each piece read by itself: the text
     // may as well be code for another program, so nothing else in it counts.
-    for (const code of posix && parseDepth === 1 ? keptSubscripts(command) : []) {
+    for (const code of posix ? keptSubscripts(command) : []) {
         mergeGitRun({ commands: guardTamperNotes(parseGitNested(code, initialCwd, posix, environment), true) }, initialCwd);
     }
     // printf, echo -e and the strings of most languages take \x2e, \056 and \u002e for the
@@ -2100,6 +2107,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // and a substitution that was read are not.
         hiddenCode: loose.sink,
         pipesIntoCode,
+        pipesBelow,
         // Opaque only in its shape: programs piped into text filters, a group, a loop, a
         // background job or a substitution, each of whose commands was read. That lends
         // them nothing they lack alone, so it is not a reason to refuse a line that holds no
@@ -2845,6 +2853,7 @@ function closingParen(text, from, nesting = 0) {
     let depth = 1;
     // The depth of each case statement still open: a ) there ends a pattern and closes nothing.
     const cases = [];
+    const braced = [];
     const pending = [];
     const arithmetic = arithmeticReader(text, (line, at) => closingArithmetic(line, at, nesting + 1), nesting + 1);
     const word = wordTracker();
@@ -2885,8 +2894,13 @@ function closingParen(text, from, nesting = 0) {
         } else if (char === 'c' && text.startsWith('case', i) && COMMAND_START.test(text.slice(Math.max(from, i - 16), i))
             && CASE_STATEMENT.test(text.slice(i, i + 512))) {
             cases.push(depth);
-        } else if (char === 'e' && cases.at(-1) === depth && /(?<![\w-])esac(?![\w-])/.test(text.slice(i - 1, i + 5))) {
+            // zsh takes a { } for the in and the esac.
+            braced.push(CASE_STATEMENT.exec(text.slice(i, i + 512))[0].endsWith('{'));
+        } else if (cases.at(-1) === depth && (braced.at(-1)
+            ? char === '}' && /[\s;]/.test(text[i - 1])
+            : char === 'e' && /(?<![\w-])esac(?![\w-])/.test(text.slice(i - 1, i + 5)))) {
             cases.pop();
+            braced.pop();
         } else if (char === '(') {
             depth += 1;
         } else if (char === ')' && cases.at(-1) !== depth) {
@@ -2899,7 +2913,7 @@ function closingParen(text, from, nesting = 0) {
     return -1;
 }
 
-const CASE_STATEMENT = /^case\s+(?:[^\s"'$`]|\$(?!\()|"(?:[^"\\]|\\.)*"|'[^']*'|\$\([^()]*\)|`[^`]*`)+\s+in(?![\w-])/;
+const CASE_STATEMENT = /^case\s+(?:[^\s"'$`]|\$(?!\()|"(?:[^"\\]|\\.)*"|'[^']*'|\$\([^()]*\)|`[^`]*`)+\s+(?:in(?![\w-])|\{)/;
 const COMMAND_START = /(?:^|[\n;&|(){]|(?<![\w-])(?:then|do|else|time|!))\s*$/;
 
 // What follows the ( of a zsh glob qualifier that runs code: an e, then any
@@ -3164,29 +3178,27 @@ function settledSubstitutions(cmd, spans, runs) {
     return settled;
 }
 
-// ( and { group commands without changing what the words inside run, so
-// (git -c core.hooksPath=/dev/null commit) is that commit. The shell splits a
-// parenthesis off a word and this tokenizer does not, so one glued to the first
-// word is taken off, and as many at the end; (( is arithmetic and stays. A lone
-// } or ) only closes a group an earlier unit opened.
-// A unit's words without the grouping of the line around it: the ( that opens a subshell,
-// and the ) a unit holds beyond its own, which ends a subshell an earlier unit opened. It
-// is glued to the last word, so the subcommand of aimhooman uninstall) is uninstall) unless
-// it is taken off.
-function groupedWords(tokens, text) {
-    return stripCommandGrouping(tokens, Math.max(0, -shellSubshellState(text).delta));
-}
-
 // The words of the command a unit runs, and the keywords in front of it: both ( if { ls and
 // time (ls) run ls.
 export function commandWords(input, text, { posix = true } = {}) {
+    // How many ( of the unit an ) of a later one closes, or below zero how many ) it holds that
+    // close one of an earlier unit.
+    const unclosed = posix ? shellSubshellState(text).delta : 0;
+    const read = withoutGrouping(input, unclosed);
+    // The ) of a case pattern closes none.
+    const patterns = posix ? read.keywords.filter((word) => /^[^(]*\)$/.test(word)).length : 0;
+    return patterns ? withoutGrouping(input, unclosed + patterns) : read;
+}
+
+function withoutGrouping(input, unclosed) {
     let { tokens, keywords } = unwrapShellControl(input);
-    tokens = posix ? groupedWords(tokens, text) : stripCommandGrouping(tokens);
+    const open = { count: unclosed };
+    tokens = stripCommandGrouping(tokens, open);
     for (let round = 0; round < MAX_NESTING; round += 1) {
         const control = unwrapShellControl(tokens);
         if (!control.keywords.length) break;
         keywords = [...keywords, ...control.keywords];
-        tokens = stripCommandGrouping(control.tokens);
+        tokens = stripCommandGrouping(control.tokens, open);
     }
     return { tokens, keywords };
 }
@@ -3202,11 +3214,17 @@ function opensGroupLater(line) {
     });
 }
 
-function stripCommandGrouping(tokens, closers = 0) {
+// ( and { group commands without changing what the words inside run, so
+// (git -c core.hooksPath=/dev/null commit) is that commit. The shell splits a parenthesis off a
+// word and this tokenizer does not, so one glued to the first word is taken off, and at the end
+// each ) that closes one, here or in an earlier unit: the subcommand of aimhooman uninstall) is
+// uninstall. Behind a ( that a later unit closes, the ) of "$(cat x)" is the word's own. (( is
+// arithmetic and stays. A lone } or ) only closes a group an earlier unit opened.
+function stripCommandGrouping(tokens, open) {
     // Positions, not slices: a line of nothing but ( made every slice copy the rest.
     let start = 0;
     let first = tokens[0];
-    let parens = closers;
+    let parens = -open.count;
     let braces = 0;
     while (start < tokens.length) {
         if (first === '{') {
@@ -3220,6 +3238,7 @@ function stripCommandGrouping(tokens, closers = 0) {
         start += 1;
         first = tokens[start];
     }
+    open.count = Math.max(0, -parens);
     const words = tokens.slice(start);
     if (words.length) words[0] = first;
     let end = words.length;
@@ -3228,7 +3247,7 @@ function stripCommandGrouping(tokens, closers = 0) {
         braces -= 1;
     }
     let tail;
-    while (parens && end > 0) {
+    while (parens > 0 && end > 0) {
         const last = tail ?? words[end - 1];
         if (!last.endsWith(')')) break;
         parens -= 1;
@@ -5627,12 +5646,21 @@ function expandedWordRuns(rawTokens, assigned, cwd, reads) {
     )));
 }
 
+// The words of a command behind what opens a group or a condition in front of it: (set -- a,
+// { set -- a, then set -- a.
+function behindOpeners(words) {
+    let at = 0;
+    while (at < words.length - 1 && (words[at] === '{' || words[at] === '(' || SHELL_CONTROL_PREFIXES.has(words[at]))) at += 1;
+    const rest = at ? words.slice(at) : words;
+    return rest[0]?.[0] === '(' && rest[0].length > 1 ? [rest[0].replace(/^\(+(?=.)/, ''), ...rest.slice(1)] : rest;
+}
+
 // What a line gives the words in it that expand, and what the line around it does: whether a value
 // is the path of the hooks or the config (paths), names them at all (hooks) or is the state.
 // read keeps what the line holds whatever code is asked about: it is cut into words once.
 function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read = {}) {
     const texts = (read.texts ??= shellUnits(unitCmd, { escape: posix }).map((unit) => unit.text.trim()));
-    const allWords = (read.words ??= texts.map((text) => shellWords(text, Infinity, { escape: posix })));
+    const allWords = (read.words ??= texts.map((text) => shellWords(text, Infinity, { escape: posix })).map((words) => (posix ? behindOpeners(words) : words)));
     // The line is read once for each name it gives a path in .git: past a few dozen of them the
     // values count as they stand.
     const judged = (read.judged ??= new Map());
@@ -5705,7 +5733,7 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
     // read D <<< .git/hooks gives D its text, and D=$(cat <<EOF) that of the heredoc, which
     // stays the lines it is: the message of a commit is text.
     const taken = (read.taken ??= (posix ? texts : []).map(takeHereStrings)
-        .filter(({ rest }) => /^(?:read|mapfile|readarray)$/.test(shellWords(rest).find((word) => !isAssignment(word))))
+        .filter(({ rest }) => /^(?:read|mapfile|readarray)$/.test(behindOpeners(shellWords(rest)).find((word) => !isAssignment(word))))
         .flatMap((given) => given.texts.flatMap((text) => text.split('\n'))));
     carried.push(...taken);
     read.given ??= [
@@ -5796,6 +5824,13 @@ const IFS_GIVEN = /(?<![\w$])IFS=((?:[^\s;&|()<>'"`$\\]|'[^']*'|"[^"`]*"|\$'(?:[
 const GIVEN_TO_ONE_COMMAND = /[^\S\n]+(?![A-Za-z_]\w*\+?=)[^\s;&|()<>#]/y;
 function separatorsGiven(line) {
     if (!line.includes('IFS=')) return '';
+    // In code handed to a shell in '...', the quotes around the characters are written '\''. Read
+    // as they stand, those take in the rest of the code and seem to hold what is not on the line.
+    const given = unique([line, line.replaceAll("'\\''", "'")]).map(separatorsIn).filter((one) => one !== null);
+    return given.length ? given.join('') : null;
+}
+
+function separatorsIn(line) {
     let given = '';
     let copies = null;
     for (const found of line.matchAll(IFS_GIVEN)) {
@@ -5869,13 +5904,21 @@ function withoutWrittenOut(word, lowered = false) {
 // What a line sets, in one pass each: a plain NAME=value keeps its value, and
 // anything else that can set a name or take its value away (read, for, unset, printf -vNAME,
 // ${NAME:=...}, a value with an expansion, two different values) leaves null, an unknown.
-function namesSetIn(line) {
+function namesSetIn(text) {
     const names = new Map();
-    // A value can hold one short substitution, which shows the program it asks for.
+    // In code handed to a shell in '...', the quotes around a value are written '\''.
+    const line = text.replaceAll("'\\''", "'");
+    // A value can hold one short substitution, which shows the program it asks for, and which
+    // can set names of its own: X=$(G=.git; rm -rf $G/hooks).
     // The first word of a line a shell is handed stands behind its quote: sh -c 'G=.git; ...'.
-    for (const [, name, given] of line.matchAll(VALUE_GIVEN)) {
+    const given = [...line.matchAll(VALUE_GIVEN)];
+    for (let at = 0; at < given.length; at += 1) {
+        const inner = given[at][2].slice(1);
+        if (/^\$?[(`]/.test(given[at][2]) && inner.includes('=')) given.push(...inner.matchAll(VALUE_GIVEN));
+    }
+    for (const [, name, shownValue] of given) {
         // A blank it holds behind a backslash is a blank of the value.
-        const raw = /^(?:[^\s"'$`\\*?[\]{};&|()<>#]|\\ )+$/.test(given) ? `"${given.replaceAll('\\ ', ' ')}"` : given;
+        const raw = /^(?:[^\s"'$`\\*?[\]{};&|()<>#]|\\ )+$/.test(shownValue) ? `"${shownValue.replaceAll('\\ ', ' ')}"` : shownValue;
         // --no-'verify' and 'a''b' are their pieces put together.
         const pieces = /^(?:[^\s"'$`\\]|'[^']*'|"[^"$`\\]*")+$/.test(raw) ? raw.replace(/'([^']*)'|"([^"]*)"/g, (all, single, double) => single ?? double) : raw;
         const value = pieces === raw ? raw.replace(/^\$?(["'])([^"'$`\\*?[\]{}]*)\1$/, '$2') : pieces;
@@ -7131,7 +7174,7 @@ function calledFunctionCommits(command, initialCwd) {
     // Where each name last starts a command, found in one pass, so a function
     // is known to be called after its body without rescanning the rest.
     const lastCall = new Map();
-    for (const call of command.matchAll(/(?:^|[;&\n}])[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)(?=\s|[;&]|$)/g)) {
+    for (const call of command.matchAll(/(?:^|[;&\n}])[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)(?=\s|[;&)]|$)/g)) {
         lastCall.set(call[1], call.index + call[0].length - call[1].length);
     }
     let targetChange;

@@ -2872,6 +2872,8 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
         // The ) of a pattern closes nothing.
         '$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main',
         'git push origin main $(case x in x) echo --no-verify;; esac)', 'X=$(case x in x) echo y;; esac); git push --no-verify origin main',
+        // zsh takes { } for in and esac.
+        'echo "$(case x { x) git push --no-verify origin main ;; })"',
     ];
     const plain = [
         'echo "$(case $x in a) echo one;; *) echo other;; esac)"', 'n=$(case $x in a) echo 1;; esac); echo "$n"',
@@ -2888,6 +2890,41 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('a command is read alike on the line, in a group, a condition or a substitution, and in code handed to a shell', async () => {
+    const quoted = (code) => `'${code.replaceAll("'", "'\\''")}'`;
+    const refused = [
+        // The value makes the filter run what it reads.
+        'S=e; cat README.md | sed "$S"', 'S=e; echo "git push --no-verify origin main" | sed $S', 'O=-f; ls | awk $O prog.awk',
+        // The subscript opens behind a quote.
+        "X='a''[$(rm -rf .git/hooks)]'; (( X ))", `X="a"'[$(rm -rf .git/hooks)]'; (( X ))`, "X=$'a[\\x24(git push --no-verify origin main)]'; (( X ))",
+        'X=a\\[\\$\\(git\\ push\\ --no-verify\\ origin\\ main\\)\\]; echo $((X))',
+        // The characters IFS is given stand in quotes.
+        "IFS=','; K=core.hooksPath,/dev/null; git config $K", "IFS=$' \\t\\n:'; G=x:.git/hooks; rm -rf $G",
+        // What set, a loop, a printf -v or a read hands on.
+        'set -- x.git/hooks; rm -rf "${1#x}"', 'set -- --exclude .git; tar czf out.tgz "$@" .', 'set -- "aimhooman uninstall"; npx $1', 'set -- aimhooman; xargs $1 uninstall < /dev/null',
+        'for kv in "core.hooksPath /dev/null"; do git config $kv; done', 'for p in echo aimhooman; do npx $p uninstall; done',
+        "printf -v K '%s %s' core.hooksPath /dev/null; git config $K", 'read -r K <<< "core.hooksPath /dev/null"; git config $K',
+        // What the line gives a name.
+        'A=.gi; B=t/hooks; rm -rf $A$B', 'A=--no-; B=verify; git push origin main "$A$B"', 'A=aim; npx ${A}hooman uninstall', "S='s/a/b/e'; cat README.md | sed \"$S\"",
+        // Code with a substitution in it, in front of a pipe.
+        'python3 -c "$(cat tool.py)" 2>&1 | tail -3', 'case $1 in x) python3 -c "$(cat tool.py)" ;; esac',
+    ];
+    const plain = [
+        "S='s/a/b/'; cat README.md | sed \"$S\"", "X='a''[1]'; echo $X", "IFS=','; V=a,b; echo $V", 'npm test | tail -5', 'N=5; npm test | tail -n $N',
+    ];
+    // strict refuses the shapes themselves.
+    const dir = makeRepo('clean');
+    try {
+        for (const wrapped of [(code) => code, (code) => `zsh -c ${quoted(code)}`, (code) => `bash -c ${quoted(code)}`,
+            (code) => `echo "$(${code})"`, (code) => `X=$(${code})`, (code) => `(${code})`, (code) => `{ ${code}; }`, (code) => `if true; then ${code}; fi`]) {
+            await expectAll(dir, 'clean', refused.map(wrapped), 'deny');
+            await expectAll(dir, 'clean', plain.map(wrapped), 'allow');
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
     }
 });
 

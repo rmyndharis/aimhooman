@@ -63,7 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A value that `set --`, an array, a loop, `read` or `printf -v` holds is read where a word hands it to `git config` or to a program that starts aimhooman: `set -- core.hooksPath /dev/null; git config "$@"` and `set -- aimhooman; xargs $1 uninstall < /dev/null` are refused.
 - A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
 - A zsh group in a bare word is read as a part of its pattern: `rm -rf .g(i)t/hooks` is refused, also inside `zsh -c '...'`.
-- A `case` inside `$(...)` ends at its `esac`: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
+- A `case` inside `$(...)` ends at its `esac`, or at the `}` zsh takes for it: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
 - A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
 - `${x@P}`, which bash expands like a prompt and so runs the substitutions the value holds, is refused like zsh's `${(e)x}`.
@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code that a quoted substitution prints from a heredoc or a here-string is read as that code: `python3 -c "$(cat <<'EOF'` with `subprocess.run(['git', 'push', '--no-verify'])` under it is refused.
 - awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
 - A command line handed to `tmux`, to `nix-shell --run` or to `osascript` is read as the commands it runs: `tmux send-keys 'git push --no-verify origin main' Enter` and `osascript -e 'do shell script "rm -rf .git/hooks"'` are refused.
+- What a line sets is read alike in a group, an `if`, a substitution and code given to another shell: `(set -- x.git/hooks; rm -rf "${1#x}")`, `X=$(A=.gi; B=t/hooks; rm -rf $A$B)` and `zsh -c 'S=e; cat notes.txt | sed "$S"'` are refused.
 
 ### Added
 
