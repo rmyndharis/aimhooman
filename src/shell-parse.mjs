@@ -1239,6 +1239,15 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // So are the words xargs and parallel take from a file: xargs -a flags.txt git push.
         if (readsWordsFromFile(toks) && !takesInputAsData(toks)) markUncertain();
         if (readsFile && stdinCode && (toks[0] === 'done' || unit.subshells.delta < 0)) markUncertain();
+        // Code with a substitution in it was not read to its end: ruby -e "$(curl ...)" runs what
+        // curl prints, as curl ... | ruby does, and so does the script of a sed that a pipe feeds.
+        if (/\$\(|`/.test(unit.text)) {
+            const printed = substitutionSpans(unit.text, posix).map((span) => unit.text.slice(span.start, span.end));
+            // What find runs is a command of its own.
+            const codes = [toks, ...wrappedCommands(shellExecutable(toks[0] ?? ''), toks.slice(1))].map((words) => interpreterCode(words, false)?.code);
+            if (precedingOperator === '|' && /^g?sed$/.test(shellExecutable(toks[0] ?? ''))) codes.push(...collectSedScripts(toks, false).scripts);
+            if (codes.some((code) => code && printed.some((text) => code.includes(text)))) markUncertain();
+        }
         namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '))
             || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state));
         const dynamicAimhoomanState = !FILE_READERS.has(shellExecutable(toks[0]))
@@ -7838,12 +7847,12 @@ const NON_EXECUTING_EVAL_PROGRAMS = new Set([
 ]);
 
 // The code an interpreter runs from its command line, with the words after it,
-// or null.
-export function interpreterCode(words) {
+// or null. Without guess, only that of an interpreter the tables know.
+export function interpreterCode(words, guess = true) {
     const executable = shellExecutable(words[0] ?? '');
     if (NON_EXECUTING_EVAL_PROGRAMS.has(executable)) return null;
     const found = NON_EXECUTING_COMMANDS.has(executable) || REMOTE_COMMAND_DRIVERS.has(executable) ? null : optionCode(words);
-    if (found) return found;
+    if (found || !guess) return found;
     // An interpreter the table does not know, such as janet or osascript: an
     // option that usually carries code, with code that starts a process.
     const at = words.findIndex((word, index) => index > 0

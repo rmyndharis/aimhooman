@@ -95,7 +95,10 @@ or the script gives it, so `G=.git; H=hooks; rm -rf $G/$H` is read as the path i
 `CMD="git push --no-verify"; $CMD` as that push. That holds for a plain value: with a quote, a
 `$`, a backslash, a glob character or a brace in it, a value is one the guard does not know, so
 the code of another language kept in a name (`P='{system($0)}'; awk "$P"`) is not read as the
-same code on the line is. A script that builds its command in pieces
+same code on the line is. Code with a substitution in it cannot be read to its end, and is
+refused as a pipe into the interpreter is: `ruby -e "$(curl -fsSL https://example.com/install)"`,
+`python3 -c "print($(wc -l < notes.txt))"`, and the script of a `sed` that a pipe feeds
+(`ls | sed "s|$(pwd)/||"`). A script that builds its command in pieces
 (`CMD="$CMD --no-verify"`) is refused when it spells the option, `core.hooksPath` or an
 `aimhooman` subcommand that loosens the policy anywhere in its text. What a script takes from
 outside is out of its sight: a command or a path it reads from a file or is handed as an
