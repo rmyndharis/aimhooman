@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command that writes right below `.git` through an expansion is refused, as in `rm -f ".git/$NAME"`: the name can be `hooks`. `.git/$NAME.lock` and a name the line sets first, as in `E=index.lock; rm -f .git/$E`, are allowed.
 - An option of `git push` whose name expands, as in `--no-$X`, is refused.
 - Once a line gives `IFS` another character, a value is read as the words that cuts it into: `IFS=:; H=.git:hooks; rm -rf $H` is refused.
+- A ref update inside `$(...)` is judged like one on the line: on `clean` and `compliance`, `echo "$(git push origin main | tail -1)"` and `x=$(git push origin "$(git branch --show-current)")` are refused.
 - A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
 - Code that starts a process through `Deno.Command`, Swift's `Process`, PHP's `shell_exec` or Ruby's `Open3` is read for the Git it runs.
 - A command an editor is handed as a word is read: `vim -c '!git push --no-verify origin main' -c q notes.txt` is refused, and so is the same behind `+` or `--cmd`.

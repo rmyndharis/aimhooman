@@ -763,6 +763,16 @@ function parseGitLine(command, initialCwd, posix, environment) {
         onlyCode,
     });
     const loose = { uncertain, redirectOnly, opaque: uncertain && !redirectOnly, sink: false, code: false };
+    // The shape of the line around its substitutions, where what one of them runs stands: a
+    // group, a loop, an if, a pipe or a job, as the line itself is asked above.
+    let shapedAround;
+    const shapeAround = () => {
+        if (shapedAround === undefined) {
+            const rest = looseLine(cmd, substitutions, new Set(substitutions.keys()));
+            shapedAround = hasUncertainShellSyntax(rest) && (hasUnquotedPipe(rest) || hasUncertainShellSyntax(rest, { payload: true }));
+        }
+        return shapedAround;
+    };
     loose.sink = loose.opaque && feedsCode(false);
     loose.code = loose.sink && feedsCode(true);
     // Uncertain, and opaque to the checks that ask for any command at all, but
@@ -891,13 +901,15 @@ function parseGitLine(command, initialCwd, posix, environment) {
         loose.code ||= unread || (!settled.has(index) && !movesNothing(ran));
         prefixRisk ||= unread;
         const { cwd, targetUncertain, pathDialectUncertain } = substitutionPlaces[index];
+        // A ref update in a pipe, a group or a loop of the substitution is that shape to the hook.
+        const shaped = Boolean(ran.opaqueCommitHiding || ran.hiddenCode);
         nestedMutations.push(...[
             ...ran.commands.filter((candidate) => (
                 !runsBeyondTheLine(candidate)
                 && (candidate.verb !== 'unknown' || candidate.inlineAliasRisk || candidate.subcommand)
                 && (candidate.verb === 'add'
                     || (isProtectedMutation(candidate) && !gitReadOnlyRefCommand(candidate.verb, candidate.args || [])))
-            )),
+            )).map((candidate) => ({ ...candidate, shapeRisk: shaped })),
             ...(ran.nestedMutations || []),
         ].map((candidate) => ({
             ...candidate,
@@ -1853,7 +1865,9 @@ function parseGitLine(command, initialCwd, posix, environment) {
         addPaths,
         commands: reached,
         // What the line exports reaches a substitution that runs after it.
-        nestedMutations: nestedMutations.map((candidate) => inEnvironment(candidate, functionRisk)),
+        nestedMutations: nestedMutations.map((candidate) => (
+            inEnvironment({ ...candidate, shapeRisk: candidate.shapeRisk || shapeAround() }, functionRisk)
+        )),
         started,
     };
 }

@@ -1584,6 +1584,45 @@ test('a redirect beside a ref update is not a reason to refuse it; a pipe, a pre
     }
 });
 
+test('a ref update inside a substitution is refused in the shapes that refuse it on the line', async () => {
+    // Each shape with the same command in a substitution: the answer is the one the line gets.
+    const refused = [
+        ['git push origin main | cat', 'x=$(git push origin main | cat)', 'x=`git push origin main | tail -1`', 'echo "$(git push origin main | tail -1)"'],
+        ['(git push origin main)', 'x=$( (git push origin main) )', '(x=$(git push origin main))'],
+        ['git push origin main &', 'x=$(git push origin main &)', 'x=$(git push origin main) &'],
+        ['for b in a b; do git push origin $b; done', 'x=$(for b in a b; do git push origin $b; done)', 'for b in a b; do x=$(git push origin main); done'],
+        ['if true; then git push origin main; fi', 'x=$(if true; then git push origin main; fi)', 'if x=$(git push origin main 2>&1); then echo ok; fi'],
+        ['{ git push origin main; }', '{ x=$(git push origin main); }'],
+        ['npm test && git push origin main', 'x=$(npm test && git push origin main)', 'npm test && x=$(git push origin main)'],
+        ['git merge feature | cat', 'x=$(git merge feature | cat)'],
+        ['git push origin "$(git branch --show-current)"', 'x=$(git push origin "$(git branch --show-current)")'],
+        ['git branch -D feature | cat', 'echo "$(git branch -D feature | cat)"'],
+    ];
+    const plain = [
+        ['git push origin main', 'x=$(git push origin main)', 'echo $(git push origin main)'],
+        ['git push origin main 2>&1', 'x=$(git push origin main 2>&1); echo "$x"'],
+        ['git push origin main && echo done', 'x=$(git push origin main) && echo done', 'x=$(git push origin main && echo done)'],
+        ['git push origin main || echo failed', 'x=$(git push origin main 2>&1) || echo "$x"'],
+        ['git fetch origin && git push origin main', 'x=$(git fetch origin && git push origin main)'],
+        ['git pull origin main', 'x=$(git pull origin main)'],
+        ['f() { git push origin main; }; f', 'f() { x=$(git push origin main); }; f'],
+        // A commit has the check of what is staged behind it, in a substitution as on the line.
+        ['git commit -m x | cat', 'x=$(git commit -m x | cat)'],
+        ['(git commit -m x)', 'x=$( (git commit -m x) )'],
+        ['if git commit -m x; then echo ok; fi', 'if x=$(git commit -m x 2>&1); then echo ok; fi'],
+        // Git that reads moves no ref, whatever stands around it.
+        ['git branch --show-current | cat', 'B=$(git branch --show-current | cat); echo "$B"', 'for i in 1 2; do n=$(git log --oneline | wc -l); done'],
+        ['git stash list | head -3', 'x=$(git stash list | head -3)'],
+    ];
+    const dir = makeRepo('clean');
+    try {
+        for (const lines of refused) await expectAll(dir, 'clean', lines, 'deny');
+        for (const lines of plain) await expectAll(dir, 'clean', lines, 'allow');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('a redirect glued to a word, or spelled like an argument, does not hide an option from the push check', async () => {
     const skipped = [
         'git push --no-verify>/dev/null origin main',

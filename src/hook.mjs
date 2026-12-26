@@ -391,7 +391,10 @@ function hookPreToolUse(input) {
         // A literal Git command that skips the hooks never gets here: it counts against the line.
         // An alias that skips them is no different.
         if (nested.verb === 'unknown' || skipsGitHooks(nested)) return emitDecision('deny', unprovableGuardReason(nested));
-        if (nested.verb !== 'commit' && (nested.bypassHooks || nested.environmentRisk?.length)) {
+        // A ref update is refused in the shapes that refuse it on the line: a pipe, a group, a
+        // loop, a job, or after another program, in the substitution or around it.
+        if (nested.verb !== 'commit' && (nested.bypassHooks || nested.environmentRisk?.length
+            || nested.shapeRisk || nested.prefixRisk || nested.classification === 'uncertain')) {
             return emitDecision('deny', referenceUpdateReason(nested.verb));
         }
         try {
