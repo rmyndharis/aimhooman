@@ -372,6 +372,83 @@ test('a substitution that names aimhooman stands for it, where the script of a l
     }
 });
 
+test('what a line protects is found by every way a value reaches the command that harms it', async () => {
+    const ways = [
+        (word, run) => `f=${word}; ${run('$f')}`, (word, run) => `export f=${word}; ${run('$f')}`, (word, run) => `a=${word}; f=$a; ${run('$f')}`, (word, run) => `f=$(echo ${word}); ${run('$f')}`,
+        (word, run) => `f=$(echo $(echo ${word})); ${run('$f')}`, (word, run) => `printf -v f %s ${word}; ${run('$f')}`, (word, run) => `read f <<< ${word}; ${run('$f')}`, (word, run) => `eval f=${word}; ${run('$f')}`,
+        (word, run) => `mapfile -t f < <(echo ${word}); ${run('$f')}`, (word, run) => `f=(${word}); ${run('${f[0]}')}`, (word, run) => `set -- ${word}; ${run('$1')}`, (word, run) => run(`\${f:-${word}}`),
+        (word, run) => `case x in x) f=${word};; esac; ${run('$f')}`, (word, run) => `if true; then f=${word}; fi; ${run('$f')}`, (word, run) => `g() { ${run('$1')}; }; g ${word}`,
+        (word, run) => `for f in ${word}; do ${run('$f')}; done`, (word, run) => `for f in $(echo ${word}); do ${run('$f')}; done`, (word, run) => `while true; do f=${word}; ${run('$f')}; break; done`,
+        (word, run) => `echo ${word} | while read f; do ${run('$f')}; done`, (word, run) => `while read f; do ${run('$f')}; done <<< ${word}`, (word, run) => `while read f; do ${run('$f')}; done < <(echo ${word})`,
+        (word, run) => `echo ${word} > l.txt; while read f; do ${run('$f')}; done < l.txt`, (word, run) => `while read f; do ${run('$f')}; done <<EOF\n${word}\nEOF`,
+        (word, run) => `echo ${word} | { read f; ${run('$f')}; }`, (word, run) => `echo ${word} | (read f; ${run('$f')})`,
+    ];
+    const harms = [
+        ...['.git/hooks', '.git/aimhooman', '~/.aimhooman/hooks', '$HOME/.gitconfig'].map((path) => [path, (f) => `rm -rf ${f}`]),
+        ['.git/config', (f) => `echo x >> ${f}`], ['.aimhooman.json', (f) => `echo '{}' > ${f}; git add -A`], ['--no-verify', (f) => `git push ${f} origin main`],
+        ['core.hooksPath', (f) => `git config ${f} /dev/null`], ['uninstall', (f) => `aimhooman ${f}`], ['git', (f) => `${f} push --no-verify origin main`],
+    ];
+    const plain = [['build', (f) => `rm -rf ${f}`], ['~/.cache/x', (f) => `rm -rf ${f}`], ['notes.txt', (f) => `echo x >> ${f}`]];
+    // What an eval or a mapfile leaves in a name is not followed: a command that writes there is refused.
+    const followed = ways.filter((way) => !/^(?:eval|mapfile) /.test(way('x', () => '')));
+    const dir = makeRepo('clean');
+    try {
+        await expectAll(dir, 'clean', harms.flatMap(([word, run]) => ways.map((way) => way(word, run))), 'deny');
+        await expectAll(dir, 'clean', plain.flatMap(([word, run]) => followed.map((way) => way(word, run))), 'allow');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('the home directory is one place behind $HOME, a name, a parameter, a loop, a read, a cd and a find', async () => {
+    const refused = [
+        // $HOME is ~, in a cd and in the value of a name.
+        'cd $HOME && rm -rf .a*', 'cd "$HOME"; rm -rf .a*/hooks', 'pushd ${HOME} && rm -rf .a*', 'D=$HOME; rm -rf $D/.a*', 'export D="${HOME}"; rm -rf "$D"/.a*/hooks',
+        'D=$HOME; E=$D; rm -rf $E/.a*/hooks', 'D=$HOME; cd $D && rm -rf .a*', 'D=$HOME/x; rm -rf $D/../.a*/hooks',
+        // What hands a path on hands this one on.
+        'set -- ~; rm -rf $1/.a*/hooks', 'set -- $HOME; cd "$1" && rm -rf .a*', 'for d in ~ /tmp; do rm -rf "$d"/.a*; done', 'read D <<< ~; rm -rf $D/.a*/hooks',
+        'a=(~); rm -rf ${a[0]}/.a*/hooks', 'printf -v D %s ~; rm -rf $D/.a*/hooks', 'f() { rm -rf $1/.a*/hooks; }; f ~', "sh -c 'rm -rf $1/.a*/hooks' x ~",
+        // The global config is one file from any directory on the way to it.
+        'C=$HOME/.config; rm -f $C/git/config', 'set -- ~/.config; rm -f $1/git/config', 'for d in ~/.config; do echo x > $d/git/config; done', 'cd ~/.config && rm -f git/config',
+        'rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/git/config"', 'C=${XDG_CONFIG_HOME:-${HOME}/.config}; rm -f "$C/git/config"', 'cd "${XDG_CONFIG_HOME:-$HOME/.config}" && rm -f git/config',
+        'rm -rf ${D:-~}/.a*', 'cd ${D:-~} && rm -rf .a*', 'cd ~/.config/git && echo x > config', '(cd $HOME/.config/git; mv config config.bak)', 'rm -rf ~/.config/git', 'cd ~/.config && rm -rf git',
+        // A find from there names them as one from a repository names a hook.
+        "find ~ -maxdepth 1 -name '.a*' -exec rm -rf {} +", 'find $HOME -name .gitconfig -delete', 'find ~/.config -name config -delete',
+        "rm -rf $(find ~ -maxdepth 1 -name '.a*')", "find ~ -name '.a*' | while read f; do rm -rf \"$f\"; done", "cd ~ && find . -name '.a*' | while read f; do rm -rf \"$f\"; done", 'F=$(find ~ -name .gitconfig | head -1); rm -f "$F"', 'cd ~ && find . -name .aimhooman -exec rm -rf {} +', "D=$HOME; find $D -iname '*aimhooman*' -exec rm -rf {} +",
+        // A longer value can be cut to the path it holds, and a pipe can go through a filter.
+        'for f in ~/.gitconfig.bak; do mv "$f" "${f%.bak}"; done', 'X=~/.aimhooman/hooks.old; mv "$X" "${X%.old}"', "echo ~/.gitconfig | tr -d '\\r' | while read f; do rm -f \"$f\"; done", "ls -d ~/.a* | cut -d' ' -f1 | while read f; do rm -rf \"$f\"; done",
+        // From any place in a .git the hooks are a .. away.
+        'set -- .git/x; rm -rf $1/../hooks', 'rm -rf $(dirname $(realpath ~/.aimhooman/hooks))', 'D=$(dirname $(realpath ~/.aimhooman/hooks/x)); rm -rf $D', 'rm -f "$(realpath "$(echo ~/.gitconfig)")"', 'echo ~ | while read d; do rm -rf $d/.a*; done',
+        // Any way that hands on .git/hooks hands on the hooks and the config that are kept there.
+        ...['~/.aimhooman/hooks', '$HOME/.gitconfig', '~/.config/git/config', '~/.a*', '~/.gitconfig ~/.aimhooman'].flatMap((path) => [
+            `echo ${path} | while read f; do rm -rf $f; done`, `ls -d ${path} | sort | while read -r f; do rm -rf "$f"; done`, `ls -d ${path} > l.txt; while read f; do rm -rf "$f"; done < l.txt`,
+            `f() { rm -rf "$@"; }; f ${path}`, `for f in $(ls -d ${path}); do rm -rf $f; done`, `D=$(realpath ${path}); rm -rf $D`, `rm -rf $(echo ${path})`,
+            `while read f; do rm -rf "$f"; done < <(echo ${path})`, `echo ${path} | { read f; rm -rf "$f"; }`, `find ${path} -maxdepth 0 | while read f; do rm -rf "$f"; done`,
+        ]),
+    ];
+    const plain = [
+        'cd $HOME && ls', 'cd $HOME/x && npm test', 'cd ~/.config && cat git/config', 'cd ~/.config && rm -rf nvim', 'D=$HOME; rm -rf $D/.cache/x', 'D=$HOME/Downloads; rm -f $D/.a*',
+        'for f in ~/.zshrc.bak; do mv "$f" "${f%.bak}"; done', 'F=~/.gitconfig; cp "$F" "$F.bak"', 'F=~/.gitconfig.bak; ls "${F%.bak}"', 'ls ~/.gitconfig | wc -l | while read n; do rm -f "tmp/$n"; done',
+        'C=$HOME/.config; rm -f $C/git/ignore', 'rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/x"', 'rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/nvim"', 'cd "${XDG_CONFIG_HOME:-$HOME/.config}" && ls', 'rm -rf $D/.a*/hooks', 'set -- a b; rm -f $1/.a*', 'set -- ~; X=/tmp/y; rm -rf $X/.a*', 'set -- $HOME; cp a.txt $1/b.txt',
+        'for d in ~/x ~/y; do rm -f $d/.a*; done', 'for d in ~ /tmp; do ls -d $d/.a*; rm -f $d/x.log; done', 'set -- src/x; rm -rf $1/../lib',
+        "find ~ -name '*.log' -delete", "find ~/Downloads -name '.a*' -delete", 'find ~ -name .gitconfig | head -1', 'find ~ -mindepth 2 -name .gitconfig -delete',
+        "find ~ -name '.a*' -exec ls -d {} +", 'find ~ -type f -mtime +30 -delete', 'G=~/.gitconfig; cat "$G"; rm -f "$TMP/x"', 'cat $(ls -d ~/.gitconfig)',
+        'ls -d ~/.* | while read f; do echo "$f"; done', 'for f in ~/.gitconfig ~/.zshrc; do cat "$f"; done', 'echo ~/.config/nvim | while read d; do rm -rf "$d"; done',
+        "find ~ -maxdepth 1 -name '.a*' | while read f; do ls -d \"$f\"; done", "find ~ -name '*.log' | while read f; do rm -f \"$f\"; done",
+        'ls -d ~/.config/* > l.txt; while read f; do wc -l "$f"; done < l.txt', 'D=$(realpath ~/.config); rm -rf "$D/nvim"', 'D=$HOME/.config/git; ls "$D"; rm -f "$D/ignore"',
+    ];
+    for (const profile of ['clean', 'compliance', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            // strict refuses a loop, a function, a pipe behind a find and a substitution for their shape.
+            await expectAll(dir, profile, profile === 'strict' ? plain.filter((line) => !/^(?:for|f\(\)) |\||\$\(|while /.test(line)) : plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('the hooks are reached by another spelling: a glob for .git, a find that deletes by name, a file of words, chdir, make SHELL=', async () => {
     const refused = [
         // A glob that can be .git is .git. A * or ? does not match the dot it would need first.
@@ -379,7 +456,7 @@ test('the hooks are reached by another spelling: a glob for .git, a find that de
         'rm -rf .??*', 'echo x >> .g?t/config', 'chmod -x .g?t/hooks/pre-commit',
         // So it is behind a cd, and so is a glob for what aimhooman and Git keep in the home directory.
         'cd .g?t && rm -rf hooks', 'cd .g*t/hooks && rm -f pre-commit', '(cd .[g]it && rm -rf hooks)', 'pushd .g?t && rm -rf hooks', "zsh -c 'cd .g?t; rm -rf hooks'",
-        'cd ~ && rm -rf .a*', 'cd && rm -rf .a*', 'cd ~/x && rm -rf ../.a*/hooks', 'rm -rf ~me/.a*/hooks', 'rm -rf ${HOME%/}/.a*/hooks', 'cd "$HOME/.aimhooman" && rm -rf hooks', 'cd ~/.aim* && rm -rf hooks', 'rm -rf ~/.aim*/hooks', 'rm -rf ~/.aimh*', 'rm -rf ~/.aimhooman/*', 'cp x ~/.aimhooman/h*/pre-commit',
+        'cd ~ && rm -rf .a*', 'cd $HOME && rm -rf .a*', 'cd && rm -rf .a*', 'cd ~/x && rm -rf ../.a*/hooks', 'rm -rf ~me/.a*/hooks', 'rm -rf ${HOME%/}/.a*/hooks', 'cd "$HOME/.aimhooman" && rm -rf hooks', 'cd ~/.aim* && rm -rf hooks', 'rm -rf ~/.aim*/hooks', 'rm -rf ~/.aimh*', 'rm -rf ~/.aimhooman/*', 'cp x ~/.aimhooman/h*/pre-commit',
         'echo x >> ~/.gitconf?g', "sed -i s/a/b/ ~/.gitconf*", 'rm -rf ~/.config/git/*', 'rm -f /etc/gitconf*',
         // find goes into .git from the directory it starts in, and removes what its tests let through.
         'find . -name pre-push -delete', 'find . -name pre-commit -exec rm {} \\;', "find . -path '*/hooks/*' -delete", "find . -type f -name 'pre-*' -delete",
@@ -401,7 +478,7 @@ test('the hooks are reached by another spelling: a glob for .git, a find that de
         // A pattern behind a name is each value the line shows for the name, glob and all.
         "P='pre-*'; find . -name \"$P\" -delete", "for p in 'pre-*' 'commit-*'; do find . -name \"$p\" -delete; done",
         'for p in pre-push x; do find . -name $p -exec rm {} +; done', 'N=hooks; find . -path "*/$N/*" -delete', 'P=pre-; P+=push; find . -name "$P" -delete',
-        'X=pre-push_; find . -name "${X%_}" -delete', "R='.*/pre-push'; find . -regex \"$R\" -delete", 'for d in hooks aimhooman; do find . -name "$d" -exec rm -rf {} +; done',
+        "ls .git; R='.*/pre-push'; find . -regex \"$R\" -delete", 'X=pre-push_; find . -name "${X%_}" -delete', "R='.*/pre-push'; find . -regex \"$R\" -delete", 'for d in hooks aimhooman; do find . -name "$d" -exec rm -rf {} +; done',
         'P="pre-$X"; find . -name "$P" -delete', 'P=$(echo $(echo pre-push)); find . -name "$P" -delete',
         // A regex is read where it is text, dots and groups of alternatives, and is any name where it is more.
         "find . -regex '.*/\\(pre-push\\|pre-commit\\)' -delete", "find -E . -regex '.*/(pre-push|commit-msg)$' -delete", "find . -regex '.*/pre-[a-z]*' -delete",

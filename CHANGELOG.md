@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$RUNNER aimhooman uninstall` is refused like `aimhooman uninstall`: the word in front can be `node`, `npx` or nothing.
 - A glob that can be `.git` counts as `.git`, behind a `cd` too: `rm -rf .g?t/hooks`, `cd .g?t && rm -rf hooks` and `rm -rf .*` are refused.
 - A glob that can be the global Git config or the managed hooks in `~/.aimhooman` counts as that path: `rm -rf ~/.aim*/hooks` is refused.
+- The home directory is one place however the line names it, behind `$HOME`, a name, a parameter, a loop, a `cd` or a `find`: `cd $HOME && rm -rf .a*`, `D=$HOME; rm -rf $D/.a*` and `cd ~/.config && rm -f git/config` are refused.
 - `find . -name pre-push -delete` is refused, and so is any `find` started in the repository or above it whose tests name one of aimhooman's hooks, the hooks directory, the Git config or a file of aimhooman's state and whose action removes it or hands it to a program that writes. A pattern for every file of one kind, as in `-name '*.json'`, names none of them.
 - Words that `xargs -a` or `parallel -a` takes from a file count like words from a pipe: `xargs -a flags.txt git push origin` is refused.
 - `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.

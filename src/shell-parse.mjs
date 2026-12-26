@@ -231,8 +231,13 @@ function expandsOutsideQuotes(text) {
 const ESCAPED_CHARACTER = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{4})|([0-3]?[0-7]{1,2}))/g;
 
 // The hooks, the config or aimhooman's state below a .git, spelled anywhere in a value: x.git/hooks
-// is the hooks of a bare repository as it stands, and .git/hooks once an expansion trims the x.
-const HELD_PATH = /\.git\/(h(?!ead)|config|aimhooman)/i;
+// is the hooks of a bare repository as it stands, and .git/hooks once an expansion trims the x. So
+// it is with the global ones: ~/.gitconfig.bak and ${f%.bak}.
+const HELD_PATH = /\.git\/(h(?!ead)|config|aimhooman)|\.gitconfig|\.config\/git\/config|\.aimhooman\/hooks/i;
+function heldPath(value) {
+    const [path, child] = HELD_PATH.exec(value)?.map((part) => part?.toLowerCase()) ?? [];
+    return child ? `.git/${child === 'h' ? 'hooks' : child}` : path;
+}
 
 function parseGitNested(cmd, initialCwd, posix, environment) {
     if (parseDepth >= MAX_PARSE_DEPTH) {
@@ -583,20 +588,26 @@ function readableLine(command, posix, spelled, cwd = '') {
 // check looks for one: ${GIT_DIR:-.git}/hooks and $GIT_DIR/hooks as $GIT_DIR/.git/hooks, and
 // $(git rev-parse --git-dir) with /.git after it. The substitution stays, to be read.
 function spellGitDirectory(text, defaulted) {
+    let marks = null;
     return text
+        .replace(/\$\{HOME\}(?=[/}])/g, '$HOME')
         .replace(/(?:\$\(|`)([^()`]*)[)`](?!\/\.git\/)/g, (all, code) => {
             const asked = /\brev-parse\s/.test(code) && /--(?:absolute-)?git-(?:(?:common-)?dir(?![\w=-])|path\s+["']?([\w./-]+))/.exec(code);
             return asked ? `${all}/.git/${asked[1] ?? ''}` : all;
         })
-        .replace(/\$\{(\w+):?([-=+])(["']?)([^{}"']*)\3\}/g, (all, name, operator, quote, value, at) => {
+        .replace(/\$\{(\w+):?([-=+])(["']?)([^{}"']*)\3\}/g, (all, name, operator, quote, value, at, line) => {
             // A default is cut into words where it expands outside quotes, and the value it gives
             // the name where the line expands that so: one of the words can be the path.
-            const whole = operator === '=' ? !(cutWhere().all || cutWhere().names.has(name)) : quoting(text)[at] === DOUBLE;
+            const whole = operator === '=' ? !(cutWhere().all || cutWhere().names.has(name)) : (marks ??= quoting(line))[at] === DOUBLE;
             const words = whole ? [value] : wordsOf(value);
             const path = words.find((word) => /(?:^|\/)\.git(?:\/|$)/i.test(word));
-            if (!path) return all;
-            if (operator === '=') defaulted.push([name, path]);
-            return `$${name}/${path}`;
+            const tail = path ? `/${path}` : words.map(gitTail).find(Boolean);
+            // "${XDG_CONFIG_HOME:-$HOME/.config}/git/config" is the global config.
+            const place = !tail && /^["']?\//.test(line.slice(at + all.length, at + all.length + 2)) && words.map(homePlace).find(Boolean);
+            if (place) return place.replace('~', '$HOME');
+            if (!tail) return all;
+            if (operator === '=') defaulted.push([name, tail]);
+            return `$${name}${tail}`;
         })
         .replace(/\$(?:GIT_(?:COMMON_)?DIR|\{GIT_(?:COMMON_)?DIR\})(?=["']?\/(?:hooks|config|aimhooman)\b)/g, '$&/.git');
 }
@@ -613,23 +624,33 @@ function* namedValues(words) {
     }
 }
 
-// The path of a value from its .git on, as it is spelled behind a name: /.git, /.git/hooks.
+// The path of a value from its .git on, as it is spelled behind a name: /.git, /.git/hooks. One to
+// the global config or to what init --global keeps is spelled from there: /.gitconfig, /.aimhooman/hooks.
 function gitTail(value) {
-    const tail = belowGit(value)?.map((name) => `/${name}`).join('');
-    return tail !== undefined && /^[\w./*?-]*$/.test(tail) ? `/.git${tail}` : null;
+    const below = belowGit(value);
+    const tail = below ? ['/.git', ...below].join('/') : globalTail(value, true);
+    return tail && /^[\w./*?-]*$/.test(tail) ? tail : null;
 }
+// The one of several that stands for them. Any that leads out of the .git harms where the command
+// harms it. Two in the .git do not stand for each other: .git/refs is no .git/hooks.
+const oneTail = (tails, several) => tails.find((tail) => !/^\/\.git(?:\/|$)/.test(tail)) ?? (tails.length > 1 ? several : tails[0]);
+// Such a path where it is spelled already.
+const SPELLED_TAIL = String.raw`["']?\/\.(?:git|gitconfig|aimhooman|config\/git)(?![\w.-])`;
 
 // Where a line expands the name. zsh reads on after $NAME:h and $NAME[1], which are left alone.
 const expansionOf = (name) => String.raw`\$(?:${name}(?!\w|:[A-Za-z]|\[)|\{${name}(?!\w)[^{}]*\})`;
 // Where it expands any name, with the name and a quote that closes behind it.
 const ANY_NAME = expansionOf(String.raw`([A-Za-z_]\w*)`);
 const ANY_EXPANSION = new RegExp(`${ANY_NAME}["']?`, 'g');
-// One that has no path in .git behind it yet.
-const UNSPELLED_EXPANSION = new RegExp(String.raw`${ANY_NAME}(?!["']?\/\.git(?![\w.-]))`, 'g');
+// One that has no such path behind it yet.
+const UNSPELLED_EXPANSION = new RegExp(`${ANY_NAME}(?!${SPELLED_TAIL})`, 'g');
+
+// A word without the brackets that close behind it: the last one of (f ~/.gitconfig).
+const withoutCloser = (word) => (word.includes('(') ? word : word.replace(/(?<=[^)])\)+$/, ''));
 
 // Programs that print the names they are given, and the filters a list of names passes through.
 const NAME_PRINTERS = new Set(['compgen', 'echo', 'fd', 'greadlink', 'grealpath', 'print', 'printf', 'readlink', 'realpath']);
-const NAME_FILTERS = new Set(['awk', 'cat', 'egrep', 'fgrep', 'gawk', 'grep', 'gsed', 'head', 'rg', 'sed', 'sort', 'tail', 'tee', 'uniq']);
+const NAME_FILTERS = new Set(['awk', 'cat', 'cut', 'egrep', 'fgrep', 'gawk', 'grep', 'gsed', 'head', 'nl', 'paste', 'perl', 'rev', 'rg', 'sed', 'shuf', 'sort', 'tac', 'tail', 'tee', 'tr', 'uniq']);
 
 // Each command of a text with the paths in a .git that a pipe feeds it (fed) and the ones it
 // prints (out): the names given to ls -d, find, echo, realpath or grep -l, where a cd went for a
@@ -639,17 +660,20 @@ function* gitPathFlow(text) {
     // The paths among the words a printed text is cut into by what reads it word by word: echo "x .git/hooks" | read a b.
     let fedWords = [];
     let place = [];
+    let directory = '';
     for (const unit of shellUnits(text)) {
         const words = shellWords(unit.text);
         const from = openersBefore(words);
         const at = words.findIndex((word, index) => index >= from && !/^(?:[({]+|builtin|command)$/.test(word) && !isAssignment(word));
         const program = shellExecutable(words[at] ?? '');
-        const args = at < 0 ? [] : words.slice(at + 1);
+        const args = at < 0 ? [] : words.slice(at + 1).map(withoutCloser);
         const named = args.filter(gitTail);
         let out = [];
         let outWords = [];
-        if (program === 'cd' || program === 'pushd') place = named;
-        else if (program === 'pwd') out = place;
+        if (program === 'cd' || program === 'pushd') {
+            place = named;
+            directory = args.at(-1) ?? '~';
+        } else if (program === 'pwd') out = place;
         else if (NAME_FILTERS.has(program)) {
             const lists = /grep$|^rg$/.test(program) && args.some((word) => /^-[^-]*[lL]|^--files-with/.test(word));
             out = lists ? named : fed;
@@ -661,12 +685,14 @@ function* gitPathFlow(text) {
             // find prints what lies below the places it starts from, which stand before its first test.
             const test = args.findIndex((word) => /^[-(!\\]/.test(word) && !/^-[HLPEXdsx]+$/.test(word));
             out = (test < 0 ? args : args.slice(0, test)).filter(gitTail).map((root) => (gitTail(root) === '/.git' ? `${root}/*` : root));
-        } else if (program === 'dirname') out = named.map((path) => path.replace(/\/[^/]*\/?$/, '')).filter(gitTail);
+            // One from the home directory prints what its tests name there.
+            out.push(...findInGit(words.slice(at), directory).prints.filter((file) => file.home).map((file) => file.below));
+        } else if (program === 'dirname') out = args.map((path) => path.replace(/\/[^/]*\/?$/, '')).filter(gitTail);
         else if (NAME_PRINTERS.has(program)) {
             out = named;
             outWords = args.flatMap((word) => wordsOf(word)).filter(gitTail);
         }
-        yield { unit, words, at, program, fed, fedWords, out };
+        yield { unit, words, at, program, args, fed, fedWords, out };
         fed = unit.operator === '|' ? out : [];
         fedWords = unit.operator === '|' ? outWords : [];
     }
@@ -686,8 +712,8 @@ function arrayElements(words) {
 function spellArguments(code, args) {
     const tails = args.map((arg) => gitTail(arg) ?? wordsOf(arg).map(gitTail).find(Boolean) ?? null);
     const places = unique(tails.filter(Boolean));
-    for (const [name, tail] of [...tails.map((tail, i) => [String(i + 1), tail]), ['[@*]', places.length === 1 && places[0]]]) {
-        if (tail) code = code.replace(new RegExp(String.raw`(${expansionOf(name)})(?!["']?\/\.git(?![\w.-]))`, 'g'), `$1${tail}`);
+    for (const [name, tail] of [...tails.map((tail, i) => [String(i + 1), tail]), ['[@*]', oneTail(places, null)]]) {
+        if (tail) code = code.replace(new RegExp(`(${expansionOf(name)})(?!${SPELLED_TAIL})`, 'g'), `$1${tail}`);
     }
     return code;
 }
@@ -710,8 +736,12 @@ function functionBodies(text) {
     return bodies;
 }
 
-// Where a path in .git is spelled behind a substitution already.
-const SPELLED_BEHIND = /["']?\/\.git(?![\w.-])/y;
+// Where one is spelled behind a substitution already.
+const SPELLED_BEHIND = new RegExp(SPELLED_TAIL, 'y');
+// The pattern of a find is no path, and is read with the values the line gives a name: find . -regex "$R".
+const PATTERN_BEFORE = /\s-i?(?:name|path|wholename|regex)\s+["']?$/;
+// What a text holds that has such a path in it: the path, a glob that can be a name in it, or a find.
+const HOLDS_A_TAIL = /\.git(?![\w.-])|gitconfig|\.aimhooman|\.config\/git|\/\.[^\s/]*[*?[]|(?<![\w.-])g?find(?![\w.-])/i;
 
 // A name the line gives a path in a .git stands for that path wherever the line expands the name:
 // after G=$(git rev-parse --git-dir), rm -rf "$G/hooks" reads as rm -rf "$G/.git/hooks", and after
@@ -720,35 +750,40 @@ const SPELLED_BEHIND = /["']?\/\.git(?![\w.-])/y;
 // NAME=$( ) or for NAME in $( ) is spelled like any other. So is the name a read is fed one by a
 // pipe, a here-string or a <( ), and an xargs has the names it is fed behind its command. The body
 // of a function is read with what its calls give it. A name given two such paths is left alone.
+// The global config and the hooks in ~/.aimhooman are spelled behind a name in the same way.
 function spellGitNames(text, defaulted, written) {
-    if (!/\.git(?![\w.-])/i.test(text)) return text;
+    if (!HOLDS_A_TAIL.test(text)) return text;
     const printedBy = (code) => [...gitPathFlow(code)].filter(({ unit }) => unit.operator !== '|').flatMap(({ out }) => out);
+    // The text with the path a substitution prints behind it: $(dirname $(realpath .git/hooks)) from the inside out.
+    const spellPrinted = (code, depth = 0) => {
+        const pieces = [];
+        let from = 0;
+        for (const { start, end, inner } of substitutionSpans(code)) {
+            SPELLED_BEHIND.lastIndex = end;
+            if (inner === null || code[start] === '<' || code[start] === '>' || SPELLED_BEHIND.test(code)) continue;
+            const tail = oneTail(unique(printedBy(depth < 4 && /\$\(|`/.test(inner) ? spellPrinted(inner, depth + 1) : inner).map(gitTail)), '/.git');
+            if (!tail) continue;
+            // With a / behind it, as spellGitDirectory writes it: a cd there is followed into the .git.
+            pieces.push(code.slice(from, end), tail, '/');
+            from = end;
+        }
+        return from ? `${pieces.join('')}${code.slice(from)}` : code;
+    };
     const spelled = new Set();
     for (let round = 0; ; round += 1) {
         const before = text;
         const tails = new Map();
         const give = (names, values) => {
             for (const name of names.filter((word) => /^[A-Za-z_]\w*$/.test(word ?? ''))) {
-                for (const tail of values.map(gitTail).filter(Boolean)) tails.set(name, tails.has(name) && tails.get(name) !== tail ? null : tail);
+                for (const tail of values.map(gitTail).filter(Boolean)) tails.set(name, tails.has(name) ? oneTail(unique([tails.get(name) ?? '/.git/', tail]), null) : tail);
             }
         };
-        let spans = substitutionSpans(text).filter((span) => span.inner !== null);
-        // Each pass below goes over the text once, whatever the number of substitutions.
-        let pieces = [];
-        let from = 0;
-        for (const { start, end, inner } of spans) {
-            SPELLED_BEHIND.lastIndex = end;
-            const [tail, ...others] = text[start] === '<' || text[start] === '>' || SPELLED_BEHIND.test(text) ? [] : unique(printedBy(inner).map(gitTail));
-            if (!tail) continue;
-            // With a / behind it, as spellGitDirectory writes it: a cd there is followed into the .git.
-            pieces.push(text.slice(from, end), others.length ? '/.git' : tail, '/');
-            from = end;
-        }
-        if (from) text = `${pieces.join('')}${text.slice(from)}`;
+        // Each pass goes over the text once, whatever the number of substitutions.
+        text = spellPrinted(text);
         // Every substitution is one word of its command here.
-        spans = substitutionSpans(text).filter((span) => span.inner !== null);
-        pieces = [];
-        from = 0;
+        const spans = substitutionSpans(text).filter((span) => span.inner !== null);
+        const pieces = [];
+        let from = 0;
         for (const { end, inner } of spans) {
             pieces.push(text.slice(from, end - 1 - inner.length), 'X'.repeat(inner.length));
             from = end - 1;
@@ -759,9 +794,11 @@ function spellGitNames(text, defaulted, written) {
         const bodies = /\(\s*\)|\bfunction\s/.test(masked) ? functionBodies(masked) : [];
         const defined = new Set(bodies.flatMap(([names]) => names));
         const calls = [];
+        // What a command prints into a file, for the read that takes it from there.
+        const files = new Map();
         let next = 0;
         for (const [name, value] of defaulted) give([name], [value]);
-        for (const { unit, words, at, program, fed: piped, fedWords: pipedWords } of gitPathFlow(masked)) {
+        for (const { unit, words, at, program, args, fed: piped, fedWords: pipedWords, out } of gitPathFlow(masked)) {
             const end = unit.start + unit.text.length;
             // What a <( ) of this command prints.
             const printed = [];
@@ -769,6 +806,8 @@ function spellGitNames(text, defaulted, written) {
                 if (spans[next].start >= unit.start && text[spans[next].start] === '<') printed.push(...printedBy(spans[next].inner));
             }
             const here = takeHereStrings(unit.text).texts.flatMap((part) => part.split('\n'));
+            for (const file of out.length ? redirectTargets(unit.text) : []) files.set(file, oneTail(unique([files.get(file), ...out.map(gitTail)].filter(Boolean)), '/.git'));
+            for (const file of files.size ? inputRedirectTargets(unit.text) : []) if (files.has(file)) here.push(files.get(file));
             const first = words.find((word) => !/^[({]+$/.test(word) && !INSIDE_COMPOUND.has(word) && word !== '!');
             for (const [name, value] of namedValues(words)) give([name], [value]);
             const [array, elements] = arrayElements(words) ?? [];
@@ -783,8 +822,8 @@ function spellGitNames(text, defaulted, written) {
             const cuts = program === 'read' && (reads.length > 1 || words.slice(at + 1).some((word) => /^-\w*[aA]/.test(word)))
                 && { own: words.slice(0, Math.max(at, 0)).some((word) => word.startsWith('IFS=')) };
             const cutBy = (how, texts) => (how ? texts.flatMap((value) => {
-                const held = how.own && HELD_PATH.exec(value)?.[1].toLowerCase();
-                return [...wordsOf(value), ...(held ? [`.git/${held === 'h' ? 'hooks' : held}`] : [])];
+                const held = how.own && heldPath(value);
+                return [...wordsOf(value), ...(held ? [held] : [])];
             }) : []);
             if (names) give(names, [...piped, ...printed, ...here, ...(cuts ? pipedWords : []), ...cutBy(cuts, [...printed, ...here])]);
             // printf -v NAME %s/hooks .git gives the name its format with the words in it.
@@ -800,14 +839,15 @@ function spellGitNames(text, defaulted, written) {
                 // Where the name expands outside quotes, each word of the text is one.
                 give([printfName], [text, ...wordsOf(text)]);
             }
-            if (LOOP_WORDS.has(first)) loops.push({ names: names ?? [], cuts });
+            // A loop can stand behind what opens a group, a branch or a condition: (while read f, time while read f.
+            if (words.slice(0, at < 0 ? undefined : at + 1).some((word) => LOOP_WORDS.has(word.replace(/^[({]+/, '')))) loops.push({ names: names ?? [], cuts });
             else if (first === 'done') {
                 const loop = loops.pop();
                 give(loop?.names ?? [], [...printed, ...here, ...cutBy(loop?.cuts, [...printed, ...here])]);
             }
             // An xargs that only prints or reads the names it is fed does them no harm.
             if (/^(?:g?xargs|parallel)$/.test(program) && piped.length && !xargsRunsData(words.slice(at + 1))) fed.push([end, piped]);
-            if (defined.has(program)) calls.push([program, words.slice(at + 1)]);
+            if (defined.has(program)) calls.push([program, args]);
         }
         const called = Map.groupBy(calls, ([name]) => name);
         for (const [names, start, end] of bodies.sort((a, b) => b[1] - a[1])) {
@@ -821,7 +861,12 @@ function spellGitNames(text, defaulted, written) {
             written?.push([name, tail]);
         }
         // Every name in one pass over the text.
-        if (fresh.size) text = text.replace(UNSPELLED_EXPANSION, (all, bare, braced) => `${all}${fresh.get(bare ?? braced) ?? ''}`);
+        if (fresh.size) {
+            const line = text;
+            text = line.replace(UNSPELLED_EXPANSION, (all, bare, braced, at) => (
+                PATTERN_BEFORE.test(line.slice(Math.max(0, at - 24), at)) ? all : `${all}${fresh.get(bare ?? braced) ?? ''}`
+            ));
+        }
         if (text !== before && round < 8) continue;
         // Nothing moved in this round, so each xargs still ends where it was found.
         for (const [end, paths] of text === before ? fed.reverse() : []) {
@@ -1097,8 +1142,14 @@ function parseGitLine(command, initialCwd, posix, environment) {
         return ((!reader && (EXPANDS.test(text) || place.expandedCwd))
             || targets.some((target) => /[$`]/.test(target))
             || (place.expandedCwd && targets.length > 0))
-            && assigned().paths;
+            && (assigned().paths || tampersAtHome(tokens, text, cwd));
     };
+    // $1, $d or a cd to one leads to the home directory where the line hands that on: set -- ~.
+    // A name with a value on the line is that value.
+    const tampersAtHome = (tokens, text, cwd) => [...assigned().homes].some((home) => {
+        const at = (one) => one.replace(EXPANSION_BEFORE_PATH, (all, braced, bare) => (typeof assigned().valueOf(braced ?? bare) === 'string' ? all : home));
+        return writesProtectedPath(tokens.map(at), at(text), place.expandedCwd ? resolveShellPath(cwd, home) : cwd, posix);
+    });
     // Where the unit that is being read runs.
     let place;
     // After an alias, a source or a function nothing says what a command name runs, or where.
@@ -1383,7 +1434,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             if (codes.some((code) => code && printed.some((text) => code.includes(text)))) markUnread();
         }
         namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '))
-            || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state));
+            || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state && !file.home));
         const dynamicAimhoomanState = !FILE_READERS.has(shellExecutable(toks[0]))
             && (EXPANDS.test(source) || place.expandedCwd)
             && assigned().state;
@@ -3530,13 +3581,15 @@ function directoryAfter(cwd, path) {
 // and "$(realpath .git)/hooks" too, as a substitution prints the path it names or, with dirname,
 // the one above. The .git of basename "$URL" .git is no path.
 function expandedDirectory(cwd, path, said) {
+    const atHome = defaultOf(path).replace(/^\$(?:HOME|\{HOME\})(?=\/|$)/, '~');
+    if (atHome !== path && !shellPathHasExpansion(atHome)) return directoryAfter(cwd, atHome);
     const printed = path.replace(/^(?:\$\(|`)[^]*[)`](?!\/\.git\/)/, (all) => {
         const named = !/\bbasename\s/.test(said) && /(?<![\w.-])\.git(?![\w.-])[^\s"'`);|&]*/i.exec(said.replace(SKIPPED_PATHS, ' '));
         return named ? `${named[0]}${'/..'.repeat(said.match(/\bdirname\s/g)?.length ?? 0)}` : all;
     });
     const names = maskSubstitutions(printed, substitutionSpans(printed)).split('/');
     for (const [at, name] of names.entries()) {
-        const kept = name[0] === '.' && ['.git', '.aimhooman'].find((one) => matchesName(name.toLowerCase(), one));
+        const kept = name[0] === '.' && ['.git', '.aimhooman', '.config'].find((one) => matchesName(name.toLowerCase(), one));
         if (kept) return directoryAfter(cwd, [kept, ...names.slice(at + 1)].join('/'));
     }
     return cwd;
@@ -3646,7 +3699,7 @@ function updateDirectoryStack(tokens, cwd, stack, followingOperator, said) {
         const path = positionals[0];
         stack.push(cwd);
         return {
-            cwd: resolveShellPath(cwd, path),
+            cwd: directoryAfter(cwd, path),
             uncertain: !conditionalOnSuccess || cdpathMayRedirect(path),
             pathDialectUncertain: shellPathIsAmbiguous(path),
         };
@@ -4103,8 +4156,8 @@ function writesProtectedPath(tokens, source, cwd = '', isPosix = true) {
         const candidates = unescaped === word ? [word] : [word, unescaped];
         return candidates.some((cand) => {
             if (namesGitInternals(cand, destroys)) return true;
-            // After cd ~ a .a* can be ~/.aimhooman.
-            if (cwd && /[*?[]/.test(cand) && !/[\r\n\t]|^\s|\s$|^[/~$\\]|^[A-Za-z]:/.test(cand)
+            // After cd ~ a .a* can be ~/.aimhooman, and after cd ~/.config a git/config is the global one.
+            if (cwd && (/[*?[]/.test(cand) || /[\\/]\.config(?:[\\/]git)?$/.test(cwd)) && !/[\r\n\t]|^\s|\s$|^[/~$\\]|^[A-Za-z]:/.test(cand)
                 && namesGlobalGitConfig(posixPath.join(String(cwd).replace(/\\/g, '/'), String(cand).replace(/\\/g, '/')), destroys)) return true;
             // A word that starts with an expansion can be a name in this directory.
             if (!inGit || /[\r\n\t]|^\s|\s$/.test(cand) || /^[/~\\]/.test(cand)) return false;
@@ -4448,6 +4501,23 @@ function gitDirectoriesFrom(given, here, base) {
     return Array.from({ length: down.length + 1 }, (_, deep) => ({ path: `${lead}${down.slice(0, deep).map((part) => `${part}/`).join('')}.git`, depth: deep + 1 }));
 }
 
+// What it meets below the home directory: the global config, and the hooks init --global installs.
+const HOME_TREE = [
+    ...['/.aimhooman', '/.aimhooman/hooks', '/.config/git'].map((below) => ({ below, type: 'd' })),
+    ...['/.gitconfig', '/.config/git/config', ...MANAGED_HOOKS.map((name) => `/.aimhooman/hooks/${name}`)].map((below) => ({ below, type: 'f' })),
+].map((file) => ({ ...file, name: file.below.split('/').at(-1), state: false, home: true }));
+
+// Where it comes by those from one root: the home directory, or one between it and them.
+function homeFrom(given, cwd) {
+    const place = /^[~$/]|^[a-z]:/i.test(given) ? given : `${cwd}/${given}`;
+    const names = posixPath.normalize(place.replace(/\\/g, '/')).replace(/(?<=.)\/$/, '').split('/');
+    const at = belowHome(names);
+    if (at === undefined) return [];
+    const root = names.slice(at).map((name) => `/${name.toLowerCase()}`).join('');
+    const entries = HOME_TREE.filter(({ below }) => !root || below === root || below.startsWith(`${root}/`));
+    return entries.length ? [{ path: names.slice(0, at).join('/').toLowerCase(), depth: at - names.length, entries }] : [];
+}
+
 function readFind(tokens, cwd) {
     // The options that stand before the roots.
     let from = 1;
@@ -4457,7 +4527,7 @@ function readFind(tokens, cwd) {
     const words = first < 0 ? [] : args.slice(first);
     const [here, base] = [cwd, outerCwd || cwd].map((directory) => samePlace(String(directory || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()));
     const roots = first < 0 ? args : args.slice(0, first);
-    const starts = (roots.length ? roots : ['.']).flatMap((given) => gitDirectoriesFrom(given, here, base));
+    const starts = (roots.length ? roots : ['.']).flatMap((given) => [...gitDirectoriesFrom(given, here, base), ...homeFrom(given, cwd)]);
     if (!starts.length) return { prints: [], harms: [] };
     const tree = findExpression(words);
     // An expression with more tests or longer patterns than can be tried on each file names them all.
@@ -4481,9 +4551,9 @@ function readFind(tokens, cwd) {
     const printsAll = !words.some((word) => /^-(?:delete|exec|execdir|ok|okdir|print0?|printf|ls|fls|fprint0?|fprintf)$/.test(word));
     const prints = new Set();
     const harms = new Set();
-    for (const { path, depth } of starts) {
+    for (const { path, depth, entries = GIT_TREE } of starts) {
         const cut = [];
-        for (const entry of GIT_TREE) {
+        for (const entry of entries) {
             if (cut.some((below) => entry.below.startsWith(`${below}/`))) continue;
             const level = depth === null ? null : depth + entry.below.split('/').length - 1;
             if (level !== null && deepest !== null && level > deepest) continue;
@@ -4515,7 +4585,7 @@ function spellFinds(text, cwd, depth = 0) {
             const at = words.findIndex((word) => !isAssignment(word) && !/^(?:command|env|exec|nice|nohup|sudo|time)$/.test(word));
             return at >= 0 && isFind(words[at]) ? findInGit(words.slice(at), cwd).prints.filter((file) => !file.state) : [];
         });
-        const tail = found.length && !text.startsWith('/.git/', end) ? `/.git${found[0].below || '/'}` : '';
+        const tail = found.length && !text.startsWith('/.git/', end) ? `${found[0].home ? '' : '/.git'}${found[0].below || '/'}` : '';
         spelled += `${text.slice(from, start + open)}${spellFinds(inner, cwd, depth + 1)}${text[end - 1]}${tail}`;
         from = end;
     }
@@ -4634,31 +4704,56 @@ const GLOBAL_NAMES_BELOW = new Map([['.aimhooman', ['hooks']], ['.config', ['git
 
 const HOME_DIRECTORY = /^(?:~[\w.-]*|\$HOME|\$\{HOME[^{}]*\}|\/root|\/(?:Users|home)\/[^/]+)$/i;
 
-// The global config, and the hooks that init --global installs in ~/.aimhooman, by name or by a
-// glob that can be the name. A .* is one only for what removes it: cp src/.* dst/ names no file.
-// Outside the home directory a glob has to spell more of the name: rm -f docs/.a* is none.
-function namesGlobalGitConfig(word, destroys) {
-    const text = String(word || '');
-    if (!text || /[\r\n\t]|^\s|\s$|\s\/|\/\s/.test(text)) return false;
-    let above = '';
-    const names = posixPath.normalize(text.replace(/\\/g, '/')).split('/');
+// How many names of a path lead to the home directory: ~, $HOME, /Users/me or the path this machine gives it.
+function belowHome(names) {
     const home = homedir().replace(/\\/g, '/');
-    // How many names lead to the home directory: ~, $HOME, /Users/me or the path this machine gives it.
-    const belowHome = [1, 3, 2, home.split('/').length].find((count) => {
+    return [1, 3, 2, home.split('/').length].find((count) => {
         const lead = names.slice(0, count).join('/');
         return lead === home || HOME_DIRECTORY.test(lead);
     });
+}
+
+// What a value is where the name in it has none: ${NAME:-value}, also without the } that NAME=value loses.
+const defaultOf = (value) => value.replace(/^\$\{\w+:?[-=]([^{}]*)\}?$/, '$1');
+
+// The home directory, or a directory on the way from it to the global config, where a value is one.
+function homePlace(value) {
+    if (!/^[~$/]|^[A-Za-z]:/.test(value)) return null;
+    const names = posixPath.normalize(defaultOf(withoutCloser(value)).replace(/\\/g, '/')).replace(/(?<=.)\/$/, '').split('/');
+    const at = belowHome(names);
+    const rest = at && names.slice(at).join('/');
+    return rest === '' || rest === '.config' || rest === '.config/git' ? posixPath.join('~', rest) : null;
+}
+
+// An expansion a path goes on behind: $1/x, "${a[0]}"/x.
+const EXPANSION_BEFORE_PATH = /\$(?!\{?HOME\b)(?:\{([^{}]*)\}|(\w+)|[@*])(?=["']?\/)/g;
+
+// The global config, and the hooks that init --global installs in ~/.aimhooman, by name or by a
+// glob that can be the name. A .* is one only for what removes it: cp src/.* dst/ names no file.
+// Outside the home directory a glob has to spell more of the name: rm -f docs/.a* is none.
+const namesGlobalGitConfig = (word, destroys) => globalTail(word, destroys) !== null;
+
+// That path from the name on that tells it, or null. /etc/gitconfig stands for the global config as well.
+function globalTail(word, destroys) {
+    // What a substitution in front prints is not on the line, whatever it holds: "$(realpath ~/x)/.gitconfig".
+    const text = String(word || '').replace(/^(?:\$\(|`)[^]*[)`](?=\/)/, '$$_').replace(/(?<=.)\/$/, '');
+    if (!text || /[\r\n\t]|^\s|\s$|\s\/|\/\s/.test(text)) return null;
+    let above = '';
+    const names = posixPath.normalize(text.replace(/\\/g, '/')).split('/');
+    const home = belowHome(names);
     const normalized = names.map((name, index) => {
         const glob = /[*?[]/.test(name) && (destroys || /\w/.test(name) || GLOBAL_NAMES_BELOW.has(above))
-            && (GLOBAL_NAMES_BELOW.has(above) || index === belowHome || /^[^*?[]{4}/.test(name));
+            && (GLOBAL_NAMES_BELOW.has(above) || index === home || /^[^*?[]{4}/.test(name));
         const named = glob && (GLOBAL_NAMES_BELOW.get(above) ?? GLOBAL_NAMES)
             .find((one) => (one[0] !== '.' || name[0] === '.') && matchesName(name.toLowerCase(), one));
         above = named || name.toLowerCase();
         return named || name;
     }).join('/');
-    if (/(?:^|\/)[^/]*\s~/.test(normalized)) return false;
-    return /(?:^|\/)\.gitconfig$|(?:^|\/)\.config\/git\/config$|^\/etc\/gitconfig$|^\$\{?XDG_CONFIG_HOME\}?\/git\/config$|(?:^|\/)\.aimhooman\/hooks(?:\/|$)/i
-        .test(normalized) || (destroys && /(?:^|\/)\.aimhooman\/?$/i.test(normalized));
+    if (/(?:^|\/)[^/]*\s~/.test(normalized)) return null;
+    if (/^\/etc\/gitconfig$|^\$\{?XDG_CONFIG_HOME\}?\/git\/config$/i.test(normalized)) return '/.gitconfig';
+    const found = /(?:^|\/)(\.gitconfig|\.config\/git\/config|\.aimhooman\/hooks(?:\/[^]*)?)$/i.exec(normalized)
+        ?? (destroys ? /(?:^|\/)(\.aimhooman|\.config\/git)\/?$/i.exec(normalized) : null);
+    return found && `/${found[1]}`;
 }
 
 // A shell glob segment against a name, reusing the DP matcher in rules.mjs
@@ -5901,11 +5996,10 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
     // "${G#x}". One that names that path as it stands is judged as it stands.
     const held = (value, name = null) => {
         // As the path it is: x.git/./hooks and x.git//hooks hold .git/hooks.
-        const found = posix && HELD_PATH.exec(posixPath.normalize(String(value).replace(/\\/g, '/')));
+        const found = posix && heldPath(posixPath.normalize(String(value).replace(/\\/g, '/')));
         const trims = found && (cutWhere().all || cutWhere().trims || (name === null ? cutWhere().trimmed.size > 0 : cutWhere().trimmed.has(name)));
         if (!trims || namesGitInternals(value, true) || namesAimhoomanState(value)) return [];
-        const child = found[1].toLowerCase();
-        return [`.git/${child === 'h' ? 'hooks' : child}`];
+        return [found];
     };
     const functions = (read.functions ??= new Set(posix && /\(\s*\)|\bfunction\s/.test(cmd)
         ? [...cmd.matchAll(/(?:^|[\s;&|(){}])(?:function[^\S\n]+([A-Za-z_][\w-]*)|([A-Za-z_][\w-]*)[^\S\n]*\([^\S\n]*\))/g)].map(([, named, plain]) => named ?? plain)
@@ -5924,6 +6018,7 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
     // What the second reading writes out for no word: the parameters set gives, the elements of an
     // array, the words of a loop, the text of a read or of a printf -v.
     const carried = [];
+    const homes = new Set(outside?.homes);
     const values = allWords.flatMap((unitWords) => {
         // The word that holds the code being read is that code, and no value. Nor is the code a
         // program runs in a process of its own: sh -c 'A=1; ls' gives no name on this line a value.
@@ -5945,6 +6040,10 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
         // What a function of the line is called with reaches its parameters. A path the call spells
         // is judged in the body, where it is spelled behind them: one a trim leaves is held here.
         const handed = functions.has(words[0]) ? words.slice(1) : [];
+        // So do sh -c 'rm -rf $1/.a*' x ~ and echo ~ | while read d.
+        const hands = NAME_PRINTERS.has(shellExecutable(words[0])) || words.some((word) => /^-\w*c$/.test(word));
+        for (const value of [...given, ...handed, ...(hands ? words : []),
+            ...byName.filter(([name]) => !writtenWhereUsed(name)).map(([, value]) => value)]) homes.add(homePlace(value));
         if (posix) {
             carried.push(...given, ...(printfVariable(words) === null ? [] : words.slice(2)),
                 ...byName.filter(([name]) => valueOf(name) === null).map(([, value]) => value));
@@ -5963,9 +6062,14 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
             .flatMap((given) => given.texts.flatMap((text) => text.split('\n'))),
     ];
     values.push(...read.given);
-    const paths = outside?.paths || values.some((value) => namesGitInternals(value, true));
+    for (const value of taken) for (const word of wordsOf(value)) homes.add(homePlace(word));
+    homes.delete(null);
+    // From any place in a .git the hooks are a .. away: set -- .git/x; rm -rf $1/../hooks.
+    read.goesUp ??= cmd.includes('/..') && cmd.split(/[\s;&|]+/).some((word) => /^[^$`]*[$`].*\/\.\.(?![\w.-])/.test(word));
+    const paths = outside?.paths || values.some((value) => namesGitInternals(value, true) || (read.goesUp && belowGit(value)));
     return {
         paths,
+        homes,
         hooks: paths || outside?.hooks || commandMayTouchHooks(['', ...values], ''),
         state: outside?.state || values.some(namesAimhoomanState),
         namesHooksPath: outside?.namesHooksPath || /\bhookspath\b/i.test(cmd),
@@ -6002,6 +6106,8 @@ const MAX_WRITTEN_GROWTH = 64 * 1024;
 
 // That text, the names it wrote out, and whether it stopped for the length.
 const GIVEN_TO_A_NAME = /(?:^|[\s;&|(){}])[A-Za-z_]\w*\+?=[^\s;&|()<>"']*$/;
+// $HOME in front of a value is a place the guard knows: D=$HOME is D=~, and D="$HOME/x" is D="~/x".
+const HOME_GIVEN = /((?:^|[\s;&|(){}'"])[A-Za-z_]\w*\+?="?)\$(?:HOME(?!\w)|\{HOME\})(?=[/"'\s;&|()]|$)/g;
 // Where a line expands a name, with the quotes around it: plainly, behind one of zsh's flags, or
 // in a form that rewrites the value. ${#NAME} and ${!NAME} are no value of the name.
 const WRITTEN_EXPANSION = /("?)\$(?:([=~^]*)([A-Za-z_]\w*)(?!\w|:[A-Za-z]|\[)|\{(\([^(){}]*\))?([=~^]*)([A-Za-z_]\w*)((?:[^\w{}"][^{}"]*)?)\})("?)/g;
@@ -6010,7 +6116,7 @@ function valuesWritten(line, as = (value) => value) {
     const inexact = new Set();
     if (!line.includes('$') || !line.includes('=')) return { text: line, names, inexact, over: false };
     const room = line.length + MAX_WRITTEN_GROWTH;
-    let text = line;
+    let text = line.replace(HOME_GIVEN, '$1~');
     let grown = 0;
     for (let round = 0; round < 4 && grown <= room; round += 1) {
         const set = namesSetIn(text);
@@ -6035,7 +6141,7 @@ function valuesWritten(line, as = (value) => value) {
         if (next === text) break;
         text = next;
     }
-    return { text, names, inexact, over: grown > room };
+    return { text: names.size || inexact.size ? text : line, names, inexact, over: grown > room };
 }
 
 // The characters a line has IFS cut words at where the IFS a shell starts with cuts none: '' when
