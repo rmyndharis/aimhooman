@@ -48,7 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Code that starts a process through `Deno.Command`, Swift's `Process`, PHP's `shell_exec` or Ruby's `Open3` is read for the Git it runs.
 - A command an editor is handed as a word is read: `vim -c '!git push --no-verify origin main' -c q notes.txt` is refused, and so is the same behind `+` or `--cmd`.
 - `$RUNNER aimhooman uninstall` is refused like `aimhooman uninstall`: the word in front can be `node`, `npx` or nothing.
-- A glob that can be `.git` counts as `.git`: `rm -rf .g?t/hooks` and `rm -rf .*` are refused.
+- A glob that can be `.git` counts as `.git`, behind a `cd` too: `rm -rf .g?t/hooks`, `cd .g?t && rm -rf hooks` and `rm -rf .*` are refused.
+- A glob that can be the global Git config or the managed hooks in `~/.aimhooman` counts as that path: `rm -rf ~/.aim*/hooks` is refused.
 - `find . -name pre-push -delete` is refused, and so is any `find` started in the repository or above it whose tests name one of aimhooman's hooks, the hooks directory, the Git config or a file of aimhooman's state and whose action removes it or hands it to a program that writes. A pattern for every file of one kind, as in `-name '*.json'`, names none of them.
 - Words that `xargs -a` or `parallel -a` takes from a file count like words from a pipe: `xargs -a flags.txt git push origin` is refused.
 - `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
@@ -61,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An expansion glued to `.git`, or a word that expands after a `cd` into it, can be any name there: `rm -rf .git$X` and `cd .git && rm -rf "$X"` are refused.
 - A value that `set --`, an array, a loop, `read` or `printf -v` holds is read where a word hands it to `git config` or to a program that starts aimhooman: `set -- core.hooksPath /dev/null; git config "$@"` and `set -- aimhooman; xargs $1 uninstall < /dev/null` are refused.
 - A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
-- A zsh group in a bare word is read as a part of its pattern: `rm -rf .g(i)t/hooks` is refused.
+- A zsh group in a bare word is read as a part of its pattern: `rm -rf .g(i)t/hooks` is refused, also inside `zsh -c '...'`.
 - A `case` inside `$(...)` ends at its `esac`: `$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main` is refused.
 - A character written as `\x2e`, `\056` or `\u002e` is read as that character: `python3 -c 'import os; os.remove("\x2egit/hooks/pre-commit")'` is refused.
 - A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.

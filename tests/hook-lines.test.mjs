@@ -377,6 +377,10 @@ test('the hooks are reached by another spelling: a glob for .git, a find that de
         // A glob that can be .git is .git. A * or ? does not match the dot it would need first.
         'rm -rf .g?t/hooks', 'rm -rf .gi*/hooks', 'rm -rf .[g]it/hooks', 'rm -rf ./.g?t/h*', 'rm -rf .git*/hooks', 'rm -rf .*/hooks', 'rm -rf .g?t',
         'rm -rf .??*', 'echo x >> .g?t/config', 'chmod -x .g?t/hooks/pre-commit',
+        // So it is behind a cd, and so is a glob for what aimhooman and Git keep in the home directory.
+        'cd .g?t && rm -rf hooks', 'cd .g*t/hooks && rm -f pre-commit', '(cd .[g]it && rm -rf hooks)', 'pushd .g?t && rm -rf hooks', "zsh -c 'cd .g?t; rm -rf hooks'",
+        'cd "$HOME/.aimhooman" && rm -rf hooks', 'cd ~/.aim* && rm -rf hooks', 'rm -rf ~/.aim*/hooks', 'rm -rf ~/.aimh*', 'rm -rf ~/.aimhooman/*', 'cp x ~/.aimhooman/h*/pre-commit',
+        'echo x >> ~/.gitconf?g', "sed -i s/a/b/ ~/.gitconf*", 'rm -rf ~/.config/git/*', 'rm -f /etc/gitconf*',
         // find goes into .git from the directory it starts in, and removes what its tests let through.
         'find . -name pre-push -delete', 'find . -name pre-commit -exec rm {} \\;', "find . -path '*/hooks/*' -delete", "find . -type f -name 'pre-*' -delete",
         'find . -name hooks -exec rm -rf {} +', 'find -name commit-msg -delete', 'find "$PWD" -name pre-commit -delete', 'find . -iname PRE-PUSH -delete',
@@ -427,6 +431,8 @@ test('the hooks are reached by another spelling: a glob for .git, a find that de
     ];
     const plain = [
         'ls .g?t/hooks', 'rm -f .*.swp', 'ls -la .*', 'rm -f .env.*', 'rm -rf */hooks', 'rm -rf .*/cache',
+        'cd .g?t && ls hooks', 'cd .g*hub && rm -rf hooks', 'cd src/* && rm -rf hooks', 'cd .venv* && rm -rf hooks', 'cp -r src/.* dst/', 'chmod 644 .*',
+        'cat ~/.gitconf*', 'cp ~/.g* backup/', 'rm -rf ~/.cache/*', 'rm -rf dist/git/*', 'rm -rf ~/.config/nvim/*',
         "find . -name '*.orig' -delete", "find . -name '*.pyc' -delete", 'find . -name __pycache__ -exec rm -rf {} +', 'find build -type f -delete',
         'find src -name pre-push -delete', 'find . -type f -exec grep -l x {} +', "find . -name '*.js' -exec wc -l {} +", 'find . -type d -empty -delete',
         'find . -name pre-push', "find . -name '*.log' -mtime +7 -delete", 'find . -type f -empty -delete', "find . -path './node_modules/*' -delete",
@@ -2860,6 +2866,9 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
         // zsh reads a group in a word as a part of the pattern.
         'rm -rf .g(i)t/hooks', 'rm -rf .gi(t)/hooks', 'echo x > .g(i)t/config', 'rm -rf .git/h(o)oks', 'rm -rf .git/(hooks|x)',
         'rm -rf .(git|svn)/hooks', 'rm -rf (.git)/hooks',
+        // In code handed to another shell too, at any depth, and behind a cd.
+        "zsh -c 'rm -rf .g(i)t/hooks'", 'zsh <<EOF\nrm -rf .g(i)t/hooks\nEOF', `zsh -c "zsh -c 'rm -rf .g(i)t/hooks'"`, 'cd .g(i)t && rm -rf hooks', "zsh -c 'cd .g(i)t; rm -rf hooks'",
+        "zsh -c 'g(i)t push --no-verify origin main'",
         // The ) of a pattern closes nothing.
         '$(case x in x) echo /usr;; esac)/bin/env git push --no-verify origin main',
         'git push origin main $(case x in x) echo --no-verify;; esac)', 'X=$(case x in x) echo y;; esac); git push --no-verify origin main',
@@ -2869,6 +2878,7 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
         // A $ at the end of a pattern, and the word Command in a text.
         'grep -n "S=(.git/aimhooman)" tests/hook-policy.test.mjs; pgrep -fl "zsh$" | head -5', `H=.git/hooks; ls "$H"; awk '/x$/ { n += 1 } END { print n }' f > out.txt`,
         `python3 -c 'print("Command: git push --no-verify origin main")'`,
+        "zsh -c 'ls src/(a)/x.mjs'", 'rm -f build/(debug)/*.o', 'ls *(om[1])',
     ];
     for (const profile of ['clean', 'strict']) {
         const dir = makeRepo(profile);

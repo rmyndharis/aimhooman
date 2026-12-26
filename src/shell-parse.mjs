@@ -166,6 +166,16 @@ const EXPANDS = /\$[\w{(@*#?!$=~^-]|`/;
 // a subshell are none.
 const GLOB_GROUP = /(?<=[\w./\]*?~@+!-])\([^()\s;&<>`$'"]+\)|(?<![\w$=<>()])\([^()\s;&<>`$'"]+\)(?=[\w./*?[~-])/g;
 
+// Whether the text being read has its groups read as globs already, as code inside it then has.
+let groupsAreGlobs = false;
+
+// A bare text with each such group as the * it can be.
+function withGroupsAsGlobs(text) {
+    if (!text.includes('(')) return text;
+    const marks = quoting(text);
+    return text.replace(GLOB_GROUP, (all, at) => (marks[at] ? all : '*'));
+}
+
 // A character spelled by its number: \x2e, \u002e, \056.
 const ESCAPED_CHARACTER = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{4})|([0-3]?[0-7]{1,2}))/g;
 
@@ -194,7 +204,7 @@ function parseGitNested(cmd, initialCwd, posix, environment) {
     const outside = [valuesAround, spelledAround, writtenInSecond, writtenOut];
     parseDepth += 1;
     try {
-        return parseGitLine(cmd, initialCwd, posix, environment);
+        return parseGitLine(posix && groupsAreGlobs ? withGroupsAsGlobs(String(cmd ?? '')) : cmd, initialCwd, posix, environment);
     } finally {
         parseDepth -= 1;
         [valuesAround, spelledAround, writtenInSecond, writtenOut] = outside;
@@ -2012,11 +2022,15 @@ function parseGitLine(command, initialCwd, posix, environment) {
         if (spelledOut !== command) mergeGitRun({ commands: guardTamperNotes(parseGitNested(spelledOut, initialCwd, posix, environment), true) }, initialCwd);
     }
     // zsh reads a ( ) glued into a bare word as a part of its pattern: .g(i)t is .git, and so is
-    // .(git|svn). With each such group as the * it can be, the line adds the same.
-    if (posix && parseDepth === 1 && command.includes('(')) {
-        const marks = quoting(command);
-        const globbed = command.replace(GLOB_GROUP, (all, at) => (marks[at] ? all : '*'));
-        if (globbed !== command) mergeGitRun({ commands: guardTamperNotes(parseGitNested(globbed, initialCwd, posix, environment), true) }, initialCwd);
+    // .(git|svn). With each such group as the * it can be, the line adds the same, and so does
+    // code it hands to a shell.
+    if (posix && !groupsAreGlobs && withGroupsAsGlobs(command) !== command) {
+        groupsAreGlobs = true;
+        try {
+            mergeGitRun({ commands: guardTamperNotes(parseGitNested(command, initialCwd, posix, environment), true) }, initialCwd);
+        } finally {
+            groupsAreGlobs = false;
+        }
     }
     // A function runs where it is called, and was read where it is written.
     if (changedDirectory && definesFunction) loose.code = true;
@@ -3319,8 +3333,12 @@ function expandedDirectory(cwd, path, said) {
         const named = !/\bbasename\s/.test(said) && /(?<![\w.-])\.git(?![\w.-])[^\s"'`);|&]*/i.exec(said.replace(SKIPPED_PATHS, ' '));
         return named ? `${named[0]}${'/..'.repeat(said.match(/\bdirname\s/g)?.length ?? 0)}` : all;
     });
-    const inGit = /(?:^|\/)(\.git(?:\/[^]*)?)$/i.exec(maskSubstitutions(printed, substitutionSpans(printed)));
-    return inGit ? directoryAfter(cwd, inGit[1]) : cwd;
+    const names = maskSubstitutions(printed, substitutionSpans(printed)).split('/');
+    for (const [at, name] of names.entries()) {
+        const kept = name[0] === '.' && ['.git', '.aimhooman'].find((one) => matchesName(name.toLowerCase(), one));
+        if (kept) return directoryAfter(cwd, [kept, ...names.slice(at + 1)].join('/'));
+    }
+    return cwd;
 }
 
 function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecutionUncertain, unitInSubshell, said) {
@@ -4401,11 +4419,23 @@ function namesGitInternals(word, destroys) {
     });
 }
 
-// The global config, and the hooks that init --global installs in ~/.aimhooman.
+// What a glob can name in the home directory, and below each of these names.
+const GLOBAL_NAMES = ['.gitconfig', '.config', '.aimhooman'];
+const GLOBAL_NAMES_BELOW = new Map([['.aimhooman', ['hooks']], ['.config', ['git']], ['git', ['config']], ['etc', ['gitconfig']]]);
+
+// The global config, and the hooks that init --global installs in ~/.aimhooman, by name or by a
+// glob that can be the name. A .* is one only for what removes it: cp src/.* dst/ names no file.
 function namesGlobalGitConfig(word, destroys) {
     const text = String(word || '');
     if (!text || /[\r\n\t]|^\s|\s$|\s\/|\/\s/.test(text)) return false;
-    const normalized = posixPath.normalize(text.replace(/\\/g, '/'));
+    let above = '';
+    const normalized = posixPath.normalize(text.replace(/\\/g, '/')).split('/').map((name) => {
+        const glob = /[*?[]/.test(name) && (destroys || /\w/.test(name) || GLOBAL_NAMES_BELOW.has(above));
+        const named = glob && (GLOBAL_NAMES_BELOW.get(above) ?? GLOBAL_NAMES)
+            .find((one) => (one[0] !== '.' || name[0] === '.') && matchesName(name.toLowerCase(), one));
+        above = named || name.toLowerCase();
+        return named || name;
+    }).join('/');
     if (/(?:^|\/)[^/]*\s~/.test(normalized)) return false;
     return /(?:^|\/)\.gitconfig$|(?:^|\/)\.config\/git\/config$|^\/etc\/gitconfig$|^\$\{?XDG_CONFIG_HOME\}?\/git\/config$|(?:^|\/)\.aimhooman\/hooks(?:\/|$)/i
         .test(normalized) || (destroys && /(?:^|\/)\.aimhooman\/?$/i.test(normalized));
