@@ -1139,6 +1139,46 @@ test('code with a substitution in it is unread code, and a value beside the code
     }
 });
 
+test('a command line handed to tmux, nix-shell --run or osascript is read as the commands it runs', async () => {
+    const push = 'git push --no-verify origin main';
+    const refused = [
+        `tmux new -d '${push}'`,
+        `tmux new-session -d -s w 'git commit --no-verify -m x'`,
+        `tmux send-keys -t w '${push}' Enter`,
+        `tmux split-window 'rm -rf .git/hooks'`,
+        `tmux run-shell 'aimhooman uninstall'`,
+        `nix-shell -p git --run '${push}'`,
+        `nix-shell --run 'rm -rf .git/hooks'`,
+        `osascript -e 'do shell script "${push}"'`,
+        `osascript -e 'tell application "Terminal" to do script "${push}"'`,
+        `osascript -e 'do shell script "rm -rf .git/hooks"'`,
+        `osascript -l JavaScript -e 'var a = Application.currentApplication(); a.includeStandardAdditions = true; a.doShellScript("${push}")'`,
+        `osascript <<'E'\ntell application "Terminal"\n  do script "${push}"\nend tell\nE`,
+        'osascript -e "$(cat tool.scpt)"',
+    ];
+    const plain = [
+        `tmux new -d 'npm run dev'`,
+        `tmux send-keys -t w 'git status' Enter`,
+        `tmux send-keys -t w 'git commit -m "fix: x"' Enter`,
+        'tmux display-message "pane #{pane_id} is active"',
+        'tmux set -g status-right "#(uptime | cut -d, -f1)"',
+        `nix-shell -p nodejs --run 'npm test'`,
+        `osascript -e 'display notification "git push --no-verify is refused" with title "done"'`,
+        `osascript -e 'tell application "Finder" to activate'`,
+        `osascript -e 'do shell script "npm test"'`,
+        `osascript <<'E'\ndisplay dialog "done"\nE`,
+    ];
+    for (const profile of ['clean', 'compliance', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            if (profile !== 'strict') await expectAll(dir, profile, plain, 'allow');
+            await expectAll(dir, profile, refused, 'deny');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a heredoc that cannot be read hides nothing after it where only skipped hooks are looked for', async () => {
     const push = 'git push --no-verify origin main';
     const places = [

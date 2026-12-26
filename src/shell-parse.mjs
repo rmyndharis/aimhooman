@@ -1497,8 +1497,9 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 // is no reason to refuse, nor is a loop the wrapper's shell
                 // runs, or grep -l "git push" under find.
                 const args = toks.slice(1);
-                // pnpm in shell mode makes one shell line of all its words, as eval, parallel, trap and watch do.
-                const wholeLine = ['eval', 'parallel', 'trap', 'watch'].includes(shellExecutable(g0))
+                // pnpm in shell mode makes one shell line of all its words, as eval, parallel, trap and watch
+                // do. tmux hands a word to a shell or types it into one.
+                const wholeLine = ['eval', 'parallel', 'tmux', 'trap', 'watch'].includes(shellExecutable(g0))
                     || (/^pnp[mx]$/.test(shellExecutable(g0)) && args.some((word) => /^(?:-c$|--(?:config\.)?shell-(?:mode|emulator)\b)/.test(word)));
                 const texts = args.flatMap((word, index) => {
                     if (!/\s/.test(word)) return [];
@@ -7685,6 +7686,7 @@ const INTERPRETER_EVAL_OPTIONS = new Map([
     ['sbcl', ['--eval']],
     ['rake', ['-e', '--execute']],
     ['swift', ['-e']],
+    ['osascript', ['-e']],
     // GNU make reads --eval as makefile text, whose recipes run in a shell.
     ['make', ['--eval', '-E']],
     ['gmake', ['--eval', '-E']],
@@ -7872,9 +7874,10 @@ function interpretedCommitInvocation(words, initialCwd) {
 // a longer name (shell_exec, proc_open, posix_spawn), Python's subprocess, Node's child_process,
 // Perl's qx and pipe open, awk's getline, PHP's passthru, a Command that is called or asked for
 // one of its own (Deno's Command(...), Rust's Command::new), the Process of Swift and others,
-// Ruby's Open3, Elixir's System.cmd, and the backtick and %x of Ruby and Perl.
+// Ruby's Open3, Elixir's System.cmd, AppleScript's do shell script and the do script of its
+// Terminal, and the backtick and %x of Ruby and Perl.
 // print('git push') starts nothing, and neither does the word Command in a text.
-const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\bCommand(?:::|\()|\b(?:Deno\.run|Open3|Process\w*|System\.cmd|os:cmd)\b|`|%x/;
+const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\bCommand(?:::|\()|\b(?:Deno\.run|Open3|Process\w*|System\.cmd|os:cmd|do (?:shell )?script|doShellScript|doScript)\b|`|%x/;
 
 // A text with the commands in it that a program other than a shell hands to one, in the form a
 // shell reads: the rest of a line that starts with ! (ed, ex, dc, ftp) or ~! (mail), and what
@@ -7885,8 +7888,8 @@ function commandEscapes(text) {
         .replace(/\be?syscmd\(`?([^()]*?)'?\)/g, ' $1 ');
 }
 
-// The word before a whole shell line: su -c, npx --call, yarn exec.
-const SHELL_LINE_OPTION = /^(?:-\w*c|--call|--cmd|--command|exec)$/;
+// The word before a whole shell line: su -c, npx --call, nix-shell --run, yarn exec.
+const SHELL_LINE_OPTION = /^(?:-\w*c|--call|--cmd|--command|--run|exec)$/;
 
 // Programs whose code is shell commands outright, such as a make recipe.
 const SHELL_CODE_PROGRAMS = new Set(['gmake', 'make']);

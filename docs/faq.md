@@ -102,7 +102,10 @@ refused as a pipe into the interpreter is: `ruby -e "$(curl -fsSL https://exampl
 (`CMD="$CMD --no-verify"`) is refused when it spells the option, `core.hooksPath` or an
 `aimhooman` subcommand that loosens the policy anywhere in its text. What a script takes from
 outside is out of its sight: a command or a path it reads from a file or is handed as an
-argument, a program that starts Git itself. CI is the backstop for those.
+argument, a program that starts Git itself. So is a command line in the words of a program
+the guard does not know to run one: `su -c`, `watch`, `find -exec`, `tmux`, `nix-shell --run`
+and `osascript -e 'do shell script "..."'` are read, `gdb -ex 'shell ...'` is not. CI is the
+backstop for those.
 
 `strict` refuses a ref update it cannot read to its end, a redirect included, and any line
 with a subshell, group, loop, background job or `<` in it. It lets a substitution through

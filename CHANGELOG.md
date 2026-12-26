@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A plain value that makes a pipe feed code is read as that value: `S=e; cat notes.txt | sed "$S"` is refused.
 - Code that a quoted substitution prints from a heredoc or a here-string is read as that code: `python3 -c "$(cat <<'EOF'` with `subprocess.run(['git', 'push', '--no-verify'])` under it is refused.
 - awk's own pipe is found behind a bar that the shell quotes: `cat t.md | awk -F "|" '{print | "sh"}'` is refused.
+- A command line handed to `tmux`, to `nix-shell --run` or to `osascript` is read as the commands it runs: `tmux send-keys 'git push --no-verify origin main' Enter` and `osascript -e 'do shell script "rm -rf .git/hooks"'` are refused.
 
 ### Added
 
