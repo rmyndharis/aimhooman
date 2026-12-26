@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command that writes right below `.git` through an expansion is refused, as in `rm -f ".git/$NAME"`: the name can be `hooks`. `.git/$NAME.lock` and a name the line sets first, as in `E=index.lock; rm -f .git/$E`, are allowed.
 - An option of `git push` whose name expands, as in `--no-$X`, is refused.
 - Once a line gives `IFS` another character, a value is read as the words that cuts it into: `IFS=:; H=.git:hooks; rm -rf $H` is refused.
+- A value with a blank in it is read as the words the shell cuts it into where it expands without quotes: `G="x .git/hooks"; rm -rf $G` and `set -- "x .git/hooks"; rm -rf $1` are refused.
+- A positional parameter that holds `.git` as one of its words is refused beside a program that writes, as in `set -- "--exclude .git"; tar czf out.tgz $1 .`; the same words in a name are read as written.
+- A value that spells the hooks, the Git config or aimhooman's state inside a longer name is refused where the line trims or rewrites it: `G=x.git/hooks; rm -rf "${G#x}"`.
+- A script that keeps a whole command in a name is read as that command: `CMD="git push --no-verify"` with `$CMD` on the next line is refused.
 - A ref update inside `$(...)` is judged like one on the line: on `clean` and `compliance`, `echo "$(git push origin main | tail -1)"` and `x=$(git push origin "$(git branch --show-current)")` are refused.
 - A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
 - Code that starts a process through `Deno.Command`, Swift's `Process`, PHP's `shell_exec` or Ruby's `Open3` is read for the Git it runs.
@@ -82,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
 - On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` is allowed, and `$(brew --prefix)/bin/git push --no-verify origin main` is refused as before.
+- A name the line gives a command in plain words is read as that command, on every profile: `CMD="npm test"; $CMD` is allowed, and `CMD="git push origin main"; $CMD` is refused as before.
 - A line whose names hold values that add more than 64 KB once written out is refused: the guard reads a line a second time with those values in place, and stops there.
 
 ### Removed

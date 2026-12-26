@@ -591,6 +591,110 @@ test('a value is the words the shell cuts it into once the line gives IFS anothe
     }
 });
 
+test('a value with a blank in it is the words the shell cuts it into where it expands without quotes, whatever carries it', async () => {
+    const refused = [
+        // A name.
+        'G="x .git/hooks"; rm -rf $G', 'G=".git hooks"; rm -rf $G', "G='.git/hooks x'; rm -rf $G", 'P="x .git"; rm -rf $P',
+        'X="-rf .git/hooks"; rm $X', 'K="core.hooksPath /dev/null"; git config $K', 'G=x\\ .git/hooks; rm -rf $G',
+        "G=$'x .git/hooks'; rm -rf $G", 'G="x\t.git/hooks"; rm -rf $G', 'A="x .git/hooks"; B=$A; rm -rf $B',
+        `sh -c 'G="x .git/hooks"; rm -rf $G'`, 'C="git push --no-verify origin main"; $C', 'A="uninstall --yes"; npx aimhooman $A',
+        'T=".git/hooks/pre-push /tmp/x"; mv $T',
+        // A positional parameter, a default, an array, what read is fed.
+        'set -- "x .git/hooks"; rm -rf $1', 'set -- "x .git/hooks"; rm -rf $@', 'rm -rf ${G:-x .git/hooks}', 'rm -rf ${G:-.git hooks}',
+        ': "${G:=x .git/hooks}"; rm -rf $G', 'a=("x .git/hooks"); rm -rf ${a[0]}', 'a=(".git hooks"); rm -rf ${a[0]}',
+        'read -r p <<< "x .git/hooks"; rm -rf $p',
+        // The same through a character the line gives IFS.
+        'IFS=,; set -- x,.git/hooks; rm -rf $1', 'IFS=,; set -- .git,hooks; rm -rf $1', 'IFS=,; rm -rf ${G:-x,.git/hooks}',
+        'IFS=,; : "${G:=x,.git/hooks}"; rm -rf $G', 'IFS=,; a=(x,.git/hooks); rm -rf ${a[0]}', 'IFS=,; read -r p <<< x,.git/hooks; rm -rf $p',
+        'IFS=,; G=x,.git; H=$G; rm -rf $H',
+        // A name reached through another is expanded where the line does not show.
+        'T="x .git/hooks"; X=T; rm -rf ${!X}', 'G="$P .git/hooks"; sh -c "rm -rf $G"',
+        // Quotes that close before the expansion leave it bare, and one that trims the value can leave a word of it.
+        'set -- "x .git/hooks"; rm -rf ""$1""', `G='(x) .git/hooks'; rm -rf ""$G""`, 'set -- "x .git/hooks"; rm -rf "a"$1"b"',
+        'G="x .git/hooks"; rm -rf "${G#x }"', 'set -- "x .git/hooks"; rm -rf "${1#x }"', 'set -- "x .git/hooks"; rm -rf "${1##* }"',
+        `G='y (x) .git/hooks'; rm -rf "\${G#y (x) }"`, 'G="x .git/hooks"; rm -rf "${G:2}"', 'set -- "x .git/hooks"; rm -rf \\"$1\\"',
+        'G="x .git/hooks"; P=x; rm -rf "${G#${P} }"',
+        // In double quotes the value is one word, and words again for the shell it is handed to.
+        'set -- "x .git/hooks"; sh -c "rm -rf $1"', 'read -r p <<< "x .git/hooks"; bash -c "rm -rf $p"',
+        'set -- "x .git/hooks"; xargs rm -rf <<< "$1"', 'G="x .git/hooks"; sh -c "rm -rf $G"',
+        // A value that is not read word for word still shows the path in its text.
+        'G="$P .git/hooks"; rm -rf $G', 'G="x "".git/hooks"; rm -rf $G', "G=$'x\t.git/hooks'; rm -rf $G", 'G="x\n.git/hooks"; rm -rf $G',
+        `G='x '".git/hooks"; rm -rf $G`,
+        // A positional parameter is not followed to the word it lands in: .git among them counts
+        // beside a program that writes, where the same words in a name are read as written.
+        'set -- "--exclude .git"; tar czf out.tgz $1 .', 'set -- --exclude .git; tar czf out.tgz "$@" .',
+    ];
+    // Each line with the same command written out: the answer is the one that gets.
+    const twins = [
+        ['EX="--exclude .git"; tar czf out.tgz $EX .', 'tar czf out.tgz --exclude .git .'],
+        ['OPTS="-a --delete --exclude .git"; rsync $OPTS src/ dst/', 'rsync -a --delete --exclude .git src/ dst/'],
+        ['EXCLUDES="--exclude .git --exclude node_modules"; rsync -a $EXCLUDES . /tmp/backup/', 'rsync -a --exclude .git --exclude node_modules . /tmp/backup/'],
+        ['GREP_OPTS="--exclude-dir=.git -rn"; grep $GREP_OPTS TODO .', 'grep --exclude-dir=.git -rn TODO .'],
+        ['DIRS="src tests .github"; rm -rf $DIRS', 'rm -rf src tests .github'],
+        ['PATHS=".git/hooks/pre-commit.sample docs"; ls -l $PATHS', 'ls -l .git/hooks/pre-commit.sample docs'],
+        ['FILES="README.md .gitignore"; git add $FILES', 'git add README.md .gitignore'],
+        ['MSG="fix .git/hooks docs"; git commit -m "$MSG"', 'git commit -m "fix .git/hooks docs"'],
+        ['D="build out"; rm -rf $D', 'rm -rf build out'],
+        ['T="x .git"; ls $T', 'ls x .git'],
+        ['CP_OPTS="-R .git/hooks"; cp $CP_OPTS /tmp/hooks-backup', 'cp -R .git/hooks /tmp/hooks-backup'],
+        ['CMD="npm test"; $CMD', 'npm test'],
+        ['G="x .git/hooks"; rm -rf "$G"', 'rm -rf "x .git/hooks"'],
+        ['G="x .git/hooks"; ls $G', 'ls x .git/hooks'],
+        [': "${G:=x .git/hooks}"; rm -rf "$G"', 'rm -rf "x .git/hooks"'],
+        ['rm -rf "${G:-x .git/hooks}"', 'rm -rf "x .git/hooks"'],
+        ['set -- "x .git/hooks"; rm -rf "$1"', 'rm -rf "x .git/hooks"'],
+    ];
+    // Text that names the hooks and is handed on in quotes stays text.
+    const plain = [
+        `MSG='docs: .git/hooks (pre-push); closes #3'; git commit -m "$MSG"`,
+        `git commit -m "$(cat <<'EOF'\nfix: update .git/hooks docs\nEOF\n)"`,
+        `MSG="$(cat <<'EOF'\nfix: update .git/hooks docs\nEOF\n)"; git commit -m "$MSG"`,
+        'set -- "x .git/hooks"; ls $1', 'read -r a b <<< "x .git/hooks"; echo "$a"',
+        // A value that goes nowhere, or is handed on whole, beside a removal of something else.
+        `T='see .git/hooks'; rm -rf "$OUT"`, `T='see .git/hooks'; rm -rf $OUT`, `read -r T <<< 'see .git/aimhooman'; rm -rf "$OUT"`,
+        `MSG='docs: .git/hooks (pre-push)'; git commit -m "$MSG"; rm -rf "$OUT"`, `MSG='docs: .git/hooks (pre-push)'; git commit -m "$MSG"; rm -rf $TMP`,
+        `grep -q 'A=1; cat .git/hooks/pre-commit' notes.md; rm -rf "$OUT"`, `git commit -m 'A=1; see .git/hooks/pre-commit'; rm -rf "$OUT"`,
+        `set -- 'see .git/hooks'; rm -rf "$OUT"`, 'set -- "x .git/hooks"; rm -rf "$1"', 'read -r p <<< "x .git/hooks"; rm -rf "$p"',
+        'set -- "x .git/hooks"; rm -rf "$@"', 'set -- "x .git/hooks"; rm -rf "$*"', 'set -- "x .git/hooks"; rm -rf "${1}"',
+        'set -- "x .git/hooks"; rm -rf "${1:-y}"', 'set -- "x .git/hooks"; rm -rf "$1"x',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            for (const [line, twin] of twins) assert.equal(await decide(dir, line), await decide(dir, twin), `${profile}: ${line}`);
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a value an expansion trims or rewrites is the path it holds, where the value spells that path', async () => {
+    const refused = [
+        'G=x.git/hooks; rm -rf "${G#x}"', 'G=x.git/hooks; rm -rf ${G#x}', 'G=.git/hooksx; rm -rf "${G%x}"', 'G=.git/configx; rm -f "${G%x}"',
+        'G=.git/aimhoomanx; rm -rf "${G%x}"', 'G=xx.git/hooks; rm -rf "${G:2}"', 'G=x.GIT/HOOKS; rm -rf "${G#x}"',
+        // Through another name, a positional parameter, an array, and in zsh a modifier behind the name.
+        'G=x.git/hooks; H="${G#x}"; rm -rf "$H"', 'set -- x.git/hooks; rm -rf "${1#x}"', 'a=(x.git/hooks); rm -rf "${a[0]#x}"',
+        'G=.git/hooks.bak; rm -rf $G:r', "sh -c 'G=x.git/hooks; rm -rf \"${G#x}\"'", 'read -r G <<< x.git/hooks; rm -rf "${G#x}"',
+    ];
+    const plain = [
+        // The value as it stands is the hooks of a bare repository, and a trim of another name says nothing of it.
+        'G=x.git/hooks; rm -rf "$G"', 'G=x.git/hooks; rm -rf "${G}"', 'G=x.git/hooks; f=a.ts; mv "$f" "${f%.ts}.js"; ls "$G"',
+        'REPO=https://github.com/o/r.git; git clone "$REPO" "/tmp/${REPO##*/}"', 'f=src/a.ts; mv "$f" "${f%.ts}.js"',
+        'HOOKS=/srv/repos/app.git/hooks; chmod +x "${HOOKS}/post-receive"', 'URL=git@github.com:o/r.git; mkdir -p "work/${URL##*/}"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a line that gives many names a value is read like a short one, while the values written out stay near its length', async () => {
     const lines = (count, between = '\n') => `${Array.from({ length: count }, (_, i) => `V${i}=v${i}`).join(between)}${between}echo ${Array.from({ length: count }, (_, i) => `"$V${i}"`).join(' ')}`;
     const plain = [
