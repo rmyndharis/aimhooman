@@ -107,7 +107,10 @@ only as text for a program that prints or sends it (`echo $(date)`, not `npm tes
 and a pipeline only of programs it knows (`git log | head`, not `ps aux | grep node`).
 
 On every profile a heredoc is read as what its command makes of it: text for `cat`, code for
-`bash` or `python3`. Arithmetic over numbers and names (`echo $((a > b))`) is a number.
+`bash` or `python3`. A quoted substitution that only prints one is its text, so
+`git commit -m "$(cat <<'EOF'` with the message under it is a commit with that message, and
+`python3 -c "$(cat <<'EOF'` runs the code under it. Arithmetic over numbers and names
+(`echo $((a > b))`) is a number.
 
 All this holds for a tool that runs a POSIX shell. A line for a PowerShell, `cmd` or fish tool is
 not read that closely: `clean` and `compliance` let through `cd`, `echo` and the Git commands that

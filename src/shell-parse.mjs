@@ -483,7 +483,7 @@ export function configuredGitRisk(listing, cwd) {
 // The line as every check reads it: a heredoc in the place of a word, no comments and no
 // backslash-newlines, and $'...' decoded.
 export function normalizeShellLine(command) {
-    return normalizeAnsiCQuotes(stripShellComments(inlineHeredocs(joinOpenerContinuations(String(command ?? '')))));
+    return normalizeAnsiCQuotes(stripShellComments(withPrintedTexts(inlineHeredocs(joinOpenerContinuations(String(command ?? ''))))));
 }
 
 // chdir where a command starts. It is cd in zsh and in cmd, and no command in bash, so what
@@ -2288,6 +2288,26 @@ function inlineHeredocs(text) {
     return pending.length || unread ? unreadable() : out + text.slice(copied);
 }
 
+// The line with each "$( )" that only prints a text the line gives as that text:
+// python3 -c "$(cat <<'E'), its body and E run the body, as python3 -c 'body' does. The heredoc
+// is read as the here-string that says the same, and the substitution has to be all that its
+// quotes hold. A text with a substitution of its own is none the line gives, and what an echo
+// prints is not its word: that of zsh and of sh turns \n into a line break.
+const PRINTS_ITS_TEXT = /^\s*(?:\/(?:usr\/)?bin\/)?cat\s*<<<\s*('(?:[^']|'\\'')*'|"(?:[^"\\$`]|\\[^]|\$(?!\())*")\s*$/;
+function withPrintedTexts(text) {
+    if (!text.includes('<<') || !text.includes('"$(')) return text;
+    let out = '';
+    let copied = 0;
+    for (const span of substitutionSpans(text)) {
+        const word = span.inner?.includes('<<') && span.opened === span.start - 1 && text[span.end] === '"'
+            ? PRINTS_ITS_TEXT.exec(inlineHeredocs(span.inner))?.[1] : null;
+        if (!word) continue;
+        out += text.slice(copied, span.opened) + word;
+        copied = span.end + 1;
+    }
+    return out + text.slice(copied);
+}
+
 // A heredoc's body as one word, and the rest of it from an expansion on that cannot be read.
 // Where it expands it reads as text in double quotes does, except that a " is a character of it.
 function heredocWord(body, { quoted, dash }) {
@@ -2876,6 +2896,8 @@ const BASH_PROMPT_FORM = /^!?(?:\w+|[@*])(?:\[[^\]]*\])?@P\}/;
 function substitutionSpans(text, posix = true) {
     const spans = [];
     let quote = '';
+    // Where the double quote that is open was opened.
+    let opened = -1;
     let arithmeticEnd = -1;
     const closing = arithmeticReader(text);
     for (let i = 0; i < text.length; i += 1) {
@@ -2890,6 +2912,7 @@ function substitutionSpans(text, posix = true) {
         }
         if (char === '"') {
             quote = quote ? '' : '"';
+            opened = i;
             continue;
         }
         if (char === "'" && !quote) {
@@ -2942,7 +2965,7 @@ function substitutionSpans(text, posix = true) {
             spans.push({ start: i, end: text.length, inner: null, kind });
             break;
         }
-        spans.push({ start: i, end: close + 1, inner: text.slice(from, close), kind });
+        spans.push({ start: i, end: close + 1, inner: text.slice(from, close), kind, opened: quote ? opened : -1 });
         i = close;
     }
     return spans;

@@ -1010,6 +1010,55 @@ test('a heredoc is read like the argument or the file that says the same', async
     }
 });
 
+test('a "$( )" that only prints a heredoc or a here-string is read as the text it prints', async () => {
+    const printed = (body, mark = "'EOF'") => `"$(cat <<${mark}\n${body}\nEOF\n)"`;
+    const push = 'git push --no-verify origin main';
+    const refused = [
+        `python3 -c ${printed("import subprocess\nsubprocess.run(['git', 'push', '--no-verify', 'origin', 'main'])")}`,
+        `python3 -c ${printed("import shutil; shutil.rmtree('.git/hooks')")}`,
+        `node -e ${printed(`require('child_process').execSync('${push}')`)}`,
+        `perl -e ${printed(`system("${push}");`)}`,
+        `bash -c ${printed(push)}`,
+        `sh -c ${printed('rm -rf .git/hooks')}`,
+        `eval ${printed(push)}`,
+        `bash -c ${printed('aimhooman uninstall')}`,
+        // The body expands where its delimiter is bare, and is the same code.
+        `python3 -c ${printed(`import os\nos.system('${push}')`, 'EOF')}`,
+        `python3 -c ${printed(`import os\n\tos.system('${push}')`, '-EOF')}`,
+        // A here-string says the same.
+        `python3 -c "$(cat <<<'import os; os.system("${push}")')"`,
+        `bash -c "$(cat <<< '${push}')"`,
+        // What an echo or a printf prints is not written out: the echo of zsh and of sh turns
+        // \n into a line break and \x2d into a dash.
+        `bash -c "$(echo 'echo hi\\ngit commit -n -m x')"`,
+        `bash -c "$(echo 'echo hi\\x0a${push}')"`,
+        `bash -c "$(echo 'echo hi \\x3b git push \\x2d\\x2dno-verify origin main')"`,
+        // Glued to the rest of its word it is still a part of the code.
+        `bash -c ${printed('git push --no-')}'verify origin main'`,
+    ];
+    const plain = [
+        `python3 -c ${printed('print(1)')}`,
+        `node -e ${printed('console.log(1)')}`,
+        `bash -c ${printed('npm test')}`,
+        `git commit -m ${printed('Fix the parser\n\nIt read --no-verify in a message as an option.\nHooks live in .git/hooks.')}`,
+        `git commit -m ${printed('it\'s a "quoted" $HOME `tick` (message) & more; done')}`,
+        // What prints more than the text, or is no quoted word of its own, stays what it is.
+        `git commit -m "$(echo 'fix: x')"`,
+        `git commit -m "$(cat <<EOF\nfix: x on $(date)\nEOF\n)"`,
+        `echo "$(cat <<'EOF' | tr a b\nx\nEOF\n)"`,
+        `echo "a $(cat <<'EOF'\nx\nEOF\n) b"`,
+    ];
+    for (const profile of ['clean', 'compliance', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            if (profile !== 'strict') await expectAll(dir, profile, plain, 'allow');
+            await expectAll(dir, profile, refused, 'deny');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('a heredoc that cannot be read hides nothing after it where only skipped hooks are looked for', async () => {
     const push = 'git push --no-verify origin main';
     const places = [
@@ -1637,11 +1686,12 @@ test('a commit whose hooks run is not refused for a redirect, a pipe into a filt
             rmSync(dir, { recursive: true, force: true });
         }
     }
-    // strict does not read a commit it cannot see whole, with or without a redirect.
+    // strict does not read a commit it cannot see whole, with or without a redirect. A message
+    // that a heredoc gives is on the line, and one that a program prints is not.
     const dir = makeRepo('strict');
     try {
-        await expectAll(dir, 'strict', [heredoc, 'git commit -m x 2>&1', 'git commit -m x | tail -3'], 'deny');
-        await expectAll(dir, 'strict', ['git commit -m x'], 'allow');
+        await expectAll(dir, 'strict', ['git commit -m "$(date)"', 'git commit -m "$(cat msg.txt)"', 'git commit -m x 2>&1', 'git commit -m x | tail -3'], 'deny');
+        await expectAll(dir, 'strict', ['git commit -m x', heredoc], 'allow');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
