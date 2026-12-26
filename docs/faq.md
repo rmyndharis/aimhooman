@@ -86,10 +86,11 @@ state is refused on every profile: `rm -rf .git/hooks`, `git config core.hooksPa
 or a brace list (`H=.git/hooks; rm -rf "$H"`, `rm -rf .git/{hooks,info}`), and a read of
 those files is allowed. A script the line runs is read the same way, by its name
 (`bash release.sh`, `make deploy`, `npm run release`) or when the line writes it first with
-`echo`, `printf` or a heredoc. The guard runs nothing, so what a script puts together as it
-goes is out of its sight: a whole command kept in a variable
-(`CMD="git push --no-verify"; $CMD`), a path joined from two halves, a program that starts
-Git itself. CI is the backstop for those.
+`echo`, `printf` or a heredoc. The guard runs nothing. A name stands for the value the line
+or the script gives it, so `G=.git; H=hooks; rm -rf $G/$H` is read as the path it makes. What
+a script puts together in another way is out of its sight: a whole command kept in a variable
+(`CMD="git push --no-verify"; $CMD`), a path it reads from a file, a program that starts Git
+itself. CI is the backstop for those.
 
 `strict` refuses a ref update it cannot read to its end, a redirect included, and any line
 with a subshell, group, loop, background job or `<` in it. It lets a substitution through

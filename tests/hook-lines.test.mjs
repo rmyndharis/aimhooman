@@ -201,6 +201,160 @@ test('a substitution with a blank in it is one word: the program behind it is re
     }
 });
 
+test('a name the line gives a value is read as that value too: what is joined from names is the path, the option or the key written out', async () => {
+    const refused = [
+        'G=.git; H=hooks; rm -rf $G/$H', 'G=.git; H=hooks; rm -rf ${G}/${H}', 'G=.git; H=hooks; rm -rf "$G"/"$H"',
+        'G=.git; H=hooks; mv $G/$H /tmp/x', 'G=.git; H=hooks; chmod -R -x $G/$H', 'G=.git; H=hooks; : > $G/$H/pre-commit',
+        'G=.git; H=hooks; cp /dev/null $G/$H/pre-commit', 'G="$PWD/.git"; H=hooks; rm -rf $G/$H',
+        'G=.git; N=config; echo x >> $G/$N', 'G=.git; N=aimhooman/overrides.json; echo x > $G/$N',
+        'H=hooks; rm -rf .git/$H', 'cd .git; H=hooks; rm -rf $H',
+        // A name given the value of other names holds what they hold.
+        'G=.git; H=hooks; P=$G/$H; rm -rf $P', 'G=.git; H=hooks; P=$G/$H; Q=$P; rm -rf "$Q"',
+        'A=.gi; B=t/hooks; rm -rf $A$B', 'A=.git/ho; B=oks; rm -rf $A$B',
+        'A=--no-; B=verify; git push origin main "$A$B"', 'A=verify; git push origin main --no-$A', 'A=-no-verify; git push origin main -$A',
+        // The line a shell is handed sets names of its own, from its first word on.
+        `sh -c 'A=.gi; B=t/hooks; rm -rf $A$B'`, `sh -c 'A=--no-; B=verify; git push origin main $A$B'`, `sh -c 'A=aim; npx \${A}hooman uninstall'`,
+        `bash -c "G=.git; H=hooks; rm -rf \\$G/\\$H"`,
+        // A directory that comes through a name stays one the line does not show.
+        'D=.; git -C "$D" commit --no-verify -m x', 'D=.; X=--no-verify; git -C "$D" commit $X -m x',
+        'A=core; B=hooks; git config $A.${B}Path /dev/null', 'A=aim; npx ${A}hooman uninstall', 'A=un; aimhooman ${A}install',
+        // One read in single quotes by the shell that is handed the text.
+        "G=.git; H=hooks; sh -c 'rm -rf $G/$H'",
+    ];
+    const plain = [
+        'G=.git; H=hooks; ls $G/$H', 'G=.git; H=hooks; cat $G/$H/pre-commit', 'E=index.lock; rm -f .git/$E', 'D=build; rm -rf $D/out',
+        'T=/tmp/x; H=.git/hooks; ls $H; rm -rf $T', 'M=fix; N=1; echo "$M $N" > notes.txt', 'B=main; git log origin/$B -1',
+        'F=--stat; git log $F -1', 'A=no; B=verify; echo "--$A-$B"',
+    ];
+    // A commit that skips its hook through a name is the commit with the option written out:
+    // checked by the guard on clean, refused on strict.
+    const skips = ['git commit --no-verify -m x', 'X=--no-verify; git commit $X -m x', 'FLAGS="-n"; git commit $FLAGS -m release'];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+            await expectAll(dir, profile, skips, profile === 'clean' ? 'allow' : 'deny');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('an expansion in the place of a protected name can be that name: below .git, in an option, in a config key', async () => {
+    const refused = [
+        // A value that is not in force where the name expands leaves .git/ itself: one given to
+        // another command, set later, set behind a test or a pipe, taken back, or set twice.
+        'E=index.lock true; rm -rf .git/$E', 'rm -rf .git/$E; E=index.lock', '[ -f x ] && E=index.lock; rm -rf .git/$E',
+        'E=index.lock; unset E; mv .git/$E /tmp/y', 'E=index.lock | cat; rm -rf .git/$E', `E=index.lock; eval "E=hooks"; rm -rf .git/$E`,
+        'cd . && E=index.lock; rm -rf .git/$E', 'B=a-b true; git push origin "${B#a}"',
+        // A shell that is started does not have a value the line did not export to it.
+        `E=index.lock; sh -c 'rm -rf .git/$E'`,
+        // A builtin handed the name through an expansion, or a nameref, can set or unset any name.
+        'Y=x; X=Y; unset $X; rm -rf .git/$Y', 'Y=x; X=Y; unset ${X}; rm -rf .git/$Y', 'Y=x; X=Y; declare $X=hooks; rm -rf .git/$Y',
+        'Y=x; X=Y; export "$X=hooks"; rm -rf .git/$Y', 'Y=x; X=Y; local $X=hooks; rm -rf .git/$Y', 'Y=x; X=Y; getopts h $X; rm -rf .git/$Y',
+        'Y=x; declare -n R=Y; R=hooks; rm -rf .git/$Y', 'Y=x; X=Y; printf -v "$X" hooks; rm -rf .git/$Y',
+        // The name right below .git, for a command that writes: it can be hooks, config or aimhooman.
+        'rm -f ".git/$NAME"', 'rm -rf ".git/$1"', 'rm -rf .git/${X}', 'rm -rf .git/ho$X', 'rm -rf .git/$(cat name.txt)', 'rm -rf .git/`cat n`',
+        'chmod -x .git/$X/pre-commit', 'echo x > .git/$X', 'mv .git/$X /tmp/y', 'G=.git; rm -rf $G/$(echo hooks)', 'P=.git/$X; rm -rf "$P"',
+        // The name of an option of a push.
+        'git push origin main -$X', 'git push origin main --$X', 'git push origin main --no-$(echo verify)', 'git push origin main -$(echo -no-verify)',
+        // A value the line sets and then trims, cuts or rewrites in a word of the push.
+        'X=--no-verify_; git push origin main "${X%_}"', 'X=--no-verify-jwt; git push origin main "${X%-jwt}"',
+        'X=x--no-verify_; git push origin main "${X:1:11}"', 'X=--no-verify_; git push origin main "${X/_/}"',
+        'X=--NO-VERIFY; git push origin main "${X,,}"', 'X=--no-xverify; git push origin main "${X/x/}"',
+        'Y=--no-verify_; X=Y; git push origin main "${!X%_}"', 'X=--NO-VERIFY; git push origin main "${(L)X}"',
+        // The key of a config that is written.
+        'git config core.hooks$(echo Path) /dev/null', 'git config core.$X /dev/null', 'git config include.$X /tmp/x', 'git config "$K" /dev/null',
+        'git config "$(cat k.txt)" /dev/null', 'K=$(cat k.txt); git config "$K" /dev/null', 'git config set "$K" /dev/null', 'git config --add core.$X /dev/null',
+        'git config --unset core.$X',
+    ];
+    const plain = [
+        'rm -f .git/$X.lock', 'rm -f .git/index.$X', 'cat .git/$X', 'ls .git/$X', 'rm -f ".git/refs/heads/$B"', 'echo x > .git/info/$F',
+        'git push --force-with-lease=$B origin main', 'git push -u origin "$BRANCH"', 'git push origin "$A:$B"', 'git push origin "${GITHUB_REF#refs/heads/}"',
+        'B=feature/x; git push origin "$B"', 'git push origin "v${VERSION}"', 'git push -o ci.skip origin "$B"', 'git push --push-option=$X origin main',
+        'B=main; git push origin "${B:-main}"', 'git push origin "${B%%/*}"',
+        // A value the line sets before anything else runs is in force wherever it expands.
+        'export E=index.lock; rm -f .git/$E', 'E=index.lock\nrm -f .git/$E', 'A=1; E=index.lock; rm -f .git/$E', 'MSG="a b"; E=index.lock; rm -f .git/$E',
+        'E=index.lock && rm -f .git/$E', 'X=--no-verify true; git commit $X -m x', `sh -c 'E=index.lock; rm -f .git/$E'`,
+        'E=index.lock; export PATH="$PATH:/x"; rm -f .git/$E', 'E=index.lock; unset FOO; rm -f .git/$E', `E=index.lock; printf '%s\\n' "$E"; rm -f .git/$E`,
+        'E=index.lock; read -r a b <<< "$L"; rm -f .git/$E',
+        // A value with no dash in it holds no option, whatever is cut from it.
+        'B=feature/x; git push origin "${B#feature/}"', 'V=1.2.3; git push origin "v${V%.*}"', 'B=Main; git push origin "${B,,}"',
+        'git config user.name "$NAME"', 'git config "user.$K" x', 'git config --get "$K"', 'git config submodule.$name.branch main', 'git config "$K"',
+        'git config --unset "user.$K"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a value is the words the shell cuts it into once the line gives IFS another character', async () => {
+    const refused = [
+        // The plain twins: git commit --no-verify -a -m x, rm -rf .git hooks, git config core.hooksPath /dev/null.
+        'IFS=,\nX=--no-verify,-a,-m,x\ngit commit $X', 'IFS=,; X=--no-verify,-a,-m,x; git commit $X',
+        "bash -c 'IFS=,; X=--no-verify,-a,-m,x; git commit $X'",
+        'IFS=:; H=.git:hooks; rm -rf $H', 'IFS=x; P=.gitxhooks; rm -rf $P', 'export IFS=,; H=.git,hooks; rm -rf $H',
+        'IFS=, ; H=hooks,x; rm -rf .git/$H', 'IFS=,; K=core.hooksPath,/dev/null; git config $K',
+        "IFS=','; K=core.hooksPath,/dev/null; git config $K", 'IFS=","; H=.git,hooks; rm -rf $H',
+        'IFS=,; P=.git,hooks; for p in $P; do rm -rf "$p"; done', 'H=.git:hooks; IFS=:; rm -rf $H',
+        'IFS=,; X=push,--no-verify,origin,main; git $X', 'IFS=,; A=uninstall,--yes; npx aimhooman $A',
+        // A name the line sets first is not taken at its word then.
+        'IFS=o; H=hooks; rm -rf .git/$H',
+    ];
+    const plain = [
+        // IFS given to one command, blanks alone, a copy put back, and values that cut into nothing protected.
+        'IFS=, read -r a b <<< "$line"; echo "$a"', 'F=data.csv; while IFS=, read -r a b; do echo "$a"; done < "$F"',
+        'LIST=a,b,c; IFS=,; for x in $LIST; do echo "$x"; done', 'X=a,b; IFS=,; echo $X', 'IFS=:; for d in $PATH; do echo "$d"; done',
+        `IFS=$'\\n'; for f in $(ls); do echo "$f"; done`, 'old=$IFS; IFS=,; echo "${a[*]}"; IFS=$old',
+        `E=index.lock; IFS=$'\\n'; rm -f .git/$E`, 'E=index.lock; IFS=, read -r a b <<< "$L"; rm -f .git/$E',
+        'IFS=,; MSG=fix,typo; git commit -m "$MSG"',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a line that gives many names a value is read like a short one, while the values written out stay near its length', async () => {
+    const lines = (count, between = '\n') => `${Array.from({ length: count }, (_, i) => `V${i}=v${i}`).join(between)}${between}echo ${Array.from({ length: count }, (_, i) => `"$V${i}"`).join(' ')}`;
+    const plain = [
+        lines(40, '; '), `cat > setup.sh <<'EOF'\n${lines(40)}\nEOF`, `bash <<'EOF'\n${lines(40)}\nEOF`, `bash -c '${lines(40, '; ')}'`,
+        `tee notes.env <<'EOF'\n${lines(40)}\nEOF`, `echo '${lines(40, ' ')}' > vars.txt`,
+        `cat > app.js <<'EOF'\n${Array.from({ length: 40 }, (_, i) => `const v${i}=${i};`).join('\n')}\nconsole.log(\`${Array.from({ length: 40 }, (_, i) => `\${v${i}}`).join(' ')}\`)\nEOF`,
+        `git commit -m "$(cat <<'EOF'\nfeat: x\n\n${lines(40)}\nEOF\n)"`,
+        // A long line with many names, one with many it does not expand, and a long value used twice.
+        `${lines(40, '; ')}; ${'echo ok; '.repeat(1200)}`, `${Array.from({ length: 900 }, (_, i) => `V${i}=v${i}`).join('; ')}; echo "$V1"`,
+        `B64=${'QUJD'.repeat(10000)}; echo "$B64" | base64 -d > out.bin; echo "$B64" | wc -c`,
+    ];
+    const refused = [
+        // Many names do not hide the one that matters.
+        `${lines(40, '; ')}; G=.git; H=hooks; rm -rf $G/$H`, `${lines(40, '; ')}; A=--no-; B=verify; git push origin main "$A$B"`,
+        // A line that would grow past reading is not read a second time.
+        `A=aaaaaaaaaa; B=${'$A'.repeat(1000)}; C=${'$B'.repeat(300)}; echo ok`,
+        // However long the line and however many the names.
+        `${lines(40, '; ')}; ${'echo ok; '.repeat(1200)}G=.git; H=hooks; rm -rf $G/$H`,
+    ];
+    const dir = makeRepo('clean');
+    try {
+        await expectAll(dir, 'clean', plain, 'allow');
+        await expectAll(dir, 'clean', refused, 'deny');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('a pipeline of ordinary programs is read like the programs apart; one that runs unread code is not', async () => {
     const plain = [
         "find . -name '*.js' | head -20",

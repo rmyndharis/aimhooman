@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A PowerShell, cmd or fish line is read for Git inside parentheses: `echo (git push --no-verify)` and `for %i in (1) do git push --no-verify` are refused.
 - `diff.external` with `diff.trustExitCode`, `diff.ignoreSubmodules` and `ignore = all` in `.gitmodules` no longer hide a staged artifact from the hooks.
 - A fetch from the repository's own folder no longer counts as history received from someone else when the folder's name ends in `.git` or its path holds a `%`.
+- A path, an option, a config key or an `aimhooman` command joined from names the line sets is read with their values: `H=hooks; rm -rf .git/$H` and `A=--no-; B=verify; git push origin main "$A$B"` are refused, also inside `sh -c '...'`.
+- A command that writes right below `.git` through an expansion is refused, as in `rm -f ".git/$NAME"`: the name can be `hooks`. `.git/$NAME.lock` and a name the line sets first, as in `E=index.lock; rm -f .git/$E`, are allowed.
+- An option of `git push` whose name expands, as in `--no-$X`, is refused.
+- Once a line gives `IFS` another character, a value is read as the words that cuts it into: `IFS=:; H=.git:hooks; rm -rf $H` is refused.
+- A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
 
 ### Added
 
@@ -67,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `generic.agent-instructions` covers `CRUSH.md`, `QWEN.md`, `.github/instructions/` and the rule files of Cursor, Cline, Windsurf and Kiro. A change to one needs a review, as for `AGENTS.md`: `aimhooman check` exits 10 on `strict` and 11 on `compliance` without it, and `clean` prints a notice.
 - On `clean` and `compliance` the refusal names the code the guard does not read, such as `source` and `eval`, where it used to list shell syntax.
 - On `clean` and `compliance`, a word that names its program behind a substitution is read as that program: `$(brew --prefix)/bin/git status` is allowed, and `$(brew --prefix)/bin/git push --no-verify origin main` is refused as before.
+- A line whose names hold values that add more than 64 KB once written out is refused: the guard reads a line a second time with those values in place, and stops there.
 
 ### Removed
 

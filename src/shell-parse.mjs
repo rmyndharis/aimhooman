@@ -27,6 +27,12 @@ let valuesAround = null;
 // The paths that spellGitNames wrote behind a name, in that line and the lines around it.
 let spelledAround = null;
 
+// The names whose value the second reading of the whole line writes out, and those of them that
+// the line being read sets before anything else in it runs. What such a name expands to is
+// judged in that reading, and is no unknown text in the reading of the line as it is written.
+let writtenInSecond = new Set();
+let writtenOut = new Set();
+
 // parseGit inspects a shell command line for staged-path, commit, policy-transition,
 // and branch/reference operations that need an agent-side guard decision. environment names
 // the risky variables set around the command that runs it.
@@ -71,13 +77,13 @@ function parseGitNested(cmd, initialCwd, posix, environment) {
             commands: [unreadableCommand(initialCwd)],
         };
     }
-    const outside = [valuesAround, spelledAround];
+    const outside = [valuesAround, spelledAround, writtenInSecond, writtenOut];
     parseDepth += 1;
     try {
         return parseGitLine(cmd, initialCwd, posix, environment);
     } finally {
         parseDepth -= 1;
-        [valuesAround, spelledAround] = outside;
+        [valuesAround, spelledAround, writtenInSecond, writtenOut] = outside;
     }
 }
 
@@ -592,6 +598,18 @@ function spelledThroughout(text, name, tail) {
 }
 
 function parseGitLine(command, initialCwd, posix, environment) {
+    const second = posix && parseDepth === 1 ? valuesWritten(command) : null;
+    if (second) writtenInSecond = second.over ? new Set() : second.names;
+    // Where this line has IFS cut words that a shell's own IFS leaves whole: X=-n,-a is two words then.
+    const cutAt = posix && writtenInSecond.size ? separatorsGiven(command) : '';
+    // Only a value in force wherever this line expands the name is left to that reading: one the
+    // line sets first, while it is the one word it shows. A line a shell is handed has no value of
+    // the line around it, unless that one exported it, which is not followed. A path is asked
+    // about in lower case, with the names in it.
+    const known = new Set(posix && writtenInSecond.size && cutAt === ''
+        ? [...namesSetFirst(command, writtenInSecond)].flatMap((name) => [name, name.toLowerCase()])
+        : []);
+    writtenOut = known;
     const spelled = [];
     const cmd = calledFunctionBody(readableLine(command, posix, spelled));
     // The paths spelled behind a name, here and in the lines around: asked by name, so that a
@@ -802,7 +820,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         else if (ran.unreadable) markRead();
         started.push(...(ran.started ?? []));
         prefixRisk ||= ran.prefixHooksRisk || Boolean(ran.hooksRenewed);
-        prefixHooksRisk ||= ran.prefixHooksRisk;
+        prefixHooksRisk ||= Boolean(ran.prefixHooksRisk);
         hooksRenewed ||= Boolean(ran.hooksRenewed);
     };
     const noteStarted = (ran, { paths = [], ...marks } = {}) => started.push(...[...ran.commands, ...(ran.nestedMutations ?? [])]
@@ -1624,10 +1642,18 @@ function parseGitLine(command, initialCwd, posix, environment) {
         } else if (GIT_POLICY_TRANSITION_COMMANDS.has(verb)
             || GIT_REF_MUTATION_COMMANDS.has(verb)) {
             const skip = hookSkipOptions(verb, verbArgs);
+            // A value the line sets and then trims, cuts or rewrites in a word of the command is
+            // not the value it shows: X=--no-verify_ and "${X%_}". An option needs a dash from
+            // the value or the word, or the value of another name: ${!X}.
+            const rewritten = verbArgs.some((arg) => [...arg.matchAll(REWRITTEN_NAME)].some((found) => {
+                const value = assigned().valueOf(found[1] ?? found[2] ?? found[3]);
+                return value !== undefined && (found[1] !== undefined || value === null || `${value}${arg}`.includes('-'));
+            }));
             commands.push({
                 verb,
                 args: verbArgs,
                 cwd,
+                rewrittenValue: rewritten,
                 noVerify: skip.noVerify,
                 noVerifyGuessed: skip.guessed,
                 bypassHooks: commandBypass,
@@ -1639,7 +1665,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 targetUncertain: commandTargetUncertain,
                 pathDialectUncertain: commandPathDialectUncertain,
                 expansionMaySkipHooks: skip.expanded,
-                classification: skip.uncertain ? 'uncertain' : 'mutation',
+                classification: skip.uncertain || (verb === 'push' && rewritten) ? 'uncertain' : 'mutation',
             });
             policyTransitionRisk ||= raisesPolicyTransitionRisk(verb, verbArgs);
         }
@@ -1648,6 +1674,45 @@ function parseGitLine(command, initialCwd, posix, environment) {
             mergeGitRun(verb === 'submodule'
                 ? { ...ran, commands: ran.commands.filter((candidate) => candidate.verb === 'commit' || skipsGitHooks(candidate) || NOTE_VERBS.has(candidate.verb)) }
                 : ran, cwd);
+        }
+    }
+    // A name the line gives a value is read both ways: as it is written, above, and here as that
+    // value. This reading adds what takes the guard away, and Git that skips a hook.
+    if (second?.over) {
+        markUncertain();
+        commands.push(unreadableCommand(initialCwd));
+    } else if (second) {
+        // With IFS given another character the values are read as the words it cuts them into
+        // as well: zsh cuts none, and a value in double quotes stays whole in any shell.
+        const cut = cutAt ? valuesWritten(command, (value) => value.replace(new RegExp(`[${cutAt.replace(/[\\\]^-]/g, '\\$&')}]+`, 'g'), ' ')).text : command;
+        for (const written of unique([second.text, cut])) {
+            if (written === command) continue;
+            // An expansion that is left in this text is one of a value the line does not show.
+            writtenInSecond = new Set();
+            const ran = parseGitNested(written, initialCwd, posix, environment);
+            writtenInSecond = second.names;
+            writtenOut = known;
+            // Git that skips its hooks here is the Git read above, where both readings find the
+            // same commands. Where they find it in the same place too, it takes that one's place
+            // and is judged like the option written out. Elsewhere the one above is marked, and
+            // keeps what it does not know: a directory that came through a name.
+            const here = commands.flatMap((candidate, at) => (NOTE_VERBS.has(candidate.verb) ? [] : at));
+            const there = ran.commands.filter((candidate) => !NOTE_VERBS.has(candidate.verb));
+            const same = here.length === there.length && here.every((at, nth) => commands[at].verb === there[nth].verb);
+            for (const [nth, candidate] of (same ? there : []).entries()) {
+                if (!skipsGitHooks(candidate)) continue;
+                const asWritten = commands[here[nth]];
+                if (!asWritten.targetUncertain && asWritten.cwd === candidate.cwd && cutAt === '') commands[here[nth]] = candidate;
+                else {
+                    for (const mark of ['noVerify', 'bypassHooks', 'hooksPathOverride']) asWritten[mark] ||= Boolean(candidate[mark]);
+                    if (candidate.noVerify && !candidate.noVerifyGuessed) asWritten.noVerifyGuessed = false;
+                }
+                if (candidate.verb === 'commit') {
+                    noVerify ||= Boolean(candidate.noVerify);
+                    bypassHooks ||= Boolean(candidate.bypassHooks);
+                }
+            }
+            mergeGitRun({ commands: guardTamperNotes(ran, true).filter((candidate) => !same || NOTE_VERBS.has(candidate.verb)) }, initialCwd);
         }
     }
     // A function runs where it is called, and was read where it is written.
@@ -3541,9 +3606,15 @@ function belowGit(word) {
     return at < 0 || (at > 0 && /\s$/.test(segments[at - 1])) ? null : segments.slice(at + 1);
 }
 
-// Whether a name in a path is this one, or a glob that can match it.
+// What the shell puts in the place of an expansion is not on the line: any text, as a * is. One
+// that / cut short, as in $(dirname x/y), is one to the end of the name.
+const EXPANSION_IN_NAME = /\$\([^()]*\)|`[^`]*`|\$\{[^{}]*\}|\$[A-Za-z_]\w*|\$[@*#?!$0-9-]|[$`].*$/g;
+
+// Whether a name in a path is this one, or a glob or an expansion that can be it: .git/h*,
+// .git/$X and .git/ho$X can be the hooks, .git/$X.lock cannot.
 function matchesName(segment, name) {
-    return segment === name || (/[*?[]/.test(segment) && !/\s/.test(segment) && globMatches(segment, name));
+    const pattern = /[$`]/.test(segment) ? withoutWrittenOut(segment).replace(EXPANSION_IN_NAME, '*') : segment;
+    return pattern === name || (/[*?[]/.test(pattern) && !/\s/.test(pattern) && globMatches(pattern, name));
 }
 
 // The words the first brace list to close stands for, or null where the word holds none. That
@@ -4420,6 +4491,9 @@ function namesHooksPath(word) {
     return Boolean(below?.length) && matchesName(below[0], 'hooks');
 }
 
+// One key of each kind that repoints the hooks, adds one or lets a remote run a command.
+const HOOK_CONFIG_KEYS = ['core.hookspath', 'include.path', 'includeif.x.path', 'hook.x.command', 'hook.x.event', 'protocol.allow', 'protocol.ext.allow'];
+
 export function gitConfigHookRisk(verbArgs, tokens, source, cwd = '', isPosix = true) {
     const parsed = parseGitConfigArgs(verbArgs);
     const { subcommand, positionals: configPositionals, fileTargets } = parsed;
@@ -4443,14 +4517,18 @@ export function gitConfigHookRisk(verbArgs, tokens, source, cwd = '', isPosix = 
             || (inGit && !/[\r\n\t]|^\s|\s$/.test(cleanTarget) && !/^[/~\\$]/.test(cleanTarget)
                 && namesHooksPath(posixPath.join(gitBase, cleanTarget.replace(/\\/g, '/'))));
     });
-    const touches = isEdit || touchesProtectedSection || writesHooksDir || commandMayTouchHooks(tokens, source, cwd, isPosix);
+    // A key the shell still expands can be any key its literal part allows: core.$X, or "$K".
+    const key = withoutWrittenOut(String(configPositionals[GIT_CONFIG_SUBCOMMANDS.has(subcommand) ? 1 : 0] ?? '')).toLowerCase();
+    const expandsTo = (names) => /[$`]/.test(key) && names.some((name) => matchesName(key, name));
+    const touches = isEdit || touchesProtectedSection || writesHooksDir || commandMayTouchHooks(tokens, source, cwd, isPosix)
+        || expandsTo(HOOK_CONFIG_KEYS);
     // Unsetting a dangerous override (hook.*, include.path, protocol.ext.allow)
     // is the remediation aimhooman itself prescribes; setting them, editing
     // config directly, removing/renaming protected sections, writing into
     // .git/hooks, or altering core.hooksPath disarms the managed hooks.
     const isUnset = parsed.leadingUnsetFlag || subcommand === 'unset';
     const unsettingNonHooksPath = isUnset && !isEdit && !touchesProtectedSection && !writesHooksDir
-        && !/\bhookspath\b/i.test(pathText(tokens, source));
+        && !/\bhookspath\b/i.test(pathText(tokens, source)) && !expandsTo(['core.hookspath']);
     return { touches, tampers: touches && !unsettingNonHooksPath };
 }
 
@@ -4578,6 +4656,10 @@ function globOrBraceMayBeOption(word) {
 // itself shows that, as two dashes after the expansion do through word splitting
 // (main$IFS--no-verify), expanded when it only holds a value, which strict alone
 // refuses because git push origin "$BRANCH" is everyday work.
+// Where a word does more to a name than expand it: ${!X}, zsh's ${(L)X}, and ${X%_}, ${X/a/b},
+// ${X:1:3} or ${X,,}. ${X}, ${#X} and a default as in ${X:-main} leave the value as it is.
+const REWRITTEN_NAME = /\$\{(?:!([A-Za-z_]\w*)|\([^)]*\)([A-Za-z_]\w*)|([A-Za-z_]\w*)(?:\[[^\]]*\])?(?![}\w]|:?[-=+?]))/g;
+
 export function hookSkipOptions(verb, args) {
     if (!['push', 'merge', 'pull'].includes(verb)) return { noVerify: false, uncertain: false, expanded: false, guessed: false };
     let noVerify = false;
@@ -4596,7 +4678,8 @@ export function hookSkipOptions(verb, args) {
             || (verb === 'push' && arg.length >= '--no-veri'.length && '--no-verify'.startsWith(arg))) {
             noVerify = true;
         }
-        uncertain ||= /[$`].*--/.test(arg) || globOrBraceMayBeOption(arg);
+        // The name of an option that expands is any option: -$X, --no-$X. Its value is not.
+        uncertain ||= /[$`].*--/.test(arg) || globOrBraceMayBeOption(arg) || (arg.startsWith('-') && /[$`]/.test(withoutWrittenOut(arg.split('=', 1)[0])));
         expanded ||= /[$`]/.test(arg);
     }
     // merge and pull skip only hooks that strict alone requires, so there an
@@ -4814,12 +4897,114 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
     };
 }
 
+// Where a line expands a name and does nothing to its value. zsh reads on after $NAME:h and $NAME[1].
+const PLAIN_EXPANSION = /\$(?:([A-Za-z_]\w*)(?!\w|:[A-Za-z]|\[)|\{([A-Za-z_]\w*)\})/g;
+
+// How much longer a line may get with its values written out. A value that holds values grows
+// with each round: A=aaaa; B=$A$A$A; C=$B$B$B.
+const MAX_WRITTEN_GROWTH = 64 * 1024;
+
+// The line with each name it gives one plain value written out as that value wherever it expands
+// the name: after G=.git and H=hooks, rm -rf $G/$H is rm -rf .git/hooks. A name given the value of
+// such names holds what they hold, so P=$G/$H is written out in the next round. In single quotes
+// too: a shell that is handed the text expands it there.
+// It comes with the names it wrote out, and whether it stopped for the length.
+function valuesWritten(line, as = (value) => value) {
+    const names = new Set();
+    if (!line.includes('$') || !line.includes('=')) return { text: line, names, over: false };
+    const room = line.length + MAX_WRITTEN_GROWTH;
+    let text = line;
+    let grown = 0;
+    for (let round = 0; round < 4 && grown <= room; round += 1) {
+        const set = namesSetIn(text);
+        const next = text.replace(PLAIN_EXPANSION, (all, bare, braced) => {
+            const value = set.get(bare ?? braced);
+            if (typeof value !== 'string' || grown > room) return all;
+            names.add(bare ?? braced);
+            const written = as(value);
+            grown += written.length - all.length;
+            return written;
+        });
+        if (next === text) break;
+        text = next;
+    }
+    return { text, names, over: grown > room };
+}
+
+// The characters a line has IFS cut words at where the IFS a shell starts with cuts none: '' when
+// the line leaves IFS alone, gives it blanks or puts a copy of it back, null when what it gives
+// is not on the line. IFS=, read -r a b gives it to read alone.
+const IFS_GIVEN = /(?<![\w$])IFS=((?:[^\s;&|()<>'"`$\\]|'[^'\n]*'|"[^"\n]*"|\$'[^'\n]*'|\$\{?\w+\}?|\\.)*)/g;
+const GIVEN_TO_ONE_COMMAND = /[^\S\n]+(?![A-Za-z_]\w*\+?=)[^\s;&|()<>#]/y;
+function separatorsGiven(line) {
+    if (!line.includes('IFS=')) return '';
+    let given = '';
+    let copies = null;
+    for (const found of line.matchAll(IFS_GIVEN)) {
+        GIVEN_TO_ONE_COMMAND.lastIndex = found.index + found[0].length;
+        if (GIVEN_TO_ONE_COMMAND.test(line)) continue;
+        if (/^(?:'[ \t]*'|"[ \t]*"|\$'(?:\\[nt]|[ \t])*')*$/.test(found[1])) continue;
+        const copied = /^"?\$\{?(\w+)\}?"?$/.exec(found[1])?.[1];
+        if (copied && (copies ??= ifsCopies(line)).has(copied)) continue;
+        const value = found[1].replace(/^(["'])([^"']*)\1$/, '$2');
+        if (/["'$`\\]/.test(value)) return null;
+        given += value;
+    }
+    return given;
+}
+
+// A value as an assignment writes it: bare, or in quotes that hold no expansion.
+const ASSIGNED_VALUE = String.raw`(?:[^\s;&|()<>'"\`$\\]|'[^'\n]*'|"[^"$\`\\\n]*")*`;
+const ASSIGNMENT_UNIT = new RegExp(String.raw`\s*(?:export[^\S\n]+)?((?:[A-Za-z_]\w*=${ASSIGNED_VALUE}[^\S\n]*)+)(?:;|\n|&&)`, 'y');
+const ASSIGNED_NAME = new RegExp(String.raw`([A-Za-z_]\w*)=${ASSIGNED_VALUE}`, 'g');
+
+// A builtin that sets or unsets what it is told by name. Handed the name through an expansion, or
+// making a nameref, it can reach any name: X=Y; unset $X, declare $X=hooks, declare -n R=Y.
+const NAME_SETTERS = /\b(?:declare|export|getopts|let|local|mapfile|printf|read|readarray|readonly|typeset|unset)\b/;
+function setsAnyName(line) {
+    for (const piece of line.split(/[;&|\n]/)) {
+        const at = piece.search(NAME_SETTERS);
+        if (at < 0) continue;
+        // What stands behind a redirection is its input or its file, no name it sets.
+        const rest = piece.slice(at).split(/[<>]/, 1)[0];
+        if (rest.startsWith('printf') ? /\s-v[^\S\n]*["']?[$`]/.test(rest) : /\s["']?[$`]|^(?:declare|local|typeset)\b.*\s-[A-Za-z]*n/.test(rest)) return true;
+    }
+    return false;
+}
+
+// Those of the names in among that a line sets before anything else runs, once each: NAME=value
+// words that stand alone in the units the line starts with. Such a value is in force wherever the
+// line expands the name. One given to a command (E=x true), set later, behind a test, in a ( )
+// or a pipe, or set again anywhere, in an eval too, is not, and none is on a line that can set
+// a name it does not show.
+function namesSetFirst(line, among) {
+    const names = new Set();
+    ASSIGNMENT_UNIT.lastIndex = 0;
+    for (let unit = ASSIGNMENT_UNIT.exec(line); unit; unit = ASSIGNMENT_UNIT.exec(line)) {
+        for (const [, name] of unit[1].matchAll(ASSIGNED_NAME)) if (among.has(name)) names.add(name);
+    }
+    if (!names.size) return names;
+    if (setsAnyName(line)) return new Set();
+    const times = new Map();
+    for (const [, name] of line.matchAll(/(?<![\w$])([A-Za-z_]\w*)\+?=/g)) times.set(name, (times.get(name) ?? 0) + 1);
+    for (const name of names) if (times.get(name) > 1) names.delete(name);
+    return names;
+}
+
+// A word with each expansion the second reading writes out as a mark that no name matches.
+function withoutWrittenOut(word) {
+    if (!writtenOut.size) return word;
+    return word.replace(PLAIN_EXPANSION, (all, bare, braced) => (writtenOut.has(bare ?? braced) ? '\0' : all));
+}
+
 // What a line sets, in one pass each: a plain NAME=value keeps its value, and
-// anything else that can set a name (read, for, printf -vNAME, ${NAME:=...}, a
-// value with an expansion, two different values) leaves null, an unknown.
+// anything else that can set a name or take its value away (read, for, unset, printf -vNAME,
+// ${NAME:=...}, a value with an expansion, two different values) leaves null, an unknown.
 function namesSetIn(line) {
     const names = new Map();
-    for (const [, name, raw] of line.matchAll(/(?:^|[\s;&|(){}])([A-Za-z_][A-Za-z0-9_]*)\+?=([^\s;&|()<>]*)/g)) {
+    // A value can hold one short substitution, which shows the program it asks for.
+    // The first word of a line a shell is handed stands behind its quote: sh -c 'G=.git; ...'.
+    for (const [, name, raw] of line.matchAll(/(?:^|[\s;&|(){}'"])([A-Za-z_][A-Za-z0-9_]*)\+?=((?:\$\([^()`\n]{0,200}\)|`[^`\n]{0,200}`|[^\s;&|()<>])*)/g)) {
         const value = raw.replace(/^(["'])([^"'$`\\*?[\]{}]*)\1$/, '$2');
         // A path that expands before its last name still shows the program: "$D/bin/aimhooman".
         const shown = /^[^"'$`\\*?[\]{}]*$/.test(value) ? value : (namesAimhooman(value.replace(/["']/g, '')) ? 'aimhooman' : null);
@@ -4828,8 +5013,9 @@ function namesSetIn(line) {
     for (const [, assigned, viaOption] of line.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*):?=|-v[^\S\n]*([A-Za-z_][A-Za-z0-9_]*)/g)) {
         names.set(assigned ?? viaOption, null);
     }
-    for (const [, words] of line.matchAll(/\b(?:for|getopts|mapfile|read|readarray|select)\b([^;&|\n]*)/g)) {
-        for (const [name] of words.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) names.set(name, null);
+    for (const [, words] of line.matchAll(/\b(?:for|getopts|mapfile|read|readarray|select|unset)\b([^;&|\n]*)/g)) {
+        // A name these words expand is read there, not set: for p in $P.
+        for (const [name] of words.matchAll(/(?<![\w${])[A-Za-z_][A-Za-z0-9_]*/g)) names.set(name, null);
     }
     return names;
 }

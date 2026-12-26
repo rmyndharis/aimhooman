@@ -758,8 +758,12 @@ test('large commands are decided in time proportional to their length', async (t
         // Many names that each hold a path in .git.
         Array.from({ length: 1000 }, (_, i) => `G${i}=$(git rev-parse --git-dir); ls "$G${i}/refs"`).join('; '),
         Array.from({ length: 900 }, (_, i) => `G${i}=$(git -C "$R" rev-parse --git-dir); ls "$G${i}/refs"`).join('; '),
-        `${Array.from({ length: 1500 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
+        // This one is read twice, the second time with the values of its names written out.
+        `${Array.from({ length: 600 }, (_, i) => `G${i}=.git/hooks; ls "$G${i}"`).join('; ')}; rm -rf "$OUT"`,
         `${Array.from({ length: 3500 }, (_, i) => `G${i}=.git/hooks`).join('; ')}; rm -rf "$OUT"`,
+        `A=aaaaaaaaaa; B=${'$A'.repeat(1000)}; C=${'$B'.repeat(300)}; echo ok`,
+        // IFS given a character: the values are read a third time, as the words it cuts them into.
+        `IFS=,; ${Array.from({ length: 600 }, (_, i) => `G${i}=a,b; ls $G${i}`).join('; ')}`,
     ]) row(command);
     // What cuts a line into its commands, with nothing read of what its substitutions hold, has
     // room for more of them than a row above. What is kept for a text is asked for at each one,

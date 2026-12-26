@@ -1043,6 +1043,8 @@ function bypassesInScript(candidate, text) {
     const written = candidate.noVerifyGuessed ? candidate.bypassHooks || candidate.hooksPathOverride : skipsGitHooks(candidate);
     return written
         || ((candidate.noVerifyGuessed || candidate.expansionMaySkipHooks) && spellsNoVerify(normalizeShellLine(text)))
+        // The script holds the option in a form that a word of the push trims or rewrites.
+        || (candidate.verb === 'push' && candidate.rewrittenValue && /--no-ver/i.test(text))
         || (candidate.verb === 'unknown' && candidate.args?.some((arg) => /^--no-veri(?:fy?)?$/.test(arg)))
         || candidate.verb === 'aimhooman-state'
         || (candidate.verb === 'aimhooman' && Boolean(adminRefusal(candidate, true)));
