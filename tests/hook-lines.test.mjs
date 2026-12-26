@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { parseGit, runHook } from '../src/hook.mjs';
-import { gitReadOnlyRefCommand, hasUnquotedPipe, shellUnits, stripShellComments, withoutRedirections } from '../src/shell-parse.mjs';
+import { gitReadOnlyRefCommand, hasUnquotedPipe, shellUnits, shellWords, stripShellComments, withoutRedirections } from '../src/shell-parse.mjs';
 import { invokePreToolUse } from './hook-helpers.mjs';
 
 const CLI = join(process.cwd(), 'bin/aimhooman.mjs');
@@ -159,6 +159,42 @@ test('a command word that expands counts as Git for what skips the hooks after i
             for (const line of lines) await expectAll(dir, profile, [`echo "$(${line})"`, `git commit -m "$(${line})"`, `V=$(${line})`, `caffeinate sh -c '${line}'`, script(line)], 'deny');
             for (const line of ['$(which git) push origin main', ...plain]) await expectAll(dir, profile, [`caffeinate sh -c '${line}'`, script(line)], 'allow');
             if (profile === 'clean') for (const line of plain) await expectAll(dir, profile, [`echo "$(${line})"`], 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('a substitution with a blank in it is one word: the program behind it is read like the program written out', async () => {
+    assert.deepEqual(shellWords('$(brew --prefix)/bin/env git push'), ['$(brew --prefix)/bin/env', 'git', 'push']);
+    assert.deepEqual(shellWords('`brew --prefix`/bin/env git'), ['`brew --prefix`/bin/env', 'git']);
+    assert.deepEqual(shellWords('node $(which aimhooman) uninstall'), ['node', '$(which aimhooman)', 'uninstall']);
+    assert.deepEqual(shellWords('${P:-$(brew --prefix)}/bin/env ${Q:-a b} c'), ['${P:-$(brew --prefix)}/bin/env', '${Q:-a b}', 'c']);
+    assert.deepEqual(shellWords('echo $(a $(b c) "d e") f'), ['echo', '$(a $(b c) d e)', 'f']);
+    assert.deepEqual(shellWords('echo $((1 + (2 * 3))) x'), ['echo', '$((1 + (2 * 3)))', 'x']);
+    assert.deepEqual(shellWords('echo ${x//(/_} y $(echo ${x//)/_} z) w'), ['echo', '${x//(/_}', 'y', '$(echo ${x//)/_} z)', 'w']);
+    // One that does not close keeps no blank: the words after it are still read one by one.
+    assert.deepEqual(shellWords('git push $(a b --no-verify'), ['git', 'push', '$(a', 'b', '--no-verify']);
+    assert.deepEqual(shellWords('git push `a b --no-verify'), ['git', 'push', '`a', 'b', '--no-verify']);
+    assert.deepEqual(shellWords('git push $(a b) $(c d --no-verify'), ['git', 'push', '$(a b)', '$(c', 'd', '--no-verify']);
+    // A quoted one is as it was, and cmd passes $(a b) on as two words.
+    assert.deepEqual(shellWords('echo "$(a b)" \'$(c d)\' x'), ['echo', '$(a b)', '$(c d)', 'x']);
+    assert.deepEqual(shellWords('git push $( --no-verify )', Infinity, { escape: false }), ['git', 'push', '$(', '--no-verify', ')']);
+    assert.deepEqual(shellWords('a $(b c) d e', 2), ['a', '$(b c)']);
+    const refused = [
+        'env git push --no-verify origin main', 'nice git push --no-verify origin main', 'timeout 5 git push --no-verify origin main',
+        "bash -c 'git push --no-verify origin main'", "sh -c 'rm -rf .git/hooks'", 'npx aimhooman uninstall', 'git-push --no-verify origin main',
+        'env git -c core.hooksPath=/dev/null commit -m x',
+    ];
+    const plain = ['eslint --fix .', 'env FOO=1 npm test', 'python3 -m pytest', 'git-lfs version'];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            for (const prefix of ['$(brew --prefix)/bin/', '`brew --prefix`/bin/', '${HOMEBREW_PREFIX:-$(brew --prefix)}/bin/', '$(dirname "$(which git)")/']) {
+                await expectAll(dir, profile, refused.map((line) => `${prefix}${line}`), 'deny');
+                await expectAll(dir, profile, refused.map((line) => `caffeinate sh -c '${prefix}${line.replaceAll("'", '"')}'`), 'deny');
+                if (profile === 'clean') await expectAll(dir, profile, plain.map((line) => `${prefix}${line}`), 'allow');
+            }
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

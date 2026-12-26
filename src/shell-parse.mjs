@@ -7476,13 +7476,23 @@ export function unique(values) {
 // limit stops it early for a caller that needs only the first words.
 // escape off reads a backslash outside quotes as an ordinary character, as
 // PowerShell and cmd do: it separates directories there.
+// An unquoted $( ), ${ } or backtick substitution is one word with the blanks in it, as a
+// POSIX shell cuts it: $(brew --prefix)/bin/env is the program env. One that does not close
+// keeps no blank, so no word after it is hidden in it, and cmd hands $(a b) on as two words.
 export function shellWords(s, limit = Infinity, { escape = true } = {}) {
     const out = [];
     let word = '';
     let started = false;
     let quote = '';
     let escaped = false;
+    // What is open, innermost last: ( for $( and a subshell in it, { for ${, and a backtick.
+    const open = [];
+    // Where the blanks kept so far stand in the word, until what holds them closes.
+    let kept = [];
+    let previous = '';
     for (const c of s) {
+        const before = previous;
+        previous = '';
         if (escaped) {
             // A backslash-newline outside single quotes is a shell line
             // continuation: drop both characters instead of folding the newline
@@ -7511,13 +7521,27 @@ export function shellWords(s, limit = Infinity, { escape = true } = {}) {
             started = true;
             quote = c;
         } else if (/\s/.test(c)) {
-            if (started) {
+            if (open.length) {
+                kept.push(word.length);
+                word += c;
+            } else if (started) {
                 out.push(word);
                 if (out.length >= limit) return out;
                 word = '';
                 started = false;
             }
         } else {
+            if (escape) {
+                const inside = open.at(-1);
+                if (c === '`') {
+                    if (inside === '`') open.pop();
+                    else open.push(c);
+                } else if ((c === '(' || c === '{') && before === '$') open.push(c);
+                else if (c === '(' && inside === '(') open.push(c);
+                else if ((c === ')' && inside === '(') || (c === '}' && inside === '{')) open.pop();
+                if (!open.length) kept = [];
+                previous = c;
+            }
             word += c;
             started = true;
         }
@@ -7525,6 +7549,16 @@ export function shellWords(s, limit = Infinity, { escape = true } = {}) {
     if (escaped) {
         word += '\\';
         started = true;
+    }
+    // The blanks of a substitution that never closed cut its word after all.
+    let from = 0;
+    for (const at of kept) {
+        if (at > from) out.push(word.slice(from, at));
+        from = at + 1;
+    }
+    if (from) {
+        word = word.slice(from);
+        started = word.length > 0;
     }
     if (started) out.push(word);
     return out;

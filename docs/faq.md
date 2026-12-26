@@ -61,7 +61,8 @@ what the guard cannot read:
   that only reads (`xargs wc -l`) or Git deleting branches, tags or stashes (`git branch -d`)
 - `eval` and `source`
 - a command word that a substitution or a variable can turn into Git (`$(which git) status`,
-  `G=git; $G commit -m x`)
+  `G=git; $G commit -m x`); a word that names its program behind one, as in
+  `$(brew --prefix)/bin/git status`, is read as that program
 - a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
   `update-ref`) in a group, a loop or an `if`, piped into another program, sent to the
   background, given input with `<`, or after another program on the line
