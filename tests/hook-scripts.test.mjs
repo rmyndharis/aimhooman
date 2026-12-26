@@ -761,18 +761,21 @@ test('a script fed to a shell by a redirect or a pipe is read for Git that skips
                     'git commit -m x < leak.sh',
                     'bash ok.sh < leak.sh && git commit -m x',
                     'cat leak.sh > copy.sh && git commit -m x',
-                    'bash < missing.sh && git commit -m x',
                     'bash <<< EOF && git commit -m x',
                     'sh <<< "EOF" && git commit -m x',
                     'bash <<-EOF && git commit -m x\nEOF',
-                    'bash < $SCRIPT && git commit -m x',
                     'tee out.log < ok.sh | bash && git commit -m x',
                     'caffeinate sh < ok.sh && git commit -m x',
                     'env -C sub sh < ok.sh && git commit -m x',
-                    // xargs and parallel read their own input; the file is a list for them.
-                    'xargs sh < leak.sh && git commit -m x',
                 ]) {
                     assert.equal(await decide(command), null, `${profile}: ${command}`);
+                }
+            }
+            // A script the guard cannot open is code nobody read, beside a commit as it is alone.
+            // xargs and parallel read their own input: the file is a list of scripts for them.
+            for (const command of ['bash < missing.sh', 'bash < $SCRIPT', 'xargs sh < ok.sh']) {
+                for (const line of [command, `${command} && git commit -m x`]) {
+                    assert.equal((await decide(line))?.permissionDecision, 'deny', `${profile}: ${line}`);
                 }
             }
         } finally {
@@ -946,7 +949,9 @@ test('a named pipe named as a script is not read', { skip: process.platform === 
     const dir = makeHookRepo('clean', 'aim-hook-fifo-');
     try {
         assert.equal(spawnSync('mkfifo', [join(dir, 'ff')]).status, 0);
-        for (const command of ['bash ff && git commit -m x', 'bash < ff && git commit -m x', 'cat ff | bash && git commit -m x']) {
+        // Fed to a shell the pipe is code nobody read, and refused as such. Named as its script it
+        // is a script like one that is not there, and the commit beside it is a plain one.
+        for (const [command, refused] of [['bash ff && git commit -m x', false], ['bash < ff && git commit -m x', true], ['cat ff | bash && git commit -m x', true]]) {
             const run = spawnSync(process.execPath, [CLI, 'hook', 'pre-tool-use'], {
                 cwd: dir,
                 input: JSON.stringify({ tool_name: 'Bash', tool_input: { command } }),
@@ -955,7 +960,7 @@ test('a named pipe named as a script is not read', { skip: process.platform === 
             });
             assert.equal(run.error, undefined, `${command}: ${run.error}`);
             assert.equal(run.status, 0, `${command}: ${run.stderr}`);
-            assert.equal(run.stdout.trim(), '', `${command}: a pipe is no script, and the commit beside it is a plain one`);
+            assert.equal(/"permissionDecision":"deny"/.test(run.stdout), refused, `${command}: ${run.stdout}`);
         }
     } finally {
         rmSync(dir, { recursive: true, force: true });

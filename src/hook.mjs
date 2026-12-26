@@ -713,9 +713,13 @@ function hookPreToolUse(input) {
     // Nothing here was modelled, yet the shape can still hide a commit — a pipe
     // into a shell, a fed script. There is no argv to read a --no-verify out of,
     // which is the reason to refuse rather than a reason to let it past. A git
-    // add beside it moves no ref, so it does not make the rest modelled.
+    // add beside it moves no ref, so it does not make the rest modelled, and
+    // neither does a commit: curl ... | sh; git commit -m x runs what curl
+    // prints. A script fed to a shell was read, where the guard could open it.
+    const unreadCode = parsed.unreadCode
+        || parsed.commands.some((candidate) => candidate.fed && scriptTexts(candidate, scripts).length < candidate.paths.length);
     const opaqueCommitRisk = opaqueHiding
-        && (!hasGitCandidate(parsed.commands) || (parsed.opaqueSink && !movesRefs))
+        && (!hasGitCandidate(parsed.commands) || (parsed.opaqueSink && !movesRefs) || (commit && unreadCode))
         && parsed.prefixRisk;
     const prefixBypass = commitPrefixRisk || opaqueCommitRisk;
     const aliasBypass = parsed.commands.some((candidate) => (
@@ -760,7 +764,7 @@ function hookPreToolUse(input) {
     // was not a commit at all — this names the real shape instead. The message
     // is conditional on whether a pipe is actually present: a line without one
     // should not tell the developer to "drop the `| bash` segment".
-    const opaquePipelineReason = commit
+    const opaquePipelineReason = commit && !opaqueCommitRisk
         ? unmodelledPrefixReason
         : hasUnquotedPipe(executorCommand)
             ? 'aimhooman cannot prove this pipeline is read-only: a shell or code-executing segment can hide a commit or run arbitrary commands. Drop that segment (for example the `| bash`) and run the pieces separately.'

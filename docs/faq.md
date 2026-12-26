@@ -80,6 +80,10 @@ what the guard cannot read:
 - a loop, a group or a substitution that names `.git`
 - a line that ends inside a quote
 
+One such part is enough, whatever stands beside it: `curl ... | sh; git commit -m x` is refused
+as `curl ... | sh` is. The exception is a script fed to a shell beside a commit, which the guard
+reads: `bash < x.sh && git commit -m x` runs when nothing in `x.sh` skips the hooks.
+
 Which policy and hooks apply depends on the repository a Git command reaches, so the guard
 follows `cd`: `cd web && git commit`, `(cd web && npm test) && git commit`. Where the line does
 not say for sure which directory that is, the command is refused: after `cd "$DIR"`, after a
