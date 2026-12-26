@@ -235,8 +235,9 @@ const ESCAPED_CHARACTER = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{4})|([0-3]?[0-
 // it is with the global ones: ~/.gitconfig.bak and ${f%.bak}.
 const HELD_PATH = /\.git\/(h(?!ead)|config|aimhooman)|\.gitconfig|\.config\/git\/config|\.aimhooman\/hooks/i;
 function heldPath(value) {
-    const [path, child] = HELD_PATH.exec(value)?.map((part) => part?.toLowerCase()) ?? [];
-    return child ? `.git/${child === 'h' ? 'hooks' : child}` : path;
+    const found = HELD_PATH.exec(value);
+    const child = found?.[1]?.toLowerCase();
+    return child ? `.git/${child === 'h' ? 'hooks' : child}` : found?.[0];
 }
 
 function parseGitNested(cmd, initialCwd, posix, environment) {
@@ -863,9 +864,10 @@ function spellGitNames(text, defaulted, written) {
         // Every name in one pass over the text.
         if (fresh.size) {
             const line = text;
-            text = line.replace(UNSPELLED_EXPANSION, (all, bare, braced, at) => (
-                PATTERN_BEFORE.test(line.slice(Math.max(0, at - 24), at)) ? all : `${all}${fresh.get(bare ?? braced) ?? ''}`
-            ));
+            text = line.replace(UNSPELLED_EXPANSION, (all, bare, braced, at) => {
+                const tail = fresh.get(bare ?? braced);
+                return tail && !PATTERN_BEFORE.test(line.slice(Math.max(0, at - 24), at)) ? `${all}${tail}` : all;
+            });
         }
         if (text !== before && round < 8) continue;
         // Nothing moved in this round, so each xargs still ends where it was found.
@@ -4610,10 +4612,13 @@ function interpreterCodeTouchesHooks(tokens, cwd = '') {
 // config in .git/worktrees/<name>: they are read as those in .git.
 const NESTED_GIT = /\.git\/(?:modules\/[^\s"'`]{1,200}?|worktrees\/[^\s"'`/]+)\/(?=(?:hooks|aimhooman|config)\b)/gi;
 
+// What such a path has in it, spelled or as a glob: most words have neither.
+const MAY_BE_GIT = /\.git|\.[^/\\.]*[*?[]/i;
+
 // The names in a path from its .git on, or null where it holds no .git.
 function belowGit(word) {
     const text = String(word || '');
-    if (!text || /[\r\n\t]|^\s|\s$/.test(text)) return null;
+    if (!MAY_BE_GIT.test(text) || /[\r\n\t]|^\s|\s$/.test(text)) return null;
     const segments = posixPath.normalize(text.replace(/\\/g, '/')).replace(NESTED_GIT, '.git/').replace(/\/+$/, '').toLowerCase().split('/');
     // A glob that can be .git is .git: .g?t, .gi*, .*. A * or ? does not match the dot it would need first.
     const at = segments.findIndex((segment) => segment === '.git' || (segment[0] === '.' && /[*?[]/.test(segment) && !/\s/.test(segment) && globMatches(segment, '.git')));
@@ -4719,7 +4724,9 @@ const defaultOf = (value) => value.replace(/^\$\{\w+:?[-=]([^{}]*)\}?$/, '$1');
 // The home directory, or a directory on the way from it to the global config, where a value is one.
 function homePlace(value) {
     if (!/^[~$/]|^[A-Za-z]:/.test(value)) return null;
-    const names = posixPath.normalize(defaultOf(withoutCloser(value)).replace(/\\/g, '/')).replace(/(?<=.)\/$/, '').split('/');
+    const shown = defaultOf(withoutCloser(value));
+    if (!/^(?:[~/]|\$\{?HOME\b|[A-Za-z]:)/.test(shown)) return null;
+    const names = posixPath.normalize(shown.replace(/\\/g, '/')).replace(/(?<=.)\/$/, '').split('/');
     const at = belowHome(names);
     const rest = at && names.slice(at).join('/');
     return rest === '' || rest === '.config' || rest === '.config/git' ? posixPath.join('~', rest) : null;
@@ -4733,8 +4740,12 @@ const EXPANSION_BEFORE_PATH = /\$(?!\{?HOME\b)(?:\{([^{}]*)\}|(\w+)|[@*])(?=["']
 // Outside the home directory a glob has to spell more of the name: rm -f docs/.a* is none.
 const namesGlobalGitConfig = (word, destroys) => globalTail(word, destroys) !== null;
 
+// What such a path has in it, spelled or as a glob: most words have none of these.
+const MAY_BE_GLOBAL = /gitconfig|\.aimhooman|\.config|XDG_CONFIG_HOME|\betc[\\/]|\.[^/.]*[*?[]/i;
+
 // That path from the name on that tells it, or null. /etc/gitconfig stands for the global config as well.
 function globalTail(word, destroys) {
+    if (!MAY_BE_GLOBAL.test(word)) return null;
     // What a substitution in front prints is not on the line, whatever it holds: "$(realpath ~/x)/.gitconfig".
     const text = String(word || '').replace(/^(?:\$\(|`)[^]*[)`](?=\/)/, '$$_').replace(/(?<=.)\/$/, '');
     if (!text || /[\r\n\t]|^\s|\s$|\s\/|\/\s/.test(text)) return null;
@@ -6019,6 +6030,7 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
     // array, the words of a loop, the text of a read or of a printf -v.
     const carried = [];
     const homes = new Set(outside?.homes);
+    const mayHoldHome = (read.mayHoldHome ??= /~|HOME\b|[\\/](?:Users|home|root)\b/i.test(cmd) || cmd.includes(homedir()));
     const values = allWords.flatMap((unitWords) => {
         // The word that holds the code being read is that code, and no value. Nor is the code a
         // program runs in a process of its own: sh -c 'A=1; ls' gives no name on this line a value.
@@ -6041,9 +6053,9 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
         // is judged in the body, where it is spelled behind them: one a trim leaves is held here.
         const handed = functions.has(words[0]) ? words.slice(1) : [];
         // So do sh -c 'rm -rf $1/.a*' x ~ and echo ~ | while read d.
-        const hands = NAME_PRINTERS.has(shellExecutable(words[0])) || words.some((word) => /^-\w*c$/.test(word));
-        for (const value of [...given, ...handed, ...(hands ? words : []),
-            ...byName.filter(([name]) => !writtenWhereUsed(name)).map(([, value]) => value)]) homes.add(homePlace(value));
+        const hands = mayHoldHome && (NAME_PRINTERS.has(shellExecutable(words[0])) || words.some((word) => /^-\w*c$/.test(word)));
+        for (const value of mayHoldHome ? [...given, ...handed, ...(hands ? words : []),
+            ...byName.filter(([name]) => !writtenWhereUsed(name)).map(([, value]) => value)] : []) homes.add(homePlace(value));
         if (posix) {
             carried.push(...given, ...(printfVariable(words) === null ? [] : words.slice(2)),
                 ...byName.filter(([name]) => valueOf(name) === null).map(([, value]) => value));
@@ -6062,7 +6074,7 @@ function valuesOn(cmd, unitCmd, substitutions, posix, outside, code = null, read
             .flatMap((given) => given.texts.flatMap((text) => text.split('\n'))),
     ];
     values.push(...read.given);
-    for (const value of taken) for (const word of wordsOf(value)) homes.add(homePlace(word));
+    for (const value of mayHoldHome ? taken : []) for (const word of wordsOf(value)) homes.add(homePlace(word));
     homes.delete(null);
     // From any place in a .git the hooks are a .. away: set -- .git/x; rm -rf $1/../hooks.
     read.goesUp ??= cmd.includes('/..') && cmd.split(/[\s;&|]+/).some((word) => /^[^$`]*[$`].*\/\.\.(?![\w.-])/.test(word));
