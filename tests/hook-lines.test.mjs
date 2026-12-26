@@ -2620,3 +2620,34 @@ test('a group in a glob can spell a name, a case in a substitution ends at its e
     }
 });
 
+test('the policy file is the file where a word the line does not show can name it: a trim, a carried value, a glob', async () => {
+    const refused = [
+        `F=x.aimhooman.json; echo '{}' > "\${F#x}"; git add -A`, `F=x.aimhooman.json; echo '{}' > "\${F:1}"; git add -A; git commit -m x`,
+        'F=.aimhooman.json.bak; cp new.json "${F%.bak}"; git add -A',
+        // What set, a loop, a read, a printf -v or an array holds.
+        `set -- .aimhooman.json; echo '{}' > "$1"; git add -A`, `for f in .aimhooman.json; do echo '{}' > "$f"; done; git add -A`,
+        `read -r F <<< .aimhooman.json; echo '{}' > "$F"; git add -A`, `printf -v F %s .aimhooman.json; echo '{}' > "$F"; git add -A`,
+        `A=(.aimhooman.json); echo '{}' > "\${A[0]}"; git add -A`, 'A=(.aimhooman.json); cp new.json "${A[0]}"; git add -A',
+        'set -- .aimhooman.json; rm -f "$1"; git add -A', `D=.; set -- .aimhooman.json; echo '{}' > "$D/$1"; git add -A`,
+        // A glob that matches it.
+        `echo '{}' > .aimhooman.jso?; git add -A`, 'cp new.json .aimhooman.j*; git add -A', 'rm -f .aimhooman.*; git add -A', 'rm -f .[a]imhooman.json; git add -A',
+    ];
+    const plain = [
+        'F=notes.txt; echo x > "$F"; git add -A', 'for f in a.txt b.txt; do echo x > "$f"; done; git add -A',
+        // The file is named, and what is written is another: its last name is on the line, or cannot be the file's.
+        'cat .aimhooman.json; echo x > "$OUT/report.txt"; git add -A', 'cat .aimhooman.json > /dev/null; for f in a b; do echo x > "$f.bak"; done; git add -A',
+        'B=.aimhooman.json; cp "$B" "/tmp/${B##*/}.bak"; git add -A', 'F=notes.txt; cat .aimhooman.json; echo x > "$F"; git add -A',
+        'rm -f *.json.bak; git add -A', 'rm -f .*.swp; git add -A', 'echo x > out.jso?; git add -A', 'rm -f *.json; git add -A',
+        // Nothing is staged.
+        `set -- .aimhooman.json; cat "$1"`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeRepo(profile);
+        try {
+            await expectAll(dir, profile, refused, 'deny');
+            if (profile === 'clean') await expectAll(dir, profile, plain, 'allow');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});

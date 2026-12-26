@@ -22,6 +22,7 @@ import {
     gitWrites,
     inspectCommitOptions,
     interpreterCode,
+    lastNameCanBe,
     lineUnits,
     nestedShellPayload,
     normalizeShellLine,
@@ -299,7 +300,7 @@ const POLICY_PS_SOURCE_FLAG = /^-(?:p|pa|pat|path|li|lit|lite|liter|litera|liter
 const POLICY_PS_OTHER_VALUE_FLAG = /^-(?:fi|fil|filt|filte|filter|in|inc|incl|inclu|includ|include|ex|exc|excl|exclu|exclud|exclude|cr|cre|cred|crede|creden|credent|credenti|credentia|credential|fr|fro|from|froms|fromse|fromses|fromsess|fromsessi|fromsessio|fromsession|to|tos|tose|toses|tosess|tosessi|tosessio|tosession)(?::(.*))?$/i;
 const POLICY_PS_SWITCH_FLAG = /^-(?:fo|for|forc|force|re|rec|recu|recur|recurs|recurse|pas|pass|passt|passth|passthr|passthru|con|cont|conta|contai|contain|containe|container|conf|confi|confir|confirm|wh|wha|what|whati|whatif)(?::.*)?$/i;
 
-function namesFile(word, posix) {
+function namesPolicyFile(word, posix) {
     const raw = (!posix || process.platform === 'win32')
         ? String(word || '').replaceAll('\\', '/')
         : String(word || '');
@@ -490,7 +491,7 @@ function outputFlagTargets(name, args, posix, ctx) {
         }
     }
     if (name === 'wget' && dirPrefixes.some((dir) => isPolicyDir(dir, posix, ctx))
-        && nonOptionOperands(args).some((url) => namesFile(url, posix))) {
+        && nonOptionOperands(args).some((url) => namesPolicyFile(url, posix))) {
         targets.push(POLICY_FILE);
     }
     return targets;
@@ -608,7 +609,7 @@ function writeLastTargets(name, args, posix, ctx) {
             : psDests;
     }
     if (operands.length >= 1 && isPolicyDir(operands.at(-1), posix, ctx)
-        && [...psSources, ...operands.slice(0, -1)].some((src) => namesFile(src, posix))) {
+        && [...psSources, ...operands.slice(0, -1)].some((src) => namesPolicyFile(src, posix))) {
         return [...psSources, ...operands];
     }
     return sawTrailingOption && operands.length > 1 ? operands.slice(1) : operands.slice(-1);
@@ -690,9 +691,15 @@ function policyNamesIn(code) {
 }
 
 // A redirect or a writer whose operand is the file; a message or a read that
-// only names it does not write it.
+// only names it does not write it. A glob that matches the file is the file. So is a word the
+// line does not show, in a text that spells the file's name and has its values written out:
+// set -- .aimhooman.json; echo x > "$1".
 function writesPolicy(text, posix, ctx = {}, depth = 0) {
     let unitCwd = ctx.cwd ?? ctx.root ?? null;
+    const spelled = ctx.spelled ?? (ctx.shown !== false && /aimhooman\.json/i.test(text));
+    if (ctx.spelled === undefined) ctx = { ...ctx, spelled };
+    const namesFile = (word) => namesPolicyFile(word, posix)
+        || (posix && (spelled || !/[$`]/.test(String(word ?? ''))) && lastNameCanBe(word, POLICY_FILE));
     if (depth < 8) {
         for (const body of substitutionBodies(text, posix)) {
             if (writesPolicy(body, posix, ctx, depth + 1)) return true;
@@ -796,18 +803,24 @@ export function policyChangeReason(parsed, command, { posix = true, scripts = []
     };
     let here = null;
     try { here = repoAt(process.cwd()); } catch { /* a working directory that is gone */ }
-    // A name the line gives a value is read as that value too: F=.aimhooman.json and > "$F".
-    const written = posix ? valuesWrittenIn(text) : text;
+    // A name the text gives a value is read as that value too: F=.aimhooman.json and > "$F". What
+    // a trim leaves of a value that holds the file's name can be the name: > "${F#x}". A word that
+    // is still not shown then is asked about in that text, not in the text as it was written.
+    const asWritten = (code, cwd) => {
+        const written = valuesWrittenIn(code, (value) => (/\.aimhooman\.json/i.test(value) ? POLICY_FILE : value));
+        return written && written !== code
+            ? [{ text: code, posix: true, cwd, shown: false }, { text: written, posix: true, cwd }]
+            : [{ text: code, posix: true, cwd }];
+    };
     const writers = [
-        { text, posix, cwd: initialCwd },
-        ...(written && written !== text ? [{ text: written, posix, cwd: initialCwd }] : []),
-        ...scripts.map((script) => ({ text: normalizeShellLine(script.text), posix: true, cwd: script.cwd })),
+        ...(posix ? asWritten(text, initialCwd) : [{ text, posix, cwd: initialCwd }]),
+        ...scripts.flatMap((script) => asWritten(normalizeShellLine(script.text), script.cwd)),
     ];
     const states = new Map();
     const stateOf = (repo, fallbackCwd) => {
         if (!states.has(repo.root)) {
             const written = writers.some((code) => (
-                writesPolicy(code.text, code.posix, { root: repo.root, cwd: code.cwd || fallbackCwd || repo.root })
+                writesPolicy(code.text, code.posix, { root: repo.root, cwd: code.cwd || fallbackCwd || repo.root, shown: code.shown })
             ));
             states.set(repo.root, written ? 'written' : policyState(repo));
         }

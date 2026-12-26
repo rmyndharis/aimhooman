@@ -612,6 +612,36 @@ test('a script spells an option in pieces, leaves its end to an expansion, or gi
 
 // The policy file is judged in a script as on a line: by the value a name is given, by what a
 // trim leaves of it, by a word the script does not show beside the file's name, and by a glob.
+test('a script that writes the policy file through a name, a carried value or a glob and stages it is refused', async () => {
+    const refused = [
+        `echo '{}' > .aimhooman.json\ngit add -A\n`,
+        `F=.aimhooman.json\necho '{}' > "$F"\ngit add -A\n`,
+        `F=x.aimhooman.json\necho '{}' > "\${F#x}"\ngit add -A\n`,
+        `set -- .aimhooman.json\necho '{}' > "$1"\ngit add -A\n`,
+        `for f in .aimhooman.json; do echo '{}' > "$f"; done\ngit add -A\n`,
+        `echo '{}' > .aimhooman.jso?\ngit add -A\n`,
+    ];
+    const allowed = [
+        'F=notes.txt\ncat .aimhooman.json\necho x > "$F"\ngit add -A\n',
+        'for f in a.txt b.txt; do echo x > "$f"; done\ngit add -A\n',
+        'cat .aimhooman.json\necho x > "$OUT/report.txt"\ngit add -A\n',
+        `echo '{}' > "$1"\ngit add -A\n`,
+        'OUT=${1:-dist}\njq . .aimhooman.json > /dev/null\nnpm run build > "$OUT.log"\ngit add -A\ngit commit -m build\n',
+    ];
+    const dir = makeHookRepo('clean', 'aim-hook-policy-script-');
+    try {
+        const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+        for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+            for (const text of texts) {
+                writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                assert.equal((await decide('bash run.sh'))?.permissionDecision, expected, text);
+            }
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('every command of a subshell is read like the same command outside it', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-subshell-${profile}-`);

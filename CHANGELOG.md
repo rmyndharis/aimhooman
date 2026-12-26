@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
 - `make SHELL='git push --no-verify origin main #' test` is refused: the value is the command line `make` runs.
 - `.aimhooman.json` written through a name and then added is refused: `F=.aimhooman.json; echo '{}' > "$F"; git add -A`.
+- `.aimhooman.json` written through a trimmed name, a value that `set --`, a loop, `read` or an array holds, or a glob and then added is refused, in a script too: `set -- .aimhooman.json; echo '{}' > "$1"; git add -A`.
 - A word that zsh cuts or rewrites with a flag is read as zsh reads it: `G=x:.git/hooks; rm -rf ${(s.:.)G}` and `G="x .git/hooks"; rm -rf ${=G}` are refused.
 - A value that `read` or `printf -v` puts in a name is read: `read -r a b <<< "x .git/hooks"; rm -rf "$b"` and `printf -v G '%s %s' x .git/hooks; rm -rf $G` are refused.
 - What a function is called with is read where its body trims it: `f() { rm -rf "${1#x}"; }; f x.git/hooks` is refused.

@@ -4298,6 +4298,13 @@ function matchesName(segment, name) {
     return pattern === name || (/[*?[]/.test(pattern) && !/\s/.test(pattern) && globMatches(pattern, name));
 }
 
+// Whether the last name of a path the line does not show whole can be this dotfile: by a glob,
+// which has to write the dot, or by an expansion, which can hold it: .aimhooman.jso?, "$F", ".$N.json".
+export function lastNameCanBe(word, name) {
+    const last = String(word ?? '').replace(/\$\{[^{}]*\}|\$\([^()]*\)|`[^`]*`/g, (all) => all.replaceAll('/', '\0')).split('/').at(-1).toLowerCase();
+    return /[$`*?[]/.test(last) && (last[0] === '.' || /^[$`]/.test(last)) && matchesName(last, name);
+}
+
 // The words the first brace list to close stands for, or null where the word holds none. That
 // list is an innermost one, so no list is left inside its parts. ${x} is a name, not a list.
 function braceParts(word) {
@@ -5665,8 +5672,9 @@ const PLAIN_EXPANSION = /\$(?:[=~^]*([A-Za-z_]\w*)(?!\w|:[A-Za-z]|\[)|\{[=~^]*([
 // such names holds what they hold, so P=$G/$H is written out in the next round. In single quotes
 // too: a shell that is handed the text expands it there. Null where the values make the line
 // longer than it is read a second time for.
-export function valuesWrittenIn(line) {
-    const { text, over } = valuesWritten(line);
+// left gives what a word that trims or rewrites a value can leave of it, where that is not the value.
+export function valuesWrittenIn(line, left = (value) => value) {
+    const { text, over } = valuesWritten(line, (value, rewritten) => (rewritten ? left(value) : value));
     return over ? null : text;
 }
 
