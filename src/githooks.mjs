@@ -37,7 +37,8 @@ export const MANAGED_HOOKS = Object.freeze(Object.keys(MANAGED));
 // spawn cannot let attribution through. Pinned by a test that walks
 // rules/attribution.json; a new message rule must carry one of these anchors
 // or the fast path would silently bypass it. A letter before amp makes it part of a
-// word such as example, not the tool.
+// word such as example, not the tool. The search reads bytes: in a UTF-8 locale a grep
+// can stop looking at a line behind a byte that is none.
 export const MESSAGE_ANCHOR_ERE = 'anthropic|openai|copilot|claude|chatgpt|gpt|codex|cursor|gemini|aider|ampcode|amp-thread|[^a-z]amp|crush|qwen|opencode|llm|\\[bot\\]|bot@users';
 const LEGACY_MANAGED = {
     'pre-commit': 'precommit',
@@ -931,7 +932,7 @@ if [ -z "$AIMHOOMAN_GUARDS_OK" ] || [ -n "$AIMHOOMAN_RAN_CHAINED" ]; then
 elif [ -n "$AIMHOOMAN_COMMON" ] && PATH="$AIMHOOMAN_PATH" ls "$AIMHOOMAN_COMMON/aimhooman/rules/"*.json >/dev/null 2>&1; then
   :
 else
-  PATH="$AIMHOOMAN_PATH" grep -Eiq -- ${shq(MESSAGE_ANCHOR_ERE)} "$1" 2>/dev/null
+  LC_ALL=C PATH="$AIMHOOMAN_PATH" grep -Eiq -- ${shq(MESSAGE_ANCHOR_ERE)} "$1" 2>/dev/null
   case $? in
     1) exit 0 ;;
   esac

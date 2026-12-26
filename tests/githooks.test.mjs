@@ -2745,6 +2745,12 @@ test('commit-msg fast path skips the Node spawn only with a clean message, no lo
             assert.equal(anchored.status, 0, anchored.stderr);
             assert.match(anchored.stderr, /guard unavailable/);
 
+            // A byte that is no UTF-8 in front of the anchor hides it from no search.
+            writeFileSync(message, Buffer.concat([Buffer.from([0x75, 0x70, 0x20, 0xff, 0xfe, 0x20]), Buffer.from('Co-authored-by: Claude <noreply@anthropic.com>\n')]));
+            const bytes = drive();
+            assert.equal(bytes.status, 0, bytes.stderr);
+            assert.match(bytes.stderr, /guard unavailable/);
+
             // A local pack can declare message rules the anchors do not cover,
             // so its mere presence disables the fast path.
             mkdirSync(join(root, '.git', 'aimhooman', 'rules'), { recursive: true });

@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
 - `uninstall` leaves the blank lines in front of its block in `.git/info/exclude` and `.gitignore`; it removed them.
 - A staged artifact whose name is not UTF-8 is unstaged; the commit stopped with a Git error.
+- On macOS the `commit-msg` hook finds an attribution line that stands behind a byte that is not UTF-8; such a commit was refused, not repaired.
 - A lock held by a live process is no longer taken for a dead one under another time zone or locale, and this release and 0.7.3 keep each other's holder while its process lives.
 - A hook whose pinned Node no longer starts says to run `aimhooman init`; it showed only the loader's error.
 - The agent guard no longer fails with "posix.join is not a function" on `cd .git && ls > out.txt`.
