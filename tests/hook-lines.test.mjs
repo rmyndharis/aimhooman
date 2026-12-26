@@ -619,6 +619,21 @@ test('a line that gives many names a value is read like a short one, while the v
     }
 });
 
+test('the directory of a commit behind eval is read without the quotes of the line in the word', () => {
+    const dir = makeRepo('clean');
+    try {
+        mkdirSync(join(dir, 'sub'));
+        const commitOf = (line) => parseGit(line, dir).commands.find((candidate) => candidate.verb === 'commit');
+        for (const line of [`eval 'git -C "sub" commit -m x'`, `eval "git -C 'sub' commit -m x"`, `eval 'git -C sub commit -m x'`]) {
+            assert.strictEqual(relative(dir, commitOf(line).cwd), 'sub', line);
+        }
+        // Half a quote is a path with a blank in it, which this reading does not follow.
+        assert.strictEqual(commitOf(`eval 'git -C "my sub" commit -m x'`).targetUncertain, true);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test('a pipeline of ordinary programs is read like the programs apart; one that runs unread code is not', async () => {
     const plain = [
         "find . -name '*.js' | head -20",

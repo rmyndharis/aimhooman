@@ -7977,7 +7977,10 @@ function indirectCommitDetails(words, initialCwd, allowImplicitGit = false) {
             forceTargetUncertain = true;
         }
         if (path === null) continue;
-        if (shellPathHasExpansion(path)) {
+        // A piece of a line in a word keeps the quotes of that line: -C "sub". Half a quote is
+        // a path with a blank in it.
+        path = path.replace(/^(["'])(.*)\1$/, '$2');
+        if (shellPathHasExpansion(path) || /["']/.test(path)) {
             targetUncertain = true;
             continue;
         }
