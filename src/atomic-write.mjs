@@ -173,7 +173,8 @@ function processIdentity(pid) {
                 // timeout throws into the catch below, which fails safe.
                 ...childLimit(IDENTITY_PROBE_TIMEOUT_MS),
             }).trim();
-            return started ? `ps:${started}` : null;
+            // Another name than the one an earlier release gave the time in its own locale and zone.
+            return started ? `ps-utc:${started}` : null;
         }
     } catch {
         // A missing process or an unavailable platform probe is handled by the
@@ -191,11 +192,16 @@ function lockOwnerIsActive(owner) {
     } catch (error) {
         return error?.code !== 'ESRCH';
     }
-    if (typeof owner.processIdentity === 'string') {
+    // identity is what this release records, and processIdentity alone what 0.7.3 did.
+    const recorded = owner.identity ?? owner.processIdentity;
+    if (typeof recorded === 'string') {
         const activeIdentity = processIdentity(owner.pid);
-        // If the platform cannot prove identity, retain the lock. A mismatch is
-        // proof that the PID was reused after the recorded holder exited.
-        if (activeIdentity && activeIdentity !== owner.processIdentity) return false;
+        // If the platform cannot prove identity, retain the lock. So does an identity
+        // recorded in another form than this release asks in: the two cannot be compared.
+        // In one form a mismatch is proof that the PID was reused after the recorded
+        // holder exited.
+        const form = (identity) => identity.slice(0, identity.indexOf(':') + 1);
+        if (activeIdentity && form(activeIdentity) === form(recorded) && activeIdentity !== recorded) return false;
     }
     return true;
 }
@@ -216,6 +222,7 @@ function readCandidate(path, token) {
         && Number.isSafeInteger(candidate.pid)
         && candidate.pid > 0
         && (candidate.processIdentity === null || typeof candidate.processIdentity === 'string')
+        && (candidate.identity === undefined || candidate.identity === null || typeof candidate.identity === 'string')
         && typeof candidate.choosing === 'boolean'
         && (candidate.choosing
             ? candidate.ticket === null
@@ -293,11 +300,16 @@ export function withLock(lockPath, fn, options = {}) {
     const candidatePath = join(queueDir, `${token}.json`);
     transient.set(candidatePath, queueDir);
     mkdirSync(queueDir, { recursive: true });
+    const identity = processIdentity(process.pid);
     const candidate = {
         version: 1,
         pid: process.pid,
         token,
-        processIdentity: processIdentity(process.pid),
+        // 0.7.3 reads this one and compares it with what ps tells it in its own locale and
+        // time zone. It gets the number of Linux, which reads the same to both, or nothing:
+        // with nothing to compare it keeps the holder while the PID lives.
+        processIdentity: identity?.startsWith('linux:') ? identity : null,
+        identity,
         choosing: true,
         ticket: null,
     };

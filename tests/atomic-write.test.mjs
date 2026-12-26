@@ -226,7 +226,62 @@ test('atomicWrite reports indeterminate durability when directory fsync fails af
 test('a stale lock whose PID was reused does not count as a live owner', {
     skip: process.platform === 'win32',
 }, () => {
-    const dir = mkdtempSync(join(tmpdir(), 'aim-pid-reuse-lock-'));
+    const form = process.platform === 'linux' ? 'linux' : 'ps-utc';
+    // As this release records a holder, and as 0.7.3 does on Linux, where both read the same number.
+    const records = [
+        { processIdentity: null, identity: `${form}:definitely-not-this-process-start` },
+        ...(form === 'linux' ? [{ processIdentity: 'linux:definitely-not-this-process-start' }] : []),
+    ];
+    for (const record of records) {
+        const dir = mkdtempSync(join(tmpdir(), 'aim-pid-reuse-lock-'));
+        const lock = join(dir, 'state.lock');
+        const queue = `${lock}.queue`;
+        const token = '12345678-1234-4123-8123-123456789abc';
+        try {
+            mkdirSync(queue);
+            writeFileSync(join(queue, `${token}.json`), JSON.stringify({
+                version: 1,
+                pid: process.pid,
+                token,
+                ...record,
+                choosing: false,
+                ticket: 1,
+            }));
+            assert.equal(withLock(lock, () => 'acquired', {
+                retries: 3,
+                staleMs: 0,
+                retryDelayMs: 1,
+            }), 'acquired', JSON.stringify(record));
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// 0.7.3 asks ps for a start time in its own locale and time zone, and takes a holder whose
+// recorded time reads otherwise for a dead one. It is given no time to compare on macOS and
+// BSD, so it keeps the holder while the PID lives; the time stands beside it for this release.
+test('a holder is recorded so that 0.7.3 keeps it while its PID lives', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-record-'));
+    const lock = join(dir, 'state.lock');
+    try {
+        const record = withLock(lock, () => {
+            const [name] = readdirSync(`${lock}.queue`).filter((entry) => entry.endsWith('.json'));
+            return JSON.parse(readFileSync(join(`${lock}.queue`, name), 'utf8'));
+        });
+        assert.ok(record.processIdentity === null || /^linux:\d+$/.test(record.processIdentity), String(record.processIdentity));
+        if (process.platform === 'win32') assert.equal(record.identity, null);
+        else assert.match(record.identity, process.platform === 'linux' ? /^linux:\d+$/ : /^ps-utc:\S/);
+        if (record.processIdentity !== null) assert.equal(record.processIdentity, record.identity);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// An earlier release wrote the start time as ps printed it in its own locale and time zone. A
+// holder recorded so cannot be told from another process with its PID, and is kept.
+test('a holder whose identity an earlier release wrote in another form is kept', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-form-'));
     const lock = join(dir, 'state.lock');
     const queue = `${lock}.queue`;
     const token = '12345678-1234-4123-8123-123456789abc';
@@ -236,15 +291,11 @@ test('a stale lock whose PID was reused does not count as a live owner', {
             version: 1,
             pid: process.pid,
             token,
-            processIdentity: 'definitely-not-this-process-start',
+            processIdentity: 'ps:Sat Dec 26 17:00:00 2026',
             choosing: false,
             ticket: 1,
         }));
-        assert.equal(withLock(lock, () => 'acquired', {
-            retries: 3,
-            staleMs: 0,
-            retryDelayMs: 1,
-        }), 'acquired');
+        assert.throws(() => withLock(lock, () => 'acquired', { retries: 3, staleMs: 0, retryDelayMs: 1 }), /cannot acquire state lock/);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
