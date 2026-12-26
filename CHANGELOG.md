@@ -105,7 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The commit-message repair keeps the indented lines under an indented attribution line; it removed them as the folded lines of a trailer.
 - On `clean`, an attribution line that ends the message without a line break is removed; the commit used to be refused.
 - A commit message reached through a symlink is repaired where the link leads.
-- `commit-msg` keeps its temporary index in the Git directory, so a user who cannot write `.git/aimhooman` can commit; `uninstall --purge-state` removes one a killed commit left.
+- `commit-msg` keeps its temporary index in the Git directory, so a user who cannot write `.git/aimhooman` can commit; a later commit removes one a killed commit left, and so does `uninstall --purge-state`.
 - Lines of `.git/info/exclude` and `.gitignore` that are not UTF-8 keep their bytes, and `\r\n` line ends stay.
 - `uninstall` leaves the blank lines in front of its block in `.git/info/exclude` and `.gitignore`; it removed them.
 - A lock held by a live process is no longer taken for a dead one under another time zone or locale, and this release and 0.7.3 keep each other's holder while its process lives.

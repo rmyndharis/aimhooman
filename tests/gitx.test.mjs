@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync, mkdirSync, symlinkSync, truncateSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, writeFileSync, mkdirSync, symlinkSync, truncateSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import {
@@ -26,6 +26,7 @@ import {
     trackedEntries,
     unmergedPaths,
     unstagePaths,
+    withIndexFromTree,
 } from '../src/gitx.mjs';
 import { loadConfig, loadOverrides, saveConfig, saveOverrides } from '../src/state.mjs';
 import { newEngine } from '../src/scan.mjs';
@@ -133,6 +134,31 @@ test('unstagePaths removes paths from the index', () => {
         assert.equal(stagedPaths(repo).length, 2);
         unstagePaths(repo, ['.playwright-mcp/trace.json']);
         assert.equal(stagedPaths(repo).length, 1);
+    } finally {
+        process.chdir(realCwd);
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+// A name is read as UTF-8, with a mark in the place of each byte that is none. Git is handed
+// the bytes the index holds, with a HEAD and without one.
+test('a temporary index a killed check left is removed by a later one', () => {
+    const dir = freshRepo();
+    const realCwd = process.cwd();
+    process.chdir(dir);
+    try {
+        const repo = openRepo();
+        const old = join(repo.gitDir, 'aimhooman-index-killed');
+        const live = join(repo.gitDir, 'aimhooman-index-in-use');
+        for (const left of [old, live]) {
+            mkdirSync(left);
+            writeFileSync(join(left, 'index'), 'x');
+        }
+        const yesterday = new Date(Date.now() - 24 * 3600 * 1000);
+        utimesSync(old, yesterday, yesterday);
+        const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).trim();
+        assert.equal(withIndexFromTree(repo, tree, () => 'ran'), 'ran');
+        assert.deepEqual(readdirSync(repo.gitDir).filter((name) => name.startsWith('aimhooman-index-')), ['aimhooman-index-in-use']);
     } finally {
         process.chdir(realCwd);
         rmSync(dir, { recursive: true, force: true });

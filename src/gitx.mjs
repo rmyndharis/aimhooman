@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-    closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync,
+    closeSync, fstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync,
     statSync, unlinkSync, writeFileSync, writeSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -594,6 +594,14 @@ export function withIndexFromTree(repo, treeOid, fn) {
     if (type !== 'tree') throw new GitRevisionError(treeOid, `must identify a Git tree, not a ${type}`);
 
     // Whoever commits can write here. The state directory may belong to another user of the clone.
+    // A check that was killed left its index behind, and none runs for an hour.
+    for (const name of readdirSync(repo.gitDir)) {
+        if (!name.startsWith('aimhooman-index-')) continue;
+        const left = join(repo.gitDir, name);
+        try {
+            if (Date.now() - statSync(left).mtimeMs > 3_600_000) rmSync(left, { recursive: true, force: true });
+        } catch { /* removed by another check, or not ours to remove */ }
+    }
     const temporary = mkdtempSync(join(repo.gitDir, 'aimhooman-index-'));
     const index = join(temporary, 'index');
     const previous = process.env.GIT_INDEX_FILE;
