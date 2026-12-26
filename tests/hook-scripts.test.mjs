@@ -512,6 +512,54 @@ test('a word a script expands beside push, merge or pull is --no-verify where th
     }
 });
 
+test('a command word a script does not show is the command the script spells in pieces', async () => {
+    const refused = [
+        'CMD="git push"\nCMD="$CMD --no-verify"\n$CMD origin main\n',
+        'CMD="git push"\nCMD+=" --no-verify"\n$CMD origin main\n',
+        'ARGS=(git push --no-verify origin main)\n"${ARGS[@]}"\n',
+        'if [ -n "$FORCE" ]; then CMD="git push --no-verify"; else CMD="git push"; fi\n$CMD origin main\n',
+        'CMD=${1:-git push --no-verify}\n$CMD origin main\n',
+        'CMD="git commit"\nCMD="$CMD --no-verify"\n$CMD -m x\n',
+        // The key that repoints the hooks, and aimhooman with what loosens it.
+        'CMD="git -c"\nCMD="$CMD core.hooksPath=/dev/null"\n$CMD commit -m x\n',
+        'CMD="git config"\nCMD="$CMD core.hooksPath /dev/null"\n$CMD\n',
+        'CMD="aimhooman"\nCMD="$CMD uninstall"\n$CMD\n',
+        'BIN=$(npm bin)/aimhooman\nSUB=${1:-allow}\n"$@" "$BIN" "$SUB" .claude/settings.json\n',
+        // A whole command in one value is read as its words.
+        'CMD="git push --no-verify"\n$CMD\n',
+        'CMD="git push --no-verify origin main"\n$CMD\n',
+        // The script is not followed to where its words go: the option in a text it prints counts.
+        'echo "pushing with --no-verify"\n"$@"\n',
+    ];
+    const allowed = [
+        'CMD=$1\n$CMD\n',
+        'exec "$@"\n',
+        'CC=${CC:-gcc}\n$CC -o x x.c\ngit push origin main\n',
+        '# never use --no-verify here\nCMD=$1\n$CMD\n',
+        'run() { echo "+ $*"; "$@"; }\nrun npm test\nrun git push origin main\n',
+        'NPM=${NPM:-npm}\n$NPM test\nnpx aimhooman check\n',
+        'CMD="npm test"\n$CMD\n',
+        '"$@"\nsupabase functions deploy api --no-verify-jwt\n',
+        'PY=$(command -v python3)\n$PY -m pytest\nnpm version patch\n',
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-pieces-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
 test('every command of a subshell is read like the same command outside it', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-subshell-${profile}-`);

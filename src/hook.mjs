@@ -1026,7 +1026,7 @@ function* scriptsRun(commands, scripts, depth = 0) {
 function scriptHolding(commands, scripts, wanted) {
     for (const { label, text, parsed } of scriptsRun(commands, scripts)) {
         // Git in a substitution of the script is one of its commands.
-        if ([...parsed.commands, ...(parsed.nestedMutations ?? [])].some((candidate) => wanted(candidate, text))) return label;
+        if ([...parsed.commands, ...(parsed.nestedMutations ?? [])].some((candidate) => wanted(candidate, text, parsed))) return label;
     }
     return null;
 }
@@ -1038,14 +1038,26 @@ function spellsNoVerify(text) {
     return /--no-ver(?:i(?:fy?)?)?(?![\w-])/.test(text);
 }
 
+// Whether the text spells what Git or aimhooman is given to take the guard away: the option that
+// skips a hook, the key that repoints the hooks, or aimhooman beside a subcommand that loosens it.
+function spellsBypass(text) {
+    return spellsNoVerify(text) || /\bhookspath\b/i.test(text)
+        // A default gives the word too: ${1:-allow}.
+        || (/aimhooman/i.test(text) && /(?:^|[^\w-]|:-)(?:allow|override|policy-review|review|uninstall|--profile)(?![\w-])/.test(text));
+}
+
 // Whether a command in a script skips or repoints the hooks, or loosens aimhooman's policy. A
 // word the shell expands beside push, merge or pull counts as --no-verify where the script
 // itself spells the option, as on a line: git pull origin "$BRANCH" is everyday work. Git given
 // the option skips a hook whatever its subcommand turns out to be: git "$@" --no-verify.
-function bypassesInScript(candidate, text) {
+function bypassesInScript(candidate, text, parsed) {
     const written = candidate.noVerifyGuessed ? candidate.bypassHooks || candidate.hooksPathOverride : skipsGitHooks(candidate);
     return written
         || ((candidate.noVerifyGuessed || candidate.expansionMaySkipHooks) && spellsNoVerify(normalizeShellLine(text)))
+        // A command word the script does not show is the command the script spells in pieces:
+        // CMD="git push", then CMD="$CMD --no-verify", then $CMD origin main.
+        || (candidate.unreadable && spellsBypass(normalizeShellLine(text)))
+        || (candidate.indirect && Boolean(parsed?.prefixHooksRisk))
         // The script holds the option in a form that a word of the push trims or rewrites.
         || (candidate.verb === 'push' && candidate.rewrittenValue && /--no-ver/i.test(text))
         || (candidate.verb === 'unknown' && candidate.args?.some((arg) => /^--no-veri(?:fy?)?$/.test(arg)))

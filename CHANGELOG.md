@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A positional parameter that holds `.git` as one of its words is refused beside a program that writes, as in `set -- "--exclude .git"; tar czf out.tgz $1 .`; the same words in a name are read as written.
 - A value that spells the hooks, the Git config or aimhooman's state inside a longer name is refused where the line trims or rewrites it: `G=x.git/hooks; rm -rf "${G#x}"`.
 - A script that keeps a whole command in a name is read as that command: `CMD="git push --no-verify"` with `$CMD` on the next line is refused.
+- A script that builds its command in pieces is refused when its text spells `--no-verify`, `core.hooksPath` or an `aimhooman` subcommand that loosens the policy: `CMD="git push"`, then `CMD="$CMD --no-verify"`, then `$CMD origin main`.
 - A substitution kept as text in a subscript is read as a command, since bash runs it where the name that holds it stands in arithmetic: `X='a[$(git push --no-verify origin main)]'; echo $((X))` is refused, and so is that text as a word of `echo`.
 - A ref update inside `$(...)` is judged like one on the line: on `clean` and `compliance`, `echo "$(git push origin main | tail -1)"` and `x=$(git push origin "$(git branch --show-current)")` are refused.
 - A `git config` write is refused when its key expands to one that repoints the hooks: `git config "core.$X" /dev/null`.
