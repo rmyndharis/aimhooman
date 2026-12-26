@@ -142,6 +142,33 @@ test('unstagePaths removes paths from the index', () => {
 
 // A name is read as UTF-8, with a mark in the place of each byte that is none. Git is handed
 // the bytes the index holds, with a HEAD and without one.
+test('unstagePaths removes a path whose name is not UTF-8', () => {
+    for (const withHead of [true, false]) {
+        const dir = withHead ? freshRepo() : mkdtempSync(join(tmpdir(), 'aim-gitx-bytes-'));
+        if (!withHead) execFileSync('git', ['init', '-q'], { cwd: dir });
+        const realCwd = process.cwd();
+        process.chdir(dir);
+        try {
+            writeFileSync(join(dir, 'notes.md'), 'xx');
+            execFileSync('git', ['add', 'notes.md'], { cwd: dir });
+            const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: dir, input: '{}', encoding: 'utf8' }).trim();
+            const name = Buffer.concat([Buffer.from('.claude/session-'), Buffer.from([0xff]), Buffer.from('.json')]);
+            execFileSync('git', ['update-index', '-z', '--index-info'], {
+                cwd: dir, input: Buffer.concat([Buffer.from(`100644 ${blob}\t`), name, Buffer.from([0])]),
+            });
+            const repo = openRepo();
+            assert.deepEqual(stagedPaths(repo).sort(), ['.claude/session-\uFFFD.json', 'notes.md']);
+            unstagePaths(repo, ['.claude/session-\uFFFD.json']);
+            assert.deepEqual(stagedPaths(repo), ['notes.md'], `with HEAD: ${withHead}`);
+        } finally {
+            process.chdir(realCwd);
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// A commit killed while its message was judged cannot remove its temporary index. The next
+// check removes one that is older than any check runs, and leaves one that may be in use.
 test('a temporary index a killed check left is removed by a later one', () => {
     const dir = freshRepo();
     const realCwd = process.cwd();

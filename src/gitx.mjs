@@ -1012,6 +1012,22 @@ export function gitConfig(root, key) {
     }
 }
 
+const NUL = Buffer.from([0]);
+
+// A name that is not UTF-8 is read with a mark in the place of each byte that is none, and Git
+// knows the path by its bytes alone. They are looked up among the staged names.
+function stagedNameBytes(repo, paths) {
+    const marked = new Set(paths.filter((path) => path.includes('\uFFFD')));
+    const names = paths.filter((path) => !marked.has(path)).map((path) => Buffer.from(path));
+    if (!marked.size) return names;
+    const staged = gitBuf(['diff', '--cached', '--name-only', SHOW_SUBMODULES, '--no-renames', '-z', '--'], repo.root);
+    for (let start = 0, end; (end = staged.indexOf(0, start)) !== -1; start = end + 1) {
+        const name = staged.subarray(start, end);
+        if (marked.has(name.toString('utf8'))) names.push(name);
+    }
+    return names;
+}
+
 // unstagePaths removes the given paths from the index (non-blocking).
 // HEAD-safe: `git restore --staged` needs HEAD, so on the initial commit
 // (no HEAD yet) it falls back to `git rm --cached`.
@@ -1053,7 +1069,7 @@ export function unstagePaths(repo, paths) {
     // unstage in one git invocation, which is what makes it atomic.
     const listDir = mkdtempSync(join(tmpdir(), 'aimhooman-pathspec-'));
     const listFile = join(listDir, 'paths');
-    writeFileSync(listFile, Buffer.from(paths.join('\0') + '\0'));
+    writeFileSync(listFile, Buffer.concat(stagedNameBytes(repo, paths).map((name) => Buffer.concat([name, NUL]))));
     try {
         if (hasHead) {
             execFileSync('git', [
