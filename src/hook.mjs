@@ -1031,19 +1031,35 @@ function scriptHolding(commands, scripts, wanted) {
     return null;
 }
 
+// A text as it is and with the quote marks and backslashes gone that the shell takes away from
+// a word: --no-""verify is the option.
+function spelled(text, pattern) {
+    return pattern.test(text) || pattern.test(text.replace(/["'\\]/g, ''));
+}
+
 // Whether the text spells Git's --no-verify, or a start of it that what follows could finish.
 // --no-verbose and --no-verify-signatures are other options, as is another tool's
 // --no-verify-jwt.
 function spellsNoVerify(text) {
-    return /--no-ver(?:i(?:fy?)?)?(?![\w-])/.test(text);
+    return spelled(text, /--no-ver(?:i(?:fy?)?)?(?![\w-])/);
 }
+
+// A word that starts the option and leaves its end to an expansion: --no-$X, --$X, -$X. An
+// option with its value glued on starts another one: -m"$MSG".
+function startsNoVerify(word) {
+    const start = /^-[^$`]*(?=[$`])/.exec(word)?.[0];
+    return Boolean(start) && '--no-verify'.startsWith(start);
+}
+
+// aimhooman's subcommands that loosen what the guard enforces.
+const LOOSENS = 'allow|override|policy-review|review|uninstall';
 
 // Whether the text spells what Git or aimhooman is given to take the guard away: the option that
 // skips a hook, the key that repoints the hooks, or aimhooman beside a subcommand that loosens it.
 function spellsBypass(text) {
-    return spellsNoVerify(text) || /\bhookspath\b/i.test(text)
-        // A default gives the word too: ${1:-allow}.
-        || (/aimhooman/i.test(text) && /(?:^|[^\w-]|:-)(?:allow|override|policy-review|review|uninstall|--profile)(?![\w-])/.test(text));
+    return spellsNoVerify(text) || spelled(text, /\bhookspath\b/i)
+        // A default gives the word too: ${1:-allow}, ${1-allow}.
+        || (/aimhooman/i.test(text) && spelled(text, new RegExp(String.raw`(?:^|[^\w-]|\{\w+:?-)(?:${LOOSENS}|--profile)(?![\w-])`)));
 }
 
 // Whether a command in a script skips or repoints the hooks, or loosens aimhooman's policy. A
@@ -1058,6 +1074,8 @@ function bypassesInScript(candidate, text, parsed) {
         // CMD="git push", then CMD="$CMD --no-verify", then $CMD origin main.
         || (candidate.unreadable && spellsBypass(normalizeShellLine(text)))
         || (candidate.indirect && Boolean(parsed?.prefixHooksRisk))
+        // A word of its own starts the option and an expansion ends it, as on a line.
+        || (['push', 'merge', 'pull'].includes(candidate.verb) && Boolean(candidate.args?.some(startsNoVerify)))
         // The script holds the option in a form that a word of the push trims or rewrites.
         || (candidate.verb === 'push' && candidate.rewrittenValue && /--no-ver/i.test(text))
         || (candidate.verb === 'unknown' && candidate.args?.some((arg) => /^--no-veri(?:fy?)?$/.test(arg)))
@@ -1067,9 +1085,13 @@ function bypassesInScript(candidate, text, parsed) {
 
 // Why an agent may not run this aimhooman command, or null. init may keep the
 // profile or raise it to strict. A script that sets the profile or the
-// subcommand from a variable is not judged: what it holds is not in the file.
+// subcommand from a variable is not judged: what it holds is not in the file. A default is:
+// "${1:-uninstall}" is uninstall where the script is given nothing.
 function adminRefusal(admin, inScript) {
-    if (inScript && admin.dynamic) return null;
+    if (inScript && admin.dynamic) {
+        const fallback = new RegExp(String.raw`^\$\{\w+:?[-=](${LOOSENS})\}$`).exec(admin.subcommand)?.[1];
+        return fallback ? `aimhooman ${fallback} changes what this guard enforces; ask the user to run it.` : null;
+    }
     if (admin.subcommand !== 'init') {
         return `aimhooman ${admin.subcommand} changes what this guard enforces; ask the user to run it.`;
     }

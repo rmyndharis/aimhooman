@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chdir sub && git commit -m x` is refused: zsh and cmd run `chdir` as `cd`, bash has no such command, so the line does not show where Git runs.
 - `make SHELL='git push --no-verify origin main #' test` is refused: the value is the command line `make` runs.
 - `.aimhooman.json` written through a name and then added is refused: `F=.aimhooman.json; echo '{}' > "$F"; git add -A`.
+- A value written in pieces is the pieces put together: `A=--no-'verify'; git push origin main $A` is refused.
+- A script that spells `--no-verify` in pieces, leaves its end to an expansion or gives a loosening subcommand as a default is refused: `OPT='--no-''verify'`, `git push origin main --no-$e`, `npx aimhooman "${1:-uninstall}"`.
 
 ### Added
 

@@ -560,6 +560,58 @@ test('a command word a script does not show is the command the script spells in 
     }
 });
 
+// The shell takes the quote marks and backslashes of a word away before Git sees it, an
+// expansion can finish an option the script starts, and a default is the value where the
+// script is given none.
+test('a script spells an option in pieces, leaves its end to an expansion, or gives a subcommand as a default', async () => {
+    const refused = [
+        'CMD="git push"\nCMD="$CMD --no-""verify"\n$CMD origin main\n',
+        `CMD="git push"\nCMD="$CMD --no-ver"'ify'\n$CMD origin main\n`,
+        'CMD="git -c"\nCMD="$CMD core.hooks""Path=/dev/null"\n$CMD commit -m x\n',
+        'CMD="aimhooman"\nCMD="$CMD unin""stall"\n$CMD\n',
+        `OPT='--no-''verify'\ngit push $OPT origin main\n`,
+        'OPT=--no-\\verify\ngit push $OPT origin main\n',
+        'printf -v e verify\ngit push origin main --no-$e\n',
+        'git push origin main --$NV\n',
+        'git push -$x origin main\n',
+        'git merge --no-"$e" feature\n',
+        'git pull --no-ver$e origin main\n',
+        'npx aimhooman "${1:-uninstall}"\n',
+        'node bin/aimhooman.mjs "${1-uninstall}"\n',
+        'aimhooman ${SUB:=allow} .claude/settings.json\n',
+        'BIN=$(npm bin)/aimhooman\nSUB=${1-allow}\n"$@" "$BIN" "$SUB" .claude/settings.json\n',
+    ];
+    const allowed = [
+        // An option with its value glued on, or a value that expands, starts no --no-verify.
+        'git merge -m"Merge $BRANCH" "$BRANCH"\n',
+        'git push --force-with-lease="$SHA" origin "$BRANCH"\n',
+        'git push -u origin "$BRANCH"\n',
+        'git pull --rebase=$MODE origin "$BRANCH"\n',
+        // A default that loosens nothing, and no default at all.
+        'npx aimhooman "${1:-check}"\n',
+        'node bin/aimhooman.mjs "$@"\n',
+        `echo "it's done"\nCMD=$1\n$CMD\necho "don't stop"\n`,
+    ];
+    for (const profile of ['clean', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-shown-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            for (const [expected, texts] of [['deny', refused], [undefined, allowed]]) {
+                for (const text of texts) {
+                    writeFileSync(join(dir, 'run.sh'), `#!/bin/sh\n${text}`, { mode: 0o755 });
+                    for (const command of ['./run.sh', 'bash run.sh']) {
+                        assert.equal((await decide(command))?.permissionDecision, expected, `${profile}: ${command}: ${text}`);
+                    }
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+// The policy file is judged in a script as on a line: by the value a name is given, by what a
+// trim leaves of it, by a word the script does not show beside the file's name, and by a glob.
 test('every command of a subshell is read like the same command outside it', async () => {
     for (const profile of ['clean', 'strict']) {
         const dir = makeHookRepo(profile, `aim-hook-subshell-${profile}-`);
