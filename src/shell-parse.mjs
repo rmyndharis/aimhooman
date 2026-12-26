@@ -220,6 +220,13 @@ function withGroupsAsGlobs(text) {
     }) ? globbed : text;
 }
 
+// Whether the shell expands anything in a text: a $ in '...' or behind a backslash is a character.
+function expandsOutsideQuotes(text) {
+    if (!EXPANDS.test(text)) return false;
+    const marks = quoting(text);
+    return [...text.matchAll(/[$`]/g)].some(({ index }) => marks[index] !== SINGLE && marks[index] !== ESCAPED && EXPANDS.test(text.slice(index, index + 2)));
+}
+
 // A character spelled by its number: \x2e, \u002e, \056.
 const ESCAPED_CHARACTER = /\\(?:x([0-9A-Fa-f]{1,2})|u([0-9A-Fa-f]{4})|([0-3]?[0-7]{1,2}))/g;
 
@@ -1030,22 +1037,28 @@ function parseGitLine(command, initialCwd, posix, environment) {
         loose.uncertain = true;
         loose.opaque = true;
     };
-    const markFed = () => {
+    const markUncertain = () => {
         markRead();
         loose.sink = true;
         loose.code = true;
     };
-    // Code nobody read, or a file or a pipe into a program that may run what it is fed: no safer
-    // beside a commit than alone. A shell can also be fed a script the guard opens, or be given
-    // one by name, and an interpreter can have its code on the line: opened holds those units, and
-    // takesFile the ones a < feeds.
+    // Code nobody read is no safer beside a commit than alone: an eval of a value, code with a
+    // substitution in it, and what a command takes from its input and runs. runsInput holds the
+    // units with such a command that a pipe or a file feeds, and opened those of them whose text the
+    // guard reads. Another program is only fed data: git diff --name-only | xargs git add.
     let unreadCode = false;
-    const takesFile = new Set();
+    const runsInput = new Set();
     const opened = new Set();
-    const markUncertain = () => {
-        markFed();
+    const markUnread = () => {
+        markUncertain();
         unreadCode = true;
     };
+    // Whether such a command takes what feeds the group, the code or the line it stands in.
+    let readsAround = false;
+    // How many groups, loops and conditions are open, and how many were where a pipe fed one: that
+    // one feeds each command in it, to its end.
+    let compoundDepth = 0;
+    let fedFrom = null;
     let unreadable = payloadUnreadable(cmd);
     const wordReads = new Map();
     // Whether a unit reads its own input as code (a bare sh, python -), for the
@@ -1054,8 +1067,13 @@ function parseGitLine(command, initialCwd, posix, environment) {
     let namesGitDirectory = substitutionRuns.some((run, index) => !settled.has(index) && run?.namesGitDirectory);
     const writtenFiles = writtenInLine;
     let echoedBefore = null;
+    // Whether the shell puts anything of its own into that text.
+    let echoExpands = false;
     let filesBefore = null;
     let filesWhole = false;
+    // The files the line writes with a text it does not show: curl ... > r.sh.
+    const rewritten = new Set();
+    const rewrittenHere = (path) => rewritten.has(placeOf(place.cwd, path));
     // A command before Git can take the hooks away when its words name them, unless it only
     // reads what they name, when it runs inside .git (cd .git && rm -rf hooks), or when it expands
     // a word and the line assigns a value that names them (H=.git/hooks; rm -rf $H).
@@ -1163,7 +1181,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         const unread = posix ? ran.opaqueCommitHiding && !ran.shapeOnly : ran.stdinCode;
         loose.sink ||= unread;
         loose.code ||= unread || (!settled.has(index) && !movesNothing(ran));
-        unreadCode ||= unread && (!posix || ran.unreadCode);
+        unreadCode ||= Boolean(ran.unreadCode);
         prefixRisk ||= unread;
         setsAlias ||= Boolean(ran.setsAlias);
         const { cwd, targetUncertain, pathDialectUncertain } = substitutionPlaces[index];
@@ -1188,6 +1206,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // tee >(sh) writes text into a shell: the substitution that was read is
         // the program that runs it.
         if (kind === 'process' && ran.stdinCode) markUncertain();
+        if (kind === 'process' && ran.readsAround) unreadCode = true;
     }
     const inspectUnitRedirects = (text, cwd) => {
         // A substitution is part of the word it stands in, read here as a name would be: the
@@ -1284,6 +1303,18 @@ function parseGitLine(command, initialCwd, posix, environment) {
         if (control.keywords.length) markRead();
         const redirectInfo = inspectUnitRedirects(unit.text, place.cwd);
         const unitRedirects = redirectInfo.targets;
+        for (const target of unitRedirects) rewritten.add(placeOf(place.cwd, target));
+        // What a pipe feeds: this command alone, or the group, the loop or the condition it opens.
+        const opensCompoundHere = control.keywords.length > 0 || /^\s*[({]/.test(unit.text) || opensCompound(words[0]);
+        if (fedFrom !== null && compoundDepth <= fedFrom) fedFrom = null;
+        if (precedingOperator === '|' && opensCompoundHere) fedFrom ??= compoundDepth;
+        compoundDepth += [...control.keywords, control.tokens[0]].filter((word) => OPENS_COMPOUND.has(word)).length
+            - Number(['done', 'esac', 'fi'].includes(control.tokens[0])) + unit.subshells.braces + unit.subshells.delta;
+        const notesInput = () => {
+            if (readsFile || hereTexts.length || (precedingOperator === '|' && !opensCompoundHere)) runsInput.add(index);
+            else if (fedFrom !== null) markUnread();
+            else readsAround = true;
+        };
         if (updatePersistentEnvironment(words, persistentEnvironmentRisk, ifsCopy)) {
             // An exported GIT_SSH_COMMAND runs under the Git commands after it.
             const assigned = words.filter(isAssignment);
@@ -1313,28 +1344,35 @@ function parseGitLine(command, initialCwd, posix, environment) {
             if (!toks.length || toks[0] === '}' || SHELL_CONTROL_DECLARATIONS.has(toks[0])) {
                 // } and done feed the whole group: a read in it, or a shell.
                 if (stdinCode) markUncertain();
+                unreadCode ||= readsAround;
                 toks = ['read', '-c', text];
             } else if (shellSubshellState(unit.text.slice(0, textsAt)).delta < 0) {
                 // ( ... ) <<< text feeds the subshell, whichever command in it reads.
                 markUncertain();
+                unreadCode ||= readsAround || runsItsInput(toks);
             } else if (isGitExecutable(toks[0]) || takesInputAsData(toks)) {
                 source = withoutTexts;
                 passedOn = text;
             } else {
                 const fed = wordsWithInput(toks, text);
                 if (fed) toks = fed;
+                else if (runsItsInput(toks)) markUnread();
                 else markUncertain();
             }
         }
+        // A group feeds what each command in it prints, and the last one is only a part of that.
+        const groupBefore = index > 0 && (places[index - 1].endsCompound || units[index - 1].subshells.delta < 0 || units[index - 1].subshells.braces < 0);
+        // echo 'print(1)' | python3 runs python3 -c 'print(1)'. A shell is asked for the text below.
+        const reader = shellExecutable(toks[0] ?? '');
+        if (posix && precedingOperator === '|' && echoedBefore !== null && !groupBefore && !echoExpands
+            && isCodeReader(reader) && !WRAPPED_SHELLS.has(reader) && readsStdinAsCode(toks)) toks = wordsWithInput(toks, echoedBefore) ?? toks;
         // What a < hands over is not on the line to read, so it counts as what a pipe does: fine for
         // a program that takes data and for a loop that reads it, unless something before took code.
-        if (readsFile && !(toks[0] === 'done' || takesInputAsData(toks))) {
-            markFed();
-            takesFile.add(index);
-        }
+        if (readsFile && !(toks[0] === 'done' || takesInputAsData(toks))) markUncertain();
         // So are the words xargs and parallel take from a file: xargs -a flags.txt git push.
         if (readsWordsFromFile(toks) && !takesInputAsData(toks)) markUncertain();
         if (readsFile && stdinCode && (toks[0] === 'done' || unit.subshells.delta < 0)) markUncertain();
+        if (readsFile && readsAround && (/^(?:\}|done|esac|fi)$/.test(toks[0] ?? '}') || unit.subshells.delta < 0)) markUnread();
         // Code with a substitution in it was not read to its end: ruby -e "$(curl ...)" runs what
         // curl prints, as curl ... | ruby does, and so does the script of a sed that a pipe feeds.
         if (/\$\(|`/.test(unit.text)) {
@@ -1342,7 +1380,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             // What find runs is a command of its own.
             const codes = [toks, ...wrappedCommands(shellExecutable(toks[0] ?? ''), toks.slice(1))].map((words) => interpreterCode(words, false)?.code);
             if (precedingOperator === '|' && /^g?sed$/.test(shellExecutable(toks[0] ?? ''))) codes.push(...collectSedScripts(toks, false).scripts);
-            if (codes.some((code) => code && printed.some((text) => code.includes(text)))) markUncertain();
+            if (codes.some((code) => code && printed.some((text) => code.includes(text)))) markUnread();
         }
         namesGitDirectory ||= GIT_DIRECTORY.test(asWritten(source).replace(SKIPPED_PATHS, ' '))
             || (isFind(toks[0]) && findInGit(toks, unwrapped.cwd).prints.some((file) => !file.state));
@@ -1411,8 +1449,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
             loose.opaque ||= parsed.opaqueCommitHiding || Boolean(parsed.unreadable);
             loose.sink ||= parsed.opaqueSink;
             loose.code ||= unread;
-            unreadCode ||= unread && parsed.unreadCode;
-            if (!parsed.unreadCode && !parsed.stdinCode) opened.add(index);
+            unreadCode ||= Boolean(parsed.unreadCode);
+            if (parsed.readsAround) notesInput();
             setsAlias ||= Boolean(parsed.setsAlias);
             // Its $1 is an argument like that of any other program.
             const given = toks.slice(toks.indexOf(nested) + 1);
@@ -1493,16 +1531,23 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // substitution, bash <(...), or reads it from its own input, runs text this
         // parser cannot see.
         if (toks.some((word) => /^[<>]\(/.test(word))
-            && toks.some((word) => isCodeReader(shellExecutable(word)))) markUncertain();
+            && toks.some((word) => isCodeReader(shellExecutable(word)))) markUnread();
         if (readsStdinAsCode(toks)) stdinCode = true;
+        // A function that the pipe feeds hands it to what is in its body.
+        if (runsItsInput(toks) || (precedingOperator === '|' && readsAround && functions.has(toks[0]))) notesInput();
         // echo 'git push --no-verify' > r.sh writes a script that a later unit may
         // run: the file is not there yet for the guard to read, but its text is here.
         const pipedText = precedingOperator === '|' ? echoedBefore : null;
         const pipedFiles = precedingOperator === '|' ? filesBefore : null;
-        const pipedWhole = filesWhole;
+        const pipedWhole = filesWhole && !groupBefore;
         const written = writtenScript(toks, source, unwrapped.cwd, passedOn ?? pipedText, posix);
         if (written) {
-            for (const path of written.paths) writtenFiles.set(path, `${writtenFiles.get(path) ?? ''}\n${written.text}`);
+            for (const path of written.paths) {
+                writtenFiles.set(path, `${writtenFiles.get(path) ?? ''}\n${written.text}`);
+                rewritten.delete(path);
+            }
+        } else if (shellExecutable(toks[0]) === 'tee') {
+            for (const word of toks.slice(1)) rewritten.add(placeOf(place.cwd, word));
         }
         if (pipedText !== null && pipelineCommandConsumesCode(toks)) {
             const ran = parseGit(pipedText, unwrapped.cwd, { environment: environmentRisk });
@@ -1511,17 +1556,19 @@ function parseGitLine(command, initialCwd, posix, environment) {
             mergeGitRun({ ...ran, unreadable: false, commands: counts.filter((candidate) => candidate.verb !== 'commit') }, unwrapped.cwd);
             // The shell runs a commit where it stands, so its target is known.
             commands.push(...counts.filter((candidate) => candidate.verb === 'commit'));
-            if (!ran.unreadCode && !ran.unreadable) opened.add(index);
+            if (!ran.unreadCode && !ran.commands.some((candidate) => candidate.unreadable) && !groupBefore && !echoExpands) opened.add(index);
         }
         const fed = stdinScript(toks, source, pipedFiles, posix);
         if (fed) {
             // The shell opens a < file where it stands, before env -C or the like moves the command.
             const paths = unwrapped.cwd === place.cwd ? fed.paths : fed.paths.map((path) => resolveShellPath(place.cwd, path));
             commands.push({ verb: 'script', ...fed, fed: true, paths, cwd: unwrapped.cwd });
-            if (fed.paths !== pipedFiles || pipedWhole) opened.add(index);
+            if ((fed.paths !== pipedFiles || pipedWhole) && !paths.some(rewrittenHere)) opened.add(index);
         }
         const unitExec = shellExecutable(toks[0]);
-        echoedBefore = printedText(toks, posix) ?? passedOn ?? (unitExec === 'cat' || unitExec === 'tee' ? pipedText : null);
+        const relays = unitExec === 'cat' || unitExec === 'tee';
+        echoExpands = expandsOutsideQuotes(unit.text) || (relays && pipedText !== null && echoExpands);
+        echoedBefore = printedText(toks, posix) ?? passedOn ?? (relays ? pipedText : null);
         // The files cat passes on, or what a < hands any program that relays its input
         // (tee x < r.sh), and a tee after it, for a shell the pipe ends in.
         const relayed = STDIN_RELAYS.has(unitExec) ? inputRedirectTargets(source, { escape: posix }) : [];
@@ -1530,7 +1577,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
             : relayed;
         filesBefore = catFiles.length ? catFiles : unitExec === 'cat' || unitExec === 'tee' ? pipedFiles : null;
         // sed, head and the others pass on a part of a file, or another text than it holds.
-        filesWhole = (unitExec === 'cat' || unitExec === 'tee') && (catFiles.length > 0 || pipedWhole);
+        filesWhole = (unitExec === 'cat' || unitExec === 'tee') && (catFiles.length > 0 || pipedWhole)
+            && !toks.slice(1).some((word) => INPUT_NAME.test(word));
         const dynamicName = commandWordExpands(toks[0] ?? '');
         if (toks.length < 2 && !dynamicName) {
             // ./leak.sh or a bare make runs a file of its own.
@@ -1554,6 +1602,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
         const targetEnvironmentRisk = hasCrossTargetEnvironmentRisk(environmentRisk, g0);
         if (dynamicName || !isGitExecutable(g0)) {
             if (CURRENT_SHELL_MUTATORS.has(shellExecutable(g0))) markUncertain();
+            // The text eval is given is read below, but for what the shell makes of it.
+            if (shellExecutable(g0) === 'eval' && toks.some((word) => EXPANDS.test(word))) unreadCode = true;
             const word = dynamicName ? expandedWordRuns(toks, assigned, unwrapped.cwd, wordReads) : null;
             for (const note of word?.notes ?? []) commands.push({ ...note, cwd: unwrapped.cwd });
             const indirect = indirectCommitInvocation(toks, unwrapped.cwd)
@@ -1621,6 +1671,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     || WINDOWS_SHELLS.has(shellExecutable(word))
                 ));
                 if (at >= 0) texts.unshift(rest.slice(at).map(quoteShellWord).join(' '));
+                if (runsItsInput(runnersCommand(shellExecutable(g0), args))) notesInput();
                 // The wrapper passes its input on to the shell it runs: caffeinate sh < r.sh.
                 // xargs and parallel read that input themselves.
                 const fedByWrapper = at >= 0 && WRAPPED_SHELLS.has(shellExecutable(rest[at])) && !['parallel', 'xargs'].includes(shellExecutable(g0))
@@ -1628,7 +1679,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     : null;
                 if (fedByWrapper) {
                     commands.push({ verb: 'script', ...fedByWrapper, fed: true, cwd: unwrapped.cwd });
-                    if (fedByWrapper.paths !== pipedFiles || pipedWhole) opened.add(index);
+                    if ((fedByWrapper.paths !== pipedFiles || pipedWhole) && !fedByWrapper.paths.some(rewrittenHere)) opened.add(index);
                 }
                 // aimhooman among the words is a command of its own, up to the
                 // next one: find -exec aimhooman allow x \;. Its subcommand is the
@@ -1677,8 +1728,6 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 const program = interpreterCode(toks);
                 // The code make is given is a makefile like the one it reads.
                 const makefile = program && SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) ? { inline: [program.code] } : null;
-                // What feeds an interpreter whose code the line shows is data, unless that code runs it.
-                if (program && !makefile && !RUNS_ITS_INPUT.test(program.code)) opened.add(index);
                 if (program && !makefile && CODE_RUNS_COMMANDS.test(program.code)) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
                 }
@@ -1686,9 +1735,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 if (script) {
                     const { packageDir, ...scriptInfo } = script;
                     const scriptCwd = packageDir ? resolveShellPath(unwrapped.cwd, packageDir) : unwrapped.cwd;
-                    commands.push({ verb: 'script', ...scriptInfo, ...makefile, cwd: scriptCwd });
-                    // bash r.sh < list.txt runs r.sh, which reads the list.
-                    if (WRAPPED_SHELLS.has(shellExecutable(g0))) opened.add(index);
+                    commands.push({ verb: 'script', ...scriptInfo, ...makefile, fed: SOURCES_A_FILE.has(shellExecutable(g0)), cwd: scriptCwd });
                 }
                 const environment = shellExecutable(g0) === 'trap' ? unique([...environmentRisk, ...namedRisks()]) : environmentRisk;
                 // {} is a path like any other to find, and stands here for those the others add.
@@ -2090,7 +2137,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             // A value holds no operator, so this text has the pipes of the line and no other: one
             // that feeds code nothing read there feeds it here. S=e; ls | sed $S is ls | sed e.
             if (ran.pipesIntoCode || (ran.pipesBelow && !pipesBelow)) {
-                markFed();
+                markUncertain();
                 unreadCode ||= ran.unreadCode;
                 prefixRisk = true;
             }
@@ -2148,11 +2195,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         loose.code = opensGroupLater(maskSubstitutions(cmd, substitutions));
         unreadCode ||= loose.code;
     }
-    const pipesUnread = () => !opened.size || units.some((unit, at) => (
-        places[at].precedingOperator === '|' && !opened.has(at)
-        && !pipeFeedsText(shellWords(withoutRedirections(unit.text)).map(String), PIPE_SINKS_THAT_ONLY_STORE, true)
-    ));
-    unreadCode ||= (pipesIntoCode && pipesUnread()) || [...takesFile].some((at) => !opened.has(at));
+    unreadCode ||= loose.code && [...runsInput].some((at) => !opened.has(at));
     closeUnit();
     // A commit found below in the text of a function or of what a pipe feeds runs later, too.
     loopRisk.push(...persistentEnvironmentRisk);
@@ -2218,6 +2261,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         // and a substitution that was read are not.
         hiddenCode: loose.sink,
         unreadCode,
+        readsAround,
         setsAlias,
         pipesIntoCode,
         pipesBelow,
@@ -6676,7 +6720,10 @@ function hasUncertainShellSyntax(command, {
                 || (command[at] === '|' && !isNoclobber(command, at, marks))
                 || (command[at] === '&' && !/[<>]/.test(command[at - 1] ?? '') && command[at + 1] !== '>');
             while (own < command.length && (marks[own] || !ends(own))) own += 1;
-            if (pipeFeedsText(shellWords(withoutRedirections(command.slice(i + 1, own))).map(String), safePipes, programFilters)) continue;
+            const [first = '', ...after] = shellWords(withoutRedirections(command.slice(i + 1, own))).map(String);
+            const sink = shellExecutable(first.split(')')[0]);
+            if (safePipes.has(sink)
+                || (programFilters && (PIPE_INTO_READ_LOOP.has(sink) || textFilterIsData(sink, after)))) continue;
         }
         if (char === '`' || char === '(' || char === ')' || char === '<' || char === '>') return true;
         if (char === '|' || char === '&') return true;
@@ -6711,12 +6758,6 @@ function pipesIntoGitViaXargs(command) {
 // The commands in the loop are read one by one, and a dynamic word among them is
 // refused on its own, so the pipe hides nothing.
 const PIPE_INTO_READ_LOOP = new Set(['while', 'until', 'for', 'if', 'case', 'select', 'read', '!']);
-
-// Whether a pipe into these words hands a program text, and not code to run.
-function pipeFeedsText([first = '', ...after], safePipes, programFilters) {
-    const sink = shellExecutable(first.split(')')[0]);
-    return safePipes.has(sink) || (programFilters && (PIPE_INTO_READ_LOOP.has(sink) || textFilterIsData(sink, after)));
-}
 
 // Whether a pipe into awk or sed only filters the text: the program is on the
 // command line, where it is read, and it neither starts a program nor takes its
@@ -8135,8 +8176,57 @@ function interpretedCommitInvocation(words, initialCwd) {
 // print('git push') starts nothing, and neither does the word Command in a text.
 const CODE_RUNS_COMMANDS = /(?<![A-Za-z0-9])(?:child_process|exec\w*|getline|open|passthru|popen|qx|spawn\w*|subprocess|system\d?)\b|\bCommand(?:::|\()|\b(?:Deno\.run|Open3|Process\w*|System\.cmd|os:cmd|do (?:shell )?script|doShellScript|doScript)\b|`|%x/;
 
-// Code that can run a text it is fed, as code or as a command. A regex has an exec and a compile too.
-const RUNS_ITS_INPUT = /(?<!\.)\b(?:compile|exec\w*)\b|\b(?:child_process|eval|Function|popen|qx|runIn\w*|spawn\w*|subprocess|system\d?)\b|`|%x/;
+// Programs that run a script as node does, and take it from their input where none is named.
+const SCRIPT_RUNNERS = new Set(['babel-node', 'ts-node', 'tsx']);
+
+// The command that a runner such as npx, uv run or caffeinate starts, where a shell or an
+// interpreter is that command: npx node -, uv run python -. brew install node runs none.
+function runnersCommand(program, args) {
+    const at = args.findIndex((word) => isCodeReader(shellExecutable(word)) || SCRIPT_RUNNERS.has(shellExecutable(word)));
+    if (at < 0) return [];
+    const direct = /^(?:arch|bunx|caffeinate|npx|pnpx|setsid|unbuffer|uvx)$/.test(program)
+        && args.slice(0, at).every((word, index) => word.startsWith('-') || args[index - 1]?.startsWith('-'));
+    return direct || /^(?:dlx|exec|run)$/.test(args[at - 1] ?? '') ? args.slice(at) : [];
+}
+
+// Whether the program a command runs is what it is fed: a shell or an interpreter that is given
+// neither a script nor code, an awk or sed that takes its program from the input or runs each line
+// of it, xargs or parallel whose command is the words they are fed. What code on the line does with
+// its input is not followed.
+function runsItsInput(tokens) {
+    const program = shellExecutable(tokens[0] ?? '');
+    const words = tokens.slice(1);
+    if (program === 'xargs') {
+        const at = words.findIndex((word) => word.startsWith('-I'));
+        const mark = at < 0 ? '{}' : words[at].slice(2) || words[at + 1] || '{}';
+        const command = wrappedCommands(program, words)[0] ?? [];
+        if (command[0]?.startsWith(mark)) return true;
+        if (!WRAPPED_SHELLS.has(shellExecutable(command[0] ?? ''))) return false;
+        // xargs sh -c, sh -c '{}' and sh -c '"$@"' _.
+        const line = (nestedShellPayload(command) ?? '').trimStart().replace(/^["']/, '');
+        return /^-\w*c$/.test(command.at(-1)) || line.startsWith(mark) || /^\$(?:[@*0-9]|\{[@*0-9])/.test(line);
+    }
+    if (program === 'parallel') {
+        const command = words.filter((word, at) => !word.startsWith('-') && !/^\d+%?$/.test(word) && !/^-(?:-?jobs|j|P)$/.test(words[at - 1] ?? ''));
+        return !command.length || command[0].startsWith('{');
+    }
+    // node --version reads nothing. bash -v and python -v are other options than the -v of node.
+    const says = WRAPPED_SHELLS.has(program) ? /^--(?:help|version)$/ : program.startsWith('python') ? /^(?:-h|-VV?|--help|--version)$/ : /^(?:-[hvV]|--help|--version)$/;
+    if (words.some((word) => says.test(word))) return false;
+    if (readsStdinAsCode(tokens)) return true;
+    const bare = words.every((word) => word.startsWith('-'));
+    if (SCRIPT_RUNNERS.has(program)) return bare;
+    // Shells whose options no table here knows, a shell sudo or su opens, and uv run -.
+    if (/^(?:csh|elvish|fish|nu|powershell|pwsh|tcsh)$/.test(program)) return bare && !words.some((word) => /^-\w*c|^--?command/i.test(word));
+    if (program === 'sudo' || program === 'doas') return words.some((word) => /^(?:-\w*[is]|--login|--shell)$/.test(word));
+    if (program === 'su') return !words.some((word) => /^-\w*c|^--command/.test(word));
+    if (program === 'uv') return words[0] === 'run' && words.at(-1) === '-' && words.slice(1).every((word) => word.startsWith('-'));
+    const awk = AWK_PROGRAMS.has(program);
+    if (!awk && program !== 'sed' && program !== 'gsed') return false;
+    if (words.some((word, at) => (/^(?:-f|--file)$/.test(word) && INPUT_NAME.test(words[at + 1] ?? '')) || /^(?:-f|--file=)(?:-|\/dev\/stdin)$/.test(word))) return true;
+    // awk '{print | "sh"}', awk '{system($0)}', sed e.
+    return awk ? /\|\s*"(?:[\w./]*\/)?(?:ba|da|k|z)?sh\b|\bsystem\s*\(\s*\$\d/.test(awkProgram(tokens)?.code ?? '') : inspectSedInvocation(['sed', ...words]).sawExec;
+}
 
 // A text with the commands in it that a program other than a shell hands to one, in the form a
 // shell reads: the rest of a line that starts with ! (ed, ex, dc, ftp) or ~! (mail), and what
@@ -8202,7 +8292,10 @@ function scriptOperand(words) {
 }
 
 // Whether that operand is the input: none, or -.
-const INPUT_NAME = /^(?:-|\/dev\/(?:stdin|fd\/0))$/;
+const INPUT_NAME = /^(?:-|\/dev\/(?:stdin|fd\/0)|\/proc\/self\/fd\/0)$/;
+
+// The two that run a file in this shell. The guard opens it, as it does a script fed to a shell.
+const SOURCES_A_FILE = new Set(['source', '.']);
 
 function readsInput(operand) {
     return operand === undefined || INPUT_NAME.test(operand);

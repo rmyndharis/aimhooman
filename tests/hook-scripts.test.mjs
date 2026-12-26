@@ -767,13 +767,14 @@ test('a script fed to a shell by a redirect or a pipe is read for Git that skips
                     'tee out.log < ok.sh | bash && git commit -m x',
                     'caffeinate sh < ok.sh && git commit -m x',
                     'env -C sub sh < ok.sh && git commit -m x',
+                    // xargs and parallel read their own input; the file is a list for them.
+                    'xargs sh < leak.sh && git commit -m x',
                 ]) {
                     assert.equal(await decide(command), null, `${profile}: ${command}`);
                 }
             }
             // A script the guard cannot open is code nobody read, beside a commit as it is alone.
-            // xargs and parallel read their own input: the file is a list of scripts for them.
-            for (const command of ['bash < missing.sh', 'bash < $SCRIPT', 'xargs sh < ok.sh']) {
+            for (const command of ['bash < missing.sh', 'bash < $SCRIPT']) {
                 for (const line of [command, `${command} && git commit -m x`]) {
                     assert.equal((await decide(line))?.permissionDecision, 'deny', `${profile}: ${line}`);
                 }

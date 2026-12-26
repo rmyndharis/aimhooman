@@ -80,10 +80,12 @@ what the guard cannot read:
 - a loop, a group or a substitution that names `.git`
 - a line that ends inside a quote
 
-One such part is enough, whatever stands beside it: `curl ... | sh; git commit -m x` is refused
-as `curl ... | sh` is. The exception, beside a commit, is code the guard does read: a script fed
-to a shell (`bash < x.sh && git commit -m x`, when nothing in `x.sh` skips the hooks) and code on
-the line that a pipe or a file only feeds (`cat a.json | node -e '...' && git commit -m x`).
+Beside a commit it is code that counts: what a shell or an interpreter takes from a pipe or a
+file (`curl ... | sh; git commit -m x`), an `eval` of a variable, and code with a substitution in
+it. A program that is only fed data runs there, as in `cat msg.txt | git commit -F -` and
+`git diff --name-only | xargs git add && git commit -m x`, and so does a script the guard can
+open: `bash < x.sh && git commit -m x`, when nothing in `x.sh` skips the hooks. Code on the line
+is read for the Git it runs, and what it does with its input is not followed.
 
 Which policy and hooks apply depends on the repository a Git command reaches, so the guard
 follows `cd`: `cd web && git commit`, `(cd web && npm test) && git commit`. Where the line does

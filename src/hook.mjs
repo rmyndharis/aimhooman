@@ -715,7 +715,8 @@ function hookPreToolUse(input) {
     // which is the reason to refuse rather than a reason to let it past. A git
     // add beside it moves no ref, so it does not make the rest modelled, and
     // neither does a commit: curl ... | sh; git commit -m x runs what curl
-    // prints. A script fed to a shell was read, where the guard could open it.
+    // prints. A script that is fed to a shell or sourced was read, where the
+    // guard could open it.
     const unreadCode = parsed.unreadCode
         || parsed.commands.some((candidate) => candidate.fed && scriptTexts(candidate, scripts).length < candidate.paths.length);
     const opaqueCommitRisk = opaqueHiding
