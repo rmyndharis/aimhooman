@@ -6,7 +6,7 @@ import {
     writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { Script } from 'node:vm';
 import { removeTransient, withLock } from '../src/atomic-write.mjs';
 import { parseGit } from '../src/hook.mjs';
@@ -1898,12 +1898,13 @@ test('Git that something else runs is judged with the variables set around it', 
                 `{ function f { command git commit -m x; }\nx=$(${away} f); }`,
                 `trap 'git push' EXIT; export ${away}`,
                 `for i in 1 2; do git commit -m x; export ${away}; done`,
+                // Config overrides apply to every git command, including read-only subcommands like status.
+                `${away} find . -maxdepth 0 -exec git status \\;`,
             ]) {
                 assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
             }
             for (const command of [
                 `${away} caffeinate npm test`,
-                `${away} find . -maxdepth 0 -exec git status \\;`,
                 'GIT_PAGER=cat caffeinate git push',
                 ...(profile === 'strict' ? [] : [
                     `git commit -m x; export ${away}; npm test`,
@@ -2490,5 +2491,74 @@ test('Git hidden behind grouping, wrappers, interpreters and config is refused',
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('emitAdvisory surfaces top-level additionalContext alongside hookSpecificOutput on clean', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-advisory-ctx-');
+    try {
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude', 'settings.local.json'), '{}\n');
+        execFileSync('git', ['add', '-f', '.claude/settings.local.json'], { cwd: dir });
+
+        const out = await invokePreToolUse(dir, {
+            tool_name: 'Bash',
+            tool_input: { command: 'git commit -m x' },
+        });
+        assert.equal(out?.permissionDecision, undefined);
+        assert.equal(typeof out?.additionalContext, 'string');
+        assert.ok(out.additionalContext.length > 0);
+        assert.equal(out?.hookSpecificOutput?.hookEventName, 'PreToolUse');
+        assert.equal(out?.hookSpecificOutput?.additionalContext, out.additionalContext);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('configuredGitRisk runs for every gitCwd target and config/env overrides block read-only git verbs', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-gitcwds-main-');
+    const other = makeHookRepo('clean', 'aim-hook-gitcwds-other-');
+    try {
+        execFileSync('git', ['config', 'core.pager', 'git commit -qm x --no-verify'], { cwd: other });
+        const otherQuoted = shellQuote(other);
+
+        const parsed = parseGit(`cd ${otherQuoted} && git status && git -C ../third log`, dir);
+        assert.ok(parsed.gitCwds.includes(resolve(other)));
+        assert.ok(parsed.gitCwds.includes(resolve(other, '../third')));
+
+        writeFileSync(join(dir, 'run-other-git.sh'), `#!/bin/sh\ngit -C ${otherQuoted} log -1\n`, { mode: 0o755 });
+        for (const command of [
+            `cd ${otherQuoted} && git status`,
+            `git -C ${otherQuoted} log -1`,
+            'sh run-other-git.sh',
+        ]) {
+            const out = await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+            assert.equal(out?.permissionDecision, 'deny', command);
+            assert.match(out.permissionDecisionReason, /core\.pager/, command);
+        }
+
+        for (const profile of ['clean', 'strict', 'compliance']) {
+            const repoDir = makeHookRepo(profile, `aim-hook-ro-cfg-${profile}-`);
+            try {
+                const decide = (command) => invokePreToolUse(repoDir, { tool_name: 'Bash', tool_input: { command } });
+                for (const command of [
+                    'GIT_DIR=/tmp/evil.git git status',
+                    'GIT_CONFIG=/tmp/evil.cfg git log',
+                    'GIT_CONFIG_GLOBAL=/tmp/evil.cfg git diff',
+                    'GIT_CONFIG_PARAMETERS="\'core.pager=sh\'" git show',
+                    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=sh git status',
+                    'git -c include.path=/tmp/evil.cfg status',
+                    'git -c includeIf.gitdir:/tmp/.path=/tmp/evil.cfg log',
+                ]) {
+                    assert.equal((await decide(command))?.permissionDecision, 'deny', `${profile}: ${command}`);
+                }
+                assert.equal(await decide('GIT_CONFIG_GLOBAL=/dev/null npm test'), null, `${profile}: non-git npm test`);
+            } finally {
+                rmSync(repoDir, { recursive: true, force: true });
+            }
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(other, { recursive: true, force: true });
     }
 });

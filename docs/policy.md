@@ -35,20 +35,24 @@ the policy file's profile (there the file's action is `review`); an agent is ref
 it stages or commits `.aimhooman.json`, because a policy change is the user's to make.
 The refusal reads `git add` and `git commit` for what they would take of the file in the
 state it is in: `add -A`, `add .` and a pathspec that reaches it take a new file, `add -u`
-and `commit -a` only a tracked change, `add -f` an ignored one; a dry run, an exclusion
-such as `':!.aimhooman.json'` and a path that cannot reach the file take nothing. A line
-that writes the file with a redirect, `tee`, `cp`, `mv`, `sed -i` or `rm` and then stages it
-is refused too. While a change to the file is staged, a rename away from it included, so is
-a commit that takes what is staged: any but a dry run or one that names its own paths. The
-same goes for Git in a substitution, in a script the line runs, or started by another
-program (`xargs git add`, `find -exec`, `trap`) or by the code of `python -c` or `node -e`
-where a string or a list of strings spells the command. A staged change the user reviewed
-with `policy-review` may be committed. Code that writes the file (`python -c`, `node -e`)
-is read only for a path it spells beside a call that writes, not for one it builds as it
-runs, and another command that stages it in the same line as a commit (`apply --index`,
-`checkout <rev> -- .aimhooman.json`) is refused at the next commit, not within that line;
-the floor above for a clone that chose `strict` judges the commit, not the command that
-staged the file.
+and `commit -a` only a tracked change, `add -f` an ignored one; a dry run, a lexical
+exclusion such as `':!.aimhooman.json'` (case-sensitive unless `:(icase)`, with no symlink
+or missing-parent collapsing and no trailing slash on the file) and a path that cannot reach
+the file take nothing. Non-`add` commands that change `.aimhooman.json` in the index are
+refused too: `git rm`, `git mv`, `git update-index`, `git apply --cached` or `--index`,
+`git checkout <rev> --`, `git restore --staged --source`, and `git reset <rev> --`, while
+plain `git restore --staged .aimhooman.json` and `git checkout -- .aimhooman.json` stay
+allowed. A line that writes the file with a redirect, `tee`, `cp`, `mv`, `sed -i`, `patch`,
+`ex`, `rm`, or Python/Node file helpers (`shutil.copy`/`move`, `fs.cpSync`/`linkSync`) and
+then stages it is refused as well. While a change to the file is staged, a rename away from
+it included, so is a commit that takes what is staged: any but a dry run or one that names
+its own paths. The same goes for Git in a substitution, in a script the line runs, or started
+by another program (`xargs git add`, `find -exec`, `trap`) or by the code of `python -c` or
+`node -e` where a string or a list of strings spells the command. A staged change the user
+reviewed with `policy-review` may be committed. Code that writes the file (`python -c`,
+`node -e`) is read only for a path it spells beside a call that writes, not for one it builds
+as it runs; the floor above for a clone that chose `strict` judges the commit, not the
+command that staged the file.
 Under `strict`, policy files and agent instructions are blocking findings (exit 10):
 both rules' strict action is `block`, not review. The product's `review` and
 `policy-review` commands record local, object-bound decisions. An ordinary path or

@@ -313,17 +313,23 @@ function hookPreToolUse(input) {
     // moves refs or repoints the hooks behind an ordinary call such as git log,
     // whatever spells that call (g''it log, $G log). A line that shows no Git
     // call is left alone, and so is git config, the way to fix the setting.
+    const checkedConfigCwds = new Set();
     const unquoted = executorCommand.replace(/['"\\]/g, '');
     if (/(?<![.\w-])git(?!\w)/i.test(unquoted) || /(?:^|[;&|(\n])[^\S\n]*[$`]/.test(unquoted)) {
-        const key = configuredGitRisk(configListing(), process.cwd());
-        const repairs = key !== 'pager.config'
-            && lineUnits(executorCommand, !nonPosixExecutor(executor.name)).every((unit) => /^\s*git\s+config\b/.test(unit.text));
-        if (key && !repairs) {
-            return emitDecision(
-                'deny',
-                `aimhooman cannot verify the command Git config ${key} runs: it commits, moves refs or changes the hooks path. `
-                + `Remove or change that setting (git config --unset ${key}) and retry.`,
-            );
+        const repairs = lineUnits(executorCommand, !nonPosixExecutor(executor.name))
+            .every((unit) => /^\s*git\s+config\b/.test(unit.text));
+        const targetCwds = rawParsed.gitCwds?.length ? rawParsed.gitCwds : [process.cwd()];
+        for (const targetCwd of targetCwds) {
+            if (checkedConfigCwds.has(targetCwd)) continue;
+            checkedConfigCwds.add(targetCwd);
+            const key = configuredGitRisk(configListing(targetCwd), targetCwd);
+            if (key && !(repairs && key !== 'pager.config')) {
+                return emitDecision(
+                    'deny',
+                    `aimhooman cannot verify the command Git config ${key} runs: it commits, moves refs or changes the hooks path. `
+                    + `Remove or change that setting (git config --unset ${key}) and retry.`,
+                );
+            }
         }
     }
     const parsed = resolveGitAliases(rawParsed);
@@ -365,6 +371,20 @@ function hookPreToolUse(input) {
             'deny',
             `aimhooman cannot let ${tamperScript} run: it removes or redirects the managed Git hooks. Run what you need from it directly.`,
         );
+    }
+    for (const run of scriptsRun(parsed.commands, scripts)) {
+        for (const targetCwd of run.parsed.gitCwds ?? []) {
+            if (checkedConfigCwds.has(targetCwd)) continue;
+            checkedConfigCwds.add(targetCwd);
+            const key = configuredGitRisk(configListing(targetCwd), targetCwd);
+            if (key) {
+                return emitDecision(
+                    'deny',
+                    `aimhooman cannot verify the command Git config ${key} runs: it commits, moves refs or changes the hooks path. `
+                    + `Remove or change that setting (git config --unset ${key}) and retry.`,
+                );
+            }
+        }
     }
     const allowed = () => (policyChange() ? emitDecision('deny', policyChange()) : 0);
     // Git written inside $( ) runs with its hooks, which is no reason to refuse the line;
@@ -427,7 +447,53 @@ function hookPreToolUse(input) {
             return emitDecision('deny', PUSH_SKIPS_HOOK_REASON);
         }
     }
-    if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell) return allowed();
+    const configRiskCommand = parsed.commands.find((candidate) => (
+        candidate.configRisk
+        && candidate.verb !== 'commit'
+        && (!isProtectedMutation(candidate) || gitReadOnlyRefCommand(candidate.verb, candidate.args || []))
+    ));
+    if (configRiskCommand) {
+        return emitDecision(
+            'deny',
+            configRiskCommand.environmentRisk?.some((name) => name === 'GIT_DIR' || /^GIT_CONFIG(?:_.*)?$/.test(name))
+                ? targetEnvironmentReason(configRiskCommand)
+                : 'aimhooman cannot verify Git config when a command passes include.path or includeIf.*; run the Git command without that config override.',
+        );
+    }
+    const unverifiedScriptRefusal = () => {
+        if (!scripts.truncatedDepth && !scripts.unreadScript) return null;
+        const scriptCwds = unique(
+            scripts.unverifiedCwds.length
+                ? scripts.unverifiedCwds
+                : [
+                    ...parsed.commands.filter((candidate) => candidate.verb === 'script').map((candidate) => candidate.cwd),
+                    process.cwd(),
+                ],
+        );
+        for (const cwd of scriptCwds) {
+            let scriptRepo = null;
+            try {
+                scriptRepo = openRepo(cwd);
+            } catch {
+                continue;
+            }
+            try {
+                if (enforcementPolicy(scriptRepo).profile === 'strict') {
+                    return scripts.truncatedDepth
+                        ? 'aimhooman cannot safely verify nested scripts deeper than the recursion limit under the strict profile; run the inner commands directly.'
+                        : 'aimhooman cannot safely verify an unreadable or oversized script under the strict profile; run the commands directly.';
+                }
+            } catch (e) {
+                return `aimhooman cannot load project policy: ${e.message}`;
+            }
+        }
+        return null;
+    };
+    if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell) {
+        const unverified = unverifiedScriptRefusal();
+        if (unverified) return emitDecision('deny', unverified);
+        return allowed();
+    }
     // The loop below visits what moves refs and passes over a listing such as
     // git branch, so only those leave nothing hidden unvisited.
     const movesRefs = parsed.commands.some((candidate) => (
@@ -663,6 +729,8 @@ function hookPreToolUse(input) {
         if (profile === 'strict') return emitDecision('deny', reason);
         // Rules that will not load are the least basis there is for granting an
         // allow, and clean/compliance do not deny on them. Say nothing instead.
+        const unverified = unverifiedScriptRefusal();
+        if (unverified) return emitDecision('deny', unverified);
         return allowed();
     }
     // Refreshing the excludes is gitignore hygiene, not part of the verdict:
@@ -852,6 +920,8 @@ function hookPreToolUse(input) {
         // skips them, and neither warning is an opinion about this command: one
         // is about the rule pack, the other about a housekeeping write. Both
         // still reach the notes on the findings path below.
+        const unverified = unverifiedScriptRefusal();
+        if (unverified) return emitDecision('deny', unverified);
         return allowed();
     }
 
@@ -880,6 +950,8 @@ function hookPreToolUse(input) {
     const guarded = repo && !bypassed && installedHooks(repo).includes('pre-commit');
     const advisory = advisoryReason(blocks, guarded, bypassed ? bypassContext : '');
     const notes = [diagnosticWarning, hygieneWarning].filter(Boolean).join('; ');
+    const unverifiedAdvisory = unverifiedScriptRefusal();
+    if (unverifiedAdvisory) return emitDecision('deny', unverifiedAdvisory);
     if (policyChange()) return emitDecision('deny', policyChange());
     return emitAdvisory(notes ? `${advisory} Warning: ${notes}.` : advisory);
 }
@@ -995,8 +1067,29 @@ function unknownExecutorShape(input, executorName) {
 // file over SCRIPT_BYTES is.
 const SCRIPT_BYTES = 256 * 1024;
 const SCRIPT_BUDGET = 4 * 1024 * 1024;
+const SCRIPT_MAX_DEPTH = 4;
 function scriptReader() {
-    return { files: new Map(), parses: new Map(), bytes: 0 };
+    return {
+        files: new Map(),
+        parses: new Map(),
+        bytes: 0,
+        truncatedDepth: false,
+        unreadScript: false,
+        unverifiedCwds: [],
+    };
+}
+
+function scriptCycleKey(script) {
+    if (script.kind === 'package') {
+        return `pkg:${resolve(script.cwd, 'package.json')}\0${script.name}\0${(script.inline ?? []).join('\0')}`;
+    }
+    const paths = (script.paths ?? []).map((path) => (
+        path === '~' || path.startsWith('~/')
+            ? resolve(homedir(), path.slice(2))
+            : resolve(script.cwd, path)
+    )).sort().join('\0');
+    const kind = script.label === 'make' || script.label === 'gmake' ? 'make' : 'files';
+    return `${kind}:${paths}\0${(script.inline ?? []).join('\0')}`;
 }
 
 // The text of a script as a line is read, aliases resolved.
@@ -1014,15 +1107,27 @@ function parseScript(text, cwd, scripts) {
 }
 
 // Each script the line runs, under the name the line gives it, and then the scripts that one
-// runs in turn; what those run is not followed.
-function* scriptsRun(commands, scripts, depth = 0) {
+// runs in turn up to SCRIPT_MAX_DEPTH, skipping already-visited scripts so cycles do not loop.
+function* scriptsRun(commands, scripts, depth = 0, visited = new Map()) {
     for (const script of commands) {
         if (script.verb !== 'script') continue;
+        const key = scriptCycleKey(script);
+        if ((visited.get(key) ?? Infinity) <= depth) continue;
+        visited.set(key, depth);
         for (const text of scriptTexts(script, scripts)) {
             const parsed = parseScript(text, script.cwd, scripts);
             yield { label: script.label, text, cwd: script.cwd, parsed };
-            if (depth > 0) continue;
-            for (const inner of scriptsRun(parsed.commands, scripts, depth + 1)) yield { ...inner, label: script.label };
+            if (depth >= SCRIPT_MAX_DEPTH) {
+                if (parsed.commands.some((inner) => (
+                    inner.verb === 'script'
+                    && (visited.get(scriptCycleKey(inner)) ?? Infinity) > depth + 1
+                ))) {
+                    scripts.truncatedDepth = true;
+                    scripts.unverifiedCwds.push(script.cwd);
+                }
+                continue;
+            }
+            for (const inner of scriptsRun(parsed.commands, scripts, depth + 1, visited)) yield { ...inner, label: script.label };
         }
     }
 }
@@ -1107,20 +1212,31 @@ function adminRefusal(admin, inScript) {
 }
 
 function scriptTexts(script, scripts) {
+    const markUnread = () => {
+        scripts.unreadScript = true;
+        scripts.unverifiedCwds.push(script.cwd);
+        return null;
+    };
     const readFile = (full) => {
+        if (full === '/dev/null') return '';
+        let info;
         try {
             // A named pipe or a device is no script to read: it would block or never end.
-            const info = statSync(full);
-            if (!info.isFile() || info.size > SCRIPT_BYTES) return null;
-            const key = `${full}\0${info.size}\0${info.mtimeMs}`;
-            if (scripts.files.has(key)) return scripts.files.get(key);
-            if (scripts.bytes + info.size > SCRIPT_BUDGET) return null;
-            scripts.bytes += info.size;
+            info = statSync(full);
+        } catch (error) {
+            return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : markUnread();
+        }
+        if (!info.isFile() || info.size > SCRIPT_BYTES) return markUnread();
+        const key = `${full}\0${info.size}\0${info.mtimeMs}`;
+        if (scripts.files.has(key)) return scripts.files.get(key);
+        if (scripts.bytes + info.size > SCRIPT_BUDGET) return markUnread();
+        try {
             const text = readFileSync(full, 'utf8');
+            scripts.bytes += info.size;
             scripts.files.set(key, text);
             return text;
         } catch {
-            return null;
+            return markUnread();
         }
     };
     // A leading ~ is the shell's to expand, or a directory of that name where it was quoted.
@@ -1160,12 +1276,12 @@ function currentProfile(cwd) {
     }
 }
 
-// Every setting Git reads here, includes followed, or nothing when Git cannot
-// say; the guarded commands keep their own checks either way. Only the hook's
-// own directory is read, so a git -C target elsewhere keeps its settings unread.
-function configListing() {
+// Every setting Git reads in cwd, includes followed, or nothing when Git cannot
+// say; the guarded commands keep their own checks either way.
+function configListing(cwd = process.cwd()) {
     try {
         return execFileSync('git', ['config', '--list', '-z'], {
+            cwd,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'ignore'],
             ...childLimit(),
@@ -1572,6 +1688,7 @@ function emitDecision(decision, reason) {
 // mirroring the deliberate silence of the no-findings path above.
 function emitAdvisory(reason) {
     answer = {
+        additionalContext: reason,
         hookSpecificOutput: {
             hookEventName: 'PreToolUse',
             additionalContext: reason,
