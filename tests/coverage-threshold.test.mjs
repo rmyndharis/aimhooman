@@ -6,6 +6,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import coverageThresholdReporter, {
+    SCRIPT_THRESHOLDS,
     evaluateCoverage,
     productionSourceFiles,
 } from '../scripts/coverage-threshold.mjs';
@@ -113,6 +114,69 @@ test('source discovery includes nested JavaScript files and ignores other files'
     } finally {
         rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('source discovery includes tracked release scripts when present and ignores untracked scripts', () => {
+    const root = mkdtempSync(join(tmpdir(), 'aim-coverage-scripts-'));
+    try {
+        mkdirSync(join(root, 'src'), { recursive: true });
+        mkdirSync(join(root, 'bin'), { recursive: true });
+        mkdirSync(join(root, 'scripts'), { recursive: true });
+        writeFileSync(join(root, 'src', 'scan.mjs'), '');
+        writeFileSync(join(root, 'bin', 'aimhooman.mjs'), '');
+        for (const script of Object.keys(SCRIPT_THRESHOLDS)) {
+            writeFileSync(join(root, script), '');
+        }
+        writeFileSync(join(root, 'scripts', 'validate.mjs'), '');
+        assert.deepEqual(productionSourceFiles(root), [
+            'bin/aimhooman.mjs',
+            ...Object.keys(SCRIPT_THRESHOLDS).sort(),
+            'src/scan.mjs',
+        ]);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('per-script thresholds enforce floors on tracked scripts and ignore untracked ones', () => {
+    const root = join(tmpdir(), 'coverage-root');
+    const passing = evaluateCoverage({
+        files: [
+            record(root, 'scripts/authorize-owner-paths.mjs', 75, 80, 85),
+            record(root, 'scripts/package-manifest.mjs', 80, 85, 95),
+            record(root, 'scripts/validate.mjs', 0, 0, 0),
+        ],
+    }, {
+        root,
+        expectedFiles: [
+            'scripts/authorize-owner-paths.mjs',
+            'scripts/package-manifest.mjs',
+        ],
+    });
+    assert.deepEqual(passing, { coveredFiles: 2, failures: [] });
+
+    const failing = evaluateCoverage({
+        files: [
+            record(root, 'scripts/package-manifest.mjs', 79.99, 85, 94.99),
+            record(root, 'scripts/scan-ci-history.mjs', 50, 74.99, 85),
+        ],
+    }, {
+        root,
+        expectedFiles: [
+            'scripts/codex-manifest.mjs',
+            'scripts/package-manifest.mjs',
+            'scripts/scan-ci-history.mjs',
+        ],
+    });
+    assert.deepEqual(failing, {
+        coveredFiles: 2,
+        failures: [
+            'scripts/codex-manifest.mjs: no coverage record',
+            'scripts/package-manifest.mjs: branch coverage 79.99% is below 80%',
+            'scripts/package-manifest.mjs: function coverage 94.99% is below 95%',
+            'scripts/scan-ci-history.mjs: line coverage 74.99% is below 75%',
+        ],
+    });
 });
 
 test('coverage reporter fails when Node does not emit a coverage event', async () => {
