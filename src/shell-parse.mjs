@@ -255,6 +255,7 @@ function parseGitNested(cmd, initialCwd, posix, environment) {
             prefixHooksRisk: true,
             unreadable: true,
             addPaths: [],
+            gitCwds: [],
             commands: [unreadableCommand(initialCwd)],
         };
     }
@@ -978,6 +979,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
     let uncertainShell = false;
     let sawAdd = false;
     const addPaths = [];
+    const gitCwds = new Set();
     const commands = [];
     // What a substitution runs and keeps its hooks (a commit, a push, a ref update) is no
     // reason to refuse the line; it is kept apart so the managed guards can still be
@@ -999,6 +1001,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             prefixRisk: false,
             prefixHooksRisk: false,
             addPaths,
+            gitCwds: [],
             commands,
             nestedMutations,
             started,
@@ -1189,6 +1192,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
     // run does not, and neither does a read-only listing such as git branch.
     const mergeGitRun = (ran, cwd) => {
         pipesBelow ||= Boolean(ran.pipesIntoCode || ran.pipesBelow);
+        for (const dir of ran.gitCwds ?? []) gitCwds.add(dir);
         for (const candidate of ran.commands) {
             if (!gitReadOnlyRefCommand(candidate.verb, candidate.args || [])) {
                 if (candidate.verb === 'commit') {
@@ -1201,14 +1205,26 @@ function parseGitLine(command, initialCwd, posix, environment) {
         }
         if (ran.unreadable && ran.opaqueCommitHiding && !ran.shapeOnly) commands.push(unreadableCommand(cwd));
         else if (ran.unreadable) markRead();
-        started.push(...(ran.started ?? []));
+        for (const item of ran.started ?? []) started.push(item);
         prefixRisk ||= ran.prefixHooksRisk || Boolean(ran.hooksRenewed);
         prefixHooksRisk ||= Boolean(ran.prefixHooksRisk);
         hooksRenewed ||= Boolean(ran.hooksRenewed);
     };
-    const noteStarted = (ran, { paths = [], ...marks } = {}) => started.push(...[...ran.commands, ...(ran.nestedMutations ?? [])]
-        .filter(({ verb, args, subcommand }) => args && (verb === 'add' || verb === 'commit' || (verb === 'unknown' && subcommand)))
-        .map((candidate) => ({ ...candidate, ...marks, args: [...candidate.args, ...paths] })));
+    const noteStarted = (ran, { paths = [], ...marks } = {}) => {
+        for (const list of [ran.commands, ran.nestedMutations]) {
+            for (const candidate of list ?? []) {
+                const { verb, args, subcommand } = candidate;
+                if (args && (
+                    verb === 'add'
+                    || verb === 'commit'
+                    || GIT_POLICY_TRANSITION_COMMANDS.has(verb)
+                    || (verb === 'unknown' && subcommand)
+                )) {
+                    started.push({ ...candidate, ...marks, args: [...args, ...paths] });
+                }
+            }
+        }
+    };
     // No shell runs a line that ends inside a quote. One that does was not read as it reads it.
     if (posix && endsInQuote(unitCmd)) {
         markUncertain();
@@ -1524,9 +1540,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     || candidate.pathDialectUncertain,
             });
             for (const candidate of parsed.commands) commands.push(inherit(candidate));
+            for (const dir of parsed.gitCwds ?? []) gitCwds.add(dir);
             // sh -c 'echo $(git commit ...)' runs that commit as it would outside the payload.
             for (const candidate of parsed.nestedMutations || []) nestedMutations.push(inherit(candidate));
-            started.push(...(parsed.started ?? []));
+            for (const item of parsed.started ?? []) started.push(item);
             sawAdd ||= parsed.addPaths.length > 0;
             unreadable ||= parsed.unreadable;
             // What the nested shell runs is a prefix to every command after it.
@@ -1846,6 +1863,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         let commandTargetEnvironmentRisk = targetEnvironmentRisk;
         let aliasResolutionRisk = !canResolveGitAlias(g0);
         let inlineAliasRisk = false;
+        let commandConfigIncludeRisk = false;
         let unknownGlobalOption = false;
         let unseenConfig = null;
         const configRuns = [];
@@ -1856,6 +1874,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
             if (fromEnvironment) unknownGlobalOption ||= commandConfigKey(key);
             else configRuns.push(...configCommands(text));
             unseenConfig ||= unseenConfigKey(text);
+            if (/^(?:include\.path|includeif\.)/i.test(key)) commandConfigIncludeRisk = true;
             if (hookAffectingConfig(text)) commandBypass = true;
             if (hooksPathOverrideConfig(text)) commandHooksPathOverride = true;
             if (aliasAffectingConfig(text)) {
@@ -1936,6 +1955,9 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 i += 1;
             }
         }
+        gitCwds.add(cwd);
+        const commandConfigRisk = commandConfigIncludeRisk
+            || environmentRisk.some((name) => name === 'GIT_DIR' || /^GIT_CONFIG(?:_.*)?$/.test(name));
         if (unseenConfig) {
             // Whatever the subcommand, even git ls-remote: Git runs it.
             commands.push({
@@ -1948,6 +1970,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 runsConfigCommand: unseenConfig,
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 prefixRisk,
                 policyTransitionRisk,
                 explicitTargetOption: commandExplicitTargetOption,
@@ -1970,6 +1993,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 hooksPathOverride: commandHooksPathOverride,
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 prefixRisk,
                 policyTransitionRisk,
                 explicitTargetOption: commandExplicitTargetOption,
@@ -1980,7 +2004,28 @@ function parseGitLine(command, initialCwd, posix, environment) {
             policyTransitionRisk = true;
             continue;
         }
-        if (i >= toks.length) continue;
+        if (i >= toks.length) {
+            if (commandConfigRisk) {
+                commands.push({
+                    verb: 'unknown',
+                    subcommand: '',
+                    args: [],
+                    cwd,
+                    bypassHooks: commandBypass,
+                    hooksPathOverride: commandHooksPathOverride,
+                    environmentRisk,
+                    targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                    configRisk: true,
+                    prefixRisk,
+                    policyTransitionRisk,
+                    explicitTargetOption: commandExplicitTargetOption,
+                    targetUncertain: commandTargetUncertain,
+                    pathDialectUncertain: commandPathDialectUncertain,
+                    classification: 'unknown',
+                });
+            }
+            continue;
+        }
         const verb = gitVerb(toks[i]);
         const verbArgs = toks.slice(i + 1);
         // A work tree inside .git holds the hooks as files Git checks out and cleans up.
@@ -2062,6 +2107,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                             : 'direct',
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 prefixRisk,
                 indexMutationRisk: prefixIndexMutationRisk,
                 policyTransitionRisk,
@@ -2081,6 +2127,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 addPaths: paths,
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 explicitTargetOption: commandExplicitTargetOption,
                 targetUncertain: commandTargetUncertain,
                 pathDialectUncertain: commandPathDialectUncertain,
@@ -2109,12 +2156,44 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     unitPushedState = true;
                 }
             }
+            if (commandConfigRisk) {
+                commands.push({
+                    verb,
+                    args: verbArgs,
+                    cwd,
+                    bypassHooks: commandBypass,
+                    hooksPathOverride: commandHooksPathOverride,
+                    environmentRisk,
+                    targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                    configRisk: true,
+                    explicitTargetOption: commandExplicitTargetOption,
+                    targetUncertain: commandTargetUncertain,
+                    pathDialectUncertain: commandPathDialectUncertain,
+                    classification: 'read',
+                });
+            }
         } else if (verb === 'init') {
             // init copies the hook templates into the hooks directory, and
             // --separate-git-dir moves the directory itself, so the hooks read
             // here are not necessarily the ones the commit runs.
             prefixRisk = true;
             hooksRenewed = true;
+            if (commandConfigRisk) {
+                commands.push({
+                    verb,
+                    args: verbArgs,
+                    cwd,
+                    bypassHooks: commandBypass,
+                    hooksPathOverride: commandHooksPathOverride,
+                    environmentRisk,
+                    targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                    configRisk: true,
+                    explicitTargetOption: commandExplicitTargetOption,
+                    targetUncertain: commandTargetUncertain,
+                    pathDialectUncertain: commandPathDialectUncertain,
+                    classification: 'read',
+                });
+            }
         } else if (!knownGit(verb)) {
             commands.push({
                 verb: 'unknown',
@@ -2124,6 +2203,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 bypassHooks: commandBypass,
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 prefixRisk,
                 policyTransitionRisk,
                 aliasResolutionRisk,
@@ -2152,8 +2232,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 noVerify: skip.noVerify,
                 noVerifyGuessed: skip.guessed,
                 bypassHooks: commandBypass,
+                hooksPathOverride: commandHooksPathOverride,
                 environmentRisk,
                 targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: commandConfigRisk,
                 prefixRisk,
                 policyTransitionRisk,
                 explicitTargetOption: commandExplicitTargetOption,
@@ -2163,6 +2245,21 @@ function parseGitLine(command, initialCwd, posix, environment) {
                 classification: skip.uncertain || (verb === 'push' && rewritten) ? 'uncertain' : 'mutation',
             });
             policyTransitionRisk ||= raisesPolicyTransitionRisk(verb, verbArgs);
+        } else if (commandConfigRisk) {
+            commands.push({
+                verb,
+                args: verbArgs,
+                cwd,
+                bypassHooks: commandBypass,
+                hooksPathOverride: commandHooksPathOverride,
+                environmentRisk,
+                targetEnvironmentRisk: commandTargetEnvironmentRisk,
+                configRisk: true,
+                explicitTargetOption: commandExplicitTargetOption,
+                targetUncertain: commandTargetUncertain,
+                pathDialectUncertain: commandPathDialectUncertain,
+                classification: 'read',
+            });
         }
         // git submodule foreach git pull runs with each submodule's own hooks.
         if (ran) {
@@ -2214,13 +2311,14 @@ function parseGitLine(command, initialCwd, posix, environment) {
                     bypassHooks ||= Boolean(candidate.bypassHooks);
                 }
             }
-            mergeGitRun({ commands: guardTamperNotes(ran, true).filter((candidate) => !same || NOTE_VERBS.has(candidate.verb)) }, initialCwd);
+            mergeGitRun({ gitCwds: ran.gitCwds, commands: guardTamperNotes(ran, true).filter((candidate) => !same || NOTE_VERBS.has(candidate.verb)) }, initialCwd);
         }
     }
     // What bash can run from a kept subscript adds the same, each piece read by itself: the text
     // may as well be code for another program, so nothing else in it counts.
     for (const code of posix ? keptSubscripts(command) : []) {
-        mergeGitRun({ commands: guardTamperNotes(parseGitNested(code, initialCwd, posix, environment), true) }, initialCwd);
+        const ran = parseGitNested(code, initialCwd, posix, environment);
+        mergeGitRun({ gitCwds: ran.gitCwds, commands: guardTamperNotes(ran, true) }, initialCwd);
     }
     // printf, echo -e and the strings of most languages take \x2e, \056 and \u002e for the
     // character. With those that spell a part of a name written out, the line adds the same.
@@ -2229,7 +2327,10 @@ function parseGitLine(command, initialCwd, posix, environment) {
             const char = String.fromCodePoint(parseInt(hex ?? wide ?? octal, octal ? 8 : 16));
             return /[\w./~-]/.test(char) ? char : all;
         });
-        if (spelledOut !== command) mergeGitRun({ commands: guardTamperNotes(parseGitNested(spelledOut, initialCwd, posix, environment), true) }, initialCwd);
+        if (spelledOut !== command) {
+            const ran = parseGitNested(spelledOut, initialCwd, posix, environment);
+            mergeGitRun({ gitCwds: ran.gitCwds, commands: guardTamperNotes(ran, true) }, initialCwd);
+        }
     }
     // zsh reads a ( ) glued into a bare word as a part of its pattern: .g(i)t is .git, and so is
     // .(git|svn). With each such group as the * it can be, the line adds the same, and so does
@@ -2237,7 +2338,8 @@ function parseGitLine(command, initialCwd, posix, environment) {
     if (posix && !groupsAreGlobs && withGroupsAsGlobs(command) !== command) {
         groupsAreGlobs = true;
         try {
-            mergeGitRun({ commands: guardTamperNotes(parseGitNested(command, initialCwd, posix, environment), true) }, initialCwd);
+            const ran = parseGitNested(command, initialCwd, posix, environment);
+            mergeGitRun({ gitCwds: ran.gitCwds, commands: guardTamperNotes(ran, true) }, initialCwd);
         } finally {
             groupsAreGlobs = false;
         }
@@ -2336,6 +2438,7 @@ function parseGitLine(command, initialCwd, posix, environment) {
         hooksRenewed,
         unreadable,
         addPaths,
+        gitCwds: [...gitCwds],
         commands: reached,
         // What the line exports reaches a substitution that runs after it.
         nestedMutations: nestedMutations.map((candidate) => (
@@ -2430,6 +2533,7 @@ export function hasGitCandidate(commands) {
 function runsBeyondTheLine(candidate) {
     return skipsGitHooks(candidate)
         || Boolean(candidate.runsConfigCommand)
+        || Boolean(candidate.configRisk)
         || NOTE_VERBS.has(candidate.verb);
 }
 
@@ -5229,7 +5333,7 @@ function mayChangeAimhoomanState(tokens, source, cwd, isPosix = true) {
 }
 
 export const GIT_POLICY_TRANSITION_COMMANDS = new Set([
-    'am', 'branch', 'checkout', 'cherry-pick', 'commit', 'merge', 'pull', 'read-tree', 'rebase',
+    'am', 'apply', 'branch', 'checkout', 'cherry-pick', 'commit', 'merge', 'mv', 'pull', 'read-tree', 'rebase',
     'replace', 'reset', 'restore', 'revert', 'rm', 'switch', 'symbolic-ref', 'update-index',
     'update-ref',
 ]);
@@ -6764,7 +6868,7 @@ function environmentCommands(assignments) {
         const value = assignment.slice(at + 1);
         if (/^<(?:unset|declared)>$/.test(value)) return [];
         if (COMMAND_ENVIRONMENT.has(name)) return [value];
-        if (/^GIT_CONFIG_VALUE_\d+$/.test(name)) return [value, ...extCommands(value)];
+        if (/^GIT_CONFIG_VALUE_\d+$/.test(name)) return value === '/dev/null' ? [] : [value, ...extCommands(value)];
         if (name === 'GIT_CONFIG_PARAMETERS') return shellWords(value).flatMap(configCommands);
         return [];
     });

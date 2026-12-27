@@ -2219,3 +2219,146 @@ test('shell option edges, multi-eval interpreters, copy targets, dry-run negatio
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('lexical policy exclusions reject symlinks, trailing slashes, wrong case, and nonexistent traversal', (t) => {
+    const dir = policyRepo('untracked');
+    const linkFile = join(dir, 'policy-link.json');
+    const linkDir = join(dir, 'dir-link');
+    try {
+        let linksCreated = true;
+        try {
+            symlinkSync(join(dir, '.aimhooman.json'), linkFile);
+            symlinkSync(dir, linkDir, 'junction');
+        } catch {
+            linksCreated = false;
+        }
+
+        const refused = [
+            "git add . ':!.aimhooman.json/'",
+            "git add . ':!.AIMHOOMAN.JSON'",
+            "git add . ':!nonexistent/../.aimhooman.json'",
+            "git add . ':(exclude)nonexistent/../.aimhooman.json'",
+            "git add 'src/*/../.aimhooman.json'",
+            "git add 'src/**/../.aimhooman.json'",
+            "git add 'src/*/../.'",
+            "git add 'src/*/.././'",
+            "git add 'src/*/.././.aimhooman.json'",
+            "git add ':!sub'",
+            "git add -A ':!sub'",
+            ...(linksCreated ? [
+                "git add . ':!policy-link.json'",
+                "git add . ':!dir-link/.aimhooman.json'",
+            ] : []),
+        ];
+        for (const command of refused) {
+            assert.match(policyRule(dir, command) ?? '', /\.aimhooman\.json/, `must refuse: ${command}`);
+        }
+
+        for (const command of [
+            "git add . ':(exclude,icase).AIMHOOMAN.JSON'",
+            "git add . ':!.aimhooman.json'",
+        ]) {
+            assert.equal(policyRule(dir, command), null, `must allow: ${command}`);
+        }
+        if (!linksCreated) t.skip('symlinks could not be created here; non-symlink lexical cases verified');
+    } finally {
+        rmSync(linkFile, { force: true });
+        rmSync(linkDir, { force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('non-add index-modifying commands and expanded writers guard .aimhooman.json without raw of= false positives', () => {
+    const trackedDir = policyRepo('committed');
+    try {
+        const oid = execFileSync('git', ['rev-parse', 'HEAD:.aimhooman.json'], {
+            cwd: trackedDir,
+            encoding: 'utf8',
+        }).trim();
+        for (const command of [
+            'git rm .aimhooman.json',
+            'git rm --cached .aimhooman.json',
+            'git mv .aimhooman.json .aimhooman.json.bak',
+            'git mv README.md .aimhooman.json',
+            'git update-index --force-remove .aimhooman.json',
+            'git update-index --info-only .aimhooman.json',
+            'git update-index --unresolve .aimhooman.json',
+            `git update-index --cacheinfo 100644,${oid},.aimhooman.json`,
+            'git apply --cached patch.diff',
+            'git apply --index patch.diff',
+            "git apply --cached --exclude=':/.aimhooman.json' patch.diff",
+            "git apply --cached --exclude=':!.aimhooman.json' patch.diff",
+            "git apply --cached --exclude=':(icase).AIMHOOMAN.JSON' patch.diff",
+            "git apply --cached --exclude='./.aimhooman.json' patch.diff",
+            "git apply --cached --exclude='.' patch.diff",
+            "git apply --cached --exclude='sub/../.aimhooman.json' patch.diff",
+            'git apply --cached --check --no-check patch.diff',
+            'git apply --cached --ch --no-ch patch.diff',
+            'git checkout HEAD~1 -- .aimhooman.json',
+            'git checkout HEAD~1 .aimhooman.json',
+            "git checkout HEAD~1 -- ':!sub'",
+            'git restore --staged --source=HEAD~1 .aimhooman.json',
+            'git restore --sta --sou=HEAD~1 .aimhooman.json',
+            "git restore --staged --source=HEAD~1 ':!sub'",
+            'git restore -S -s HEAD~1 .aimhooman.json',
+            'git rm -n --no-dr .aimhooman.json',
+            'git rm -n --no-d .aimhooman.json',
+            "git rm -r --cached ':!sub'",
+            'git mv -n --no-dr .aimhooman.json .aimhooman.json.bak',
+            'git mv -n --no-d .aimhooman.json .aimhooman.json.bak',
+            `git update-index --cachei 100644,${oid},.aimhooman.json`,
+            `git update-index --ca 100644,${oid},.aimhooman.json`,
+            'git update-index --st',
+            'git reset HEAD~1 -- .aimhooman.json',
+            'git reset HEAD~1 .aimhooman.json',
+            "git reset HEAD~1 -- ':!sub'",
+        ]) {
+            assert.match(policyRule(trackedDir, command) ?? '', /\.aimhooman\.json/, `index cmd refuse: ${command}`);
+        }
+        for (const command of [
+            'git restore --staged .aimhooman.json',
+            'git checkout -- .aimhooman.json',
+            'git apply patch.diff',
+            'git apply --cached --check patch.diff',
+            'git apply --cached --exclude=.aimhooman.json patch.diff',
+            'git update-index --info-only src/a.js',
+            'git update-index --refresh',
+            'git rm README.md',
+            'git mv README.md notes.md',
+            'git checkout -b topic',
+            'git reset --hard HEAD~1',
+        ]) {
+            assert.equal(policyRule(trackedDir, command), null, `index cmd allow: ${command}`);
+        }
+    } finally {
+        rmSync(trackedDir, { recursive: true, force: true });
+    }
+
+    const dir = policyRepo('committed');
+    try {
+        for (const command of [
+            `python3 -c "import shutil; shutil.copy('a', '.aimhooman.json')" && git add -A`,
+            `python3 -c "import shutil; shutil.copy2('a', '.aimhooman.json')" && git add -A`,
+            `python3 -c "import shutil; shutil.copyfile('a', '.aimhooman.json')" && git add -A`,
+            `python3 -c "import shutil; shutil.move('a', '.aimhooman.json')" && git add -A`,
+            `node -e "require('fs').cpSync('a', '.aimhooman.json')" && git add -A`,
+            `node -e "require('fs').linkSync('a', '.aimhooman.json')" && git add -A`,
+            'patch .aimhooman.json p.diff && git add -A',
+            'patch -d . .aimhooman.json < p.diff && git add -A',
+            "ex -s -c 'wq' .aimhooman.json && git add -A",
+            'dd if=/dev/zero of=.aimhooman.json && git add -A',
+        ]) {
+            assert.match(policyRule(dir, command) ?? '', /\.aimhooman\.json/, `writer refuse: ${command}`);
+        }
+        for (const command of [
+            'echo foo of=.aimhooman.json && git add -A',
+            'mytool of=.aimhooman.json && git add -A',
+            'patch --dry-run .aimhooman.json p.diff && git add -A',
+            'patch --check .aimhooman.json p.diff && git add -A',
+        ]) {
+            assert.equal(policyRule(dir, command), null, `non-writer allow: ${command}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

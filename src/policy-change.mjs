@@ -9,6 +9,7 @@
 // change to a tracked file, a new file, an ignored one, none), and each add or
 // commit takes some of those: add -u and commit -a take only tracked changes,
 // add -A and a pathspec take new files too, and only add -f takes an ignored one.
+import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { canonicalPath } from './git-path.mjs';
@@ -81,10 +82,74 @@ function parseSpec(word) {
     if (long) {
         const magic = long[1].split(',');
         if (!magic.every((name) => KNOWN_MAGIC.has(name))) return { unknown: true };
-        return { text: long[2], top: magic.includes('top'), literal: magic.includes('literal'), exclude: magic.includes('exclude') };
+        return {
+            text: long[2],
+            top: magic.includes('top'),
+            literal: magic.includes('literal'),
+            glob: magic.includes('glob'),
+            icase: magic.includes('icase'),
+            exclude: magic.includes('exclude'),
+        };
     }
     const [, flags, text] = /^:([!^/]*):?([^]*)$/.exec(word);
     return { text, top: flags.includes('/'), exclude: /[!^]/.test(flags) };
+}
+
+// Whether an exclusion pathspec lexically excludes .aimhooman.json at repo root.
+// Never resolves symlinks, never collapses missing/symlink parents across ..,
+// rejects a trailing slash on the regular file, and respects case unless :(icase).
+function lexicalExclusionReaches(spec, cwd, root, posix) {
+    if (spec.unknown || (!spec.literal && /[*?[\\$`{]/.test(spec.text))) return false;
+    const raw = posix ? spec.text : spec.text.replaceAll('\\', '/');
+    if (raw.startsWith('~') || raw.startsWith('/')) return false;
+    if (!raw) return Boolean(spec.top);
+    const top = resolve(root);
+    const base = resolve(spec.top ? root : cwd);
+    let stack;
+    if (base === top) {
+        stack = [];
+    } else if (base.startsWith(top + sep)) {
+        stack = base.slice(top.length + 1).split(sep);
+        let check = top;
+        for (const seg of stack) {
+            check = join(check, seg);
+            try {
+                if (!lstatSync(check).isDirectory()) return false;
+            } catch {
+                return false;
+            }
+        }
+    } else {
+        const physTop = physical(top);
+        const physBase = physical(base);
+        if (physBase === physTop) stack = [];
+        else if (physBase.startsWith(physTop + sep)) stack = physBase.slice(physTop.length + 1).split(sep);
+        else return false;
+    }
+    let hadSlashAfterSegment = false;
+    for (const seg of raw.split('/')) {
+        if (seg === '' || seg === '.') {
+            if (stack.length > 0) hadSlashAfterSegment = true;
+            continue;
+        }
+        hadSlashAfterSegment = false;
+        if (seg === '..') {
+            if (stack.length === 0) return false;
+            try {
+                if (!lstatSync(join(top, ...stack)).isDirectory()) return false;
+            } catch {
+                return false;
+            }
+            stack.pop();
+            continue;
+        }
+        stack.push(seg);
+    }
+    if (stack.length === 0) return true;
+    if (stack.length > 1) return false;
+    const name = stack[0];
+    const matches = spec.icase ? name.toLowerCase() === POLICY_FILE : name === POLICY_FILE;
+    return matches && !hadSlashAfterSegment;
 }
 
 // Whether one pathspec may select the policy file. A glob or a path the shell has
@@ -105,6 +170,25 @@ function specReaches(spec, cwd, root, posix) {
     }
     const directory = text.slice(0, text.lastIndexOf('/', at - 1) + 1);
     if (!directory && at === expand) return true;
+    const tail = text.slice(at);
+    if (/(?:^|\/)\.\.(?:$|\/)/.test(tail)) {
+        const after = tail.replace(/^.*(?:^|\/)\.\.(?:\/|$)/, '');
+        if (!after) return true;
+        const afterGlob = spec.literal ? -1 : after.search(posix ? /[*?[\\]/ : /[*?[]/);
+        const afterExpand = after.search(/[$`{]/);
+        const afterAt = afterGlob < 0 ? afterExpand : afterExpand < 0 ? afterGlob : Math.min(afterGlob, afterExpand);
+        if (afterAt < 0) {
+            const clean = after
+                .replace(/(?:^|\/)\.(?=\/|$)/g, '')
+                .replace(/\/+/g, '/')
+                .replace(/^\/+|\/+$/g, '')
+                .toLowerCase();
+            return clean === '' || clean === POLICY_FILE || clean.endsWith(`/${POLICY_FILE}`);
+        }
+        const afterDir = after.slice(0, after.lastIndexOf('/', afterAt - 1) + 1);
+        if (!afterDir) return POLICY_FILE.startsWith(after.slice(0, afterAt).toLowerCase());
+        return true;
+    }
     const first = text.slice(directory.length, at).toLowerCase();
     const where = physical(resolve(base, directory || '.')).toLowerCase();
     const top = physical(root).toLowerCase();
@@ -115,13 +199,13 @@ function specReaches(spec, cwd, root, posix) {
 
 function pathspecsReach(words, cwd, root, posix) {
     const specs = words.map(parseSpec);
-    // An exclusion that names the file keeps every other pathspec from taking it.
-    for (const spec of specs) {
-        if (!spec.exclude || spec.unknown || /[*?[\\$`{]/.test(spec.text)) continue;
-        const { file, holds } = reach(posix ? spec.text : spec.text.replaceAll('\\', '/'), spec.top ? root : cwd, root);
-        if (file || holds) return false;
-    }
-    return specs.some((spec) => !spec.exclude && specReaches(spec, cwd, root, posix));
+    const exclusions = specs.filter((spec) => spec.exclude);
+    const inclusions = specs.filter((spec) => !spec.exclude);
+    // An exclusion that lexically names the file keeps every inclusion from taking it.
+    if (exclusions.some((spec) => lexicalExclusionReaches(spec, cwd, root, posix))) return false;
+    // Git treats an exclude-only pathspec list as matching the entire repository minus the exclusions.
+    if (inclusions.length === 0) return exclusions.length > 0;
+    return inclusions.some((spec) => specReaches(spec, cwd, root, posix));
 }
 
 // ---- the words of an add or a commit
@@ -269,7 +353,7 @@ function reviewedMigration(repo) {
 // ---- a line that writes the file, or adds it out of sight
 const WRITE_LAST = new Set(['cp', 'install', 'rsync', 'ln', 'copy']);
 const WRITE_ANY = new Set([
-    'mv', 'rm', 'rmdir', 'shred', 'unlink', 'touch', 'truncate', 'tee', 'tee-object', 'ed',
+    'mv', 'rm', 'rmdir', 'shred', 'unlink', 'touch', 'truncate', 'tee', 'tee-object', 'ed', 'ex',
     'move', 'del', 'erase', 'rd', 'ren', 'rename',
     'set-content', 'sc', 'add-content', 'ac', 'out-file',
     'copy-item', 'cpi', 'move-item', 'mi', 'remove-item', 'ri',
@@ -531,7 +615,74 @@ function awkInPlace(args) {
     return false;
 }
 
-const CODE_POLICY_WRITE = /(?:write|open\s*\([^)]*['"`][wa+x]|\bopen\b[^;\n]*['"`][>wa+]|unlink|remove|rm(?:sync)?|rename|replace|truncate|copyfile|dump|append|createwritestream|outputfile|file\.(?:write|delete|unlink|rename|open|new)|os\.(?:remove|unlink|rename|replace)|path\([^)]*\)\.(?:write|unlink|rename|replace))/i;
+const CODE_POLICY_WRITE = /(?:write|open\s*\([^)]*['"`][wa+x]|\bopen\b[^;\n]*['"`][>wa+]|unlink|remove|rm(?:sync)?|rename|replace|truncate|copyfile|(?:cp|link)sync|shutil\.(?:copy(?:2|file)?|move)|dump|append|createwritestream|outputfile|file\.(?:write|delete|unlink|rename|open|new)|os\.(?:remove|unlink|rename|replace)|path\([^)]*\)\.(?:write|unlink|rename|replace))/i;
+
+function patchTargets(args) {
+    const valueOpts = new Set([
+        '-B', '--prefix', '-d', '--directory', '-D', '--ifdef', '-F', '--fuzz',
+        '-g', '--get', '-i', '--input', '-o', '--output', '-p', '--strip',
+        '-r', '--reject-file', '-V', '--version-control', '-Y', '--basename-prefix',
+        '-z', '--suffix', '--quoting-style',
+    ]);
+    const shortValChars = 'BdDFgioprVYz';
+    const positionals = [];
+    let dryRun = false;
+    let hasOutputFlag = false;
+    let dirPrefix = '';
+    let afterDoubleDash = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (afterDoubleDash) {
+            positionals.push(word);
+            continue;
+        }
+        if (word === '--') {
+            afterDoubleDash = true;
+            continue;
+        }
+        if (word === '--dry-run' || word === '--check' || word === '-C') {
+            dryRun = true;
+            continue;
+        }
+        if (word === '-o' || word === '--output' || word.startsWith('--output=')) {
+            hasOutputFlag = true;
+        }
+        if (word === '-d' || word === '--directory') {
+            dirPrefix = args[i + 1] ?? '';
+            if (typeof args[i + 1] === 'string') i += 1;
+            continue;
+        }
+        if (word.startsWith('--directory=')) {
+            dirPrefix = word.slice('--directory='.length);
+            continue;
+        }
+        if (word.startsWith('--')) {
+            const name = word.split('=', 1)[0];
+            if (!word.includes('=') && valueOpts.has(name) && typeof args[i + 1] === 'string') i += 1;
+            continue;
+        }
+        if (word.startsWith('-') && word.length > 1) {
+            const chars = word.slice(1);
+            for (let j = 0; j < chars.length; j += 1) {
+                const ch = chars[j];
+                if (ch === 'C') dryRun = true;
+                if (ch === 'o') hasOutputFlag = true;
+                if (shortValChars.includes(ch)) {
+                    if (ch === 'd') {
+                        dirPrefix = j < chars.length - 1 ? chars.slice(j + 1) : (args[i + 1] ?? '');
+                    }
+                    if (j === chars.length - 1 && typeof args[i + 1] === 'string') i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        positionals.push(word);
+    }
+    if (dryRun || hasOutputFlag || !positionals.length) return [];
+    const target = dirPrefix ? join(dirPrefix, positionals[0]) : positionals[0];
+    return [target];
+}
 
 function writeLastTargets(name, args, posix, ctx) {
     const copyValueOptions = name === 'install'
@@ -732,6 +883,7 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
         const gitAt = name === 'git' ? gitSubcommandAt(args) : args.length;
         if (gitWrites(args[gitAt], args.slice(gitAt + 1)).some((target) => namesFile(target, posix))) return true;
         if (outputFlagTargets(name, args, posix, unitCtx).some((target) => namesFile(target, posix))) return true;
+        if (name === 'patch' && patchTargets(args).some((target) => namesFile(target, posix))) return true;
         if (WRITE_ANY.has(name) && writeAnyTargets(name, args, posix).some((target) => namesFile(target, posix))) return true;
         if (WRITE_LAST.has(name) && writeLastTargets(name, args, posix, unitCtx).some((target) => namesFile(target, posix))) return true;
         if ((name === 'sed' || name === 'gsed') && sedInPlace(cmdWords)
@@ -764,8 +916,401 @@ function writesPolicy(text, posix, ctx = {}, depth = 0) {
             }
         }
     }
-    return /\bof=(?:\S*[/\\])?\.aimhooman\.json/i.test(text);
+    return false;
 }
+
+function trackedInIndex(repo) {
+    try {
+        return gitBuf(['ls-files', '-z', '--', POLICY_FILE], repo.root).length > 0;
+    } catch {
+        return true;
+    }
+}
+
+function resolveLongOption(table, rawName) {
+    if (!rawName) return '';
+    if (table.has(rawName)) return table.get(rawName);
+    const hits = [...table.keys()].filter((option) => option.startsWith(rawName));
+    return hits.length === 1 ? table.get(hits[0]) : '';
+}
+
+function optionTable(entries, plain = []) {
+    return new Map([
+        ...plain.map((name) => [name, '']),
+        ...entries,
+    ]);
+}
+
+const RM_OPTIONS = optionTable([
+    ['dry-run', 'dryRun'], ['no-dry-run', 'noDryRun'], ['pathspec-from-file', 'fromFile'],
+], [
+    'cached', 'force', 'ignore-unmatch', 'no-cached', 'no-force', 'no-ignore-unmatch',
+    'no-pathspec-file-nul', 'no-pathspec-from-file', 'no-quiet', 'no-sparse',
+    'pathspec-file-nul', 'quiet', 'sparse',
+]);
+
+const MV_OPTIONS = optionTable([
+    ['dry-run', 'dryRun'], ['no-dry-run', 'noDryRun'],
+], [
+    'force', 'no-force', 'no-sparse', 'no-verbose', 'sparse', 'verbose',
+]);
+
+const UPDATE_INDEX_OPTIONS = optionTable([
+    ['stdin', 'stdin'], ['index-info', 'indexInfo'], ['again', 'again'],
+    ['cacheinfo', 'cacheinfo'], ['chmod', 'value'], ['index-version', 'value'],
+], [
+    'add', 'assume-unchanged', 'clear-resolve-undo', 'force-remove', 'force-untracked-cache',
+    'force-write-index', 'fsmonitor', 'fsmonitor-valid', 'ignore-missing',
+    'ignore-skip-worktree-entries', 'ignore-submodules', 'info-only', 'no-add',
+    'no-assume-unchanged', 'no-force-remove', 'no-force-untracked-cache', 'no-force-write-index',
+    'no-fsmonitor', 'no-fsmonitor-valid', 'no-ignore-missing', 'no-ignore-skip-worktree-entries',
+    'no-ignore-submodules', 'no-index-version', 'no-info-only', 'no-remove', 'no-replace',
+    'no-show-index-version', 'no-skip-worktree', 'no-split-index', 'no-test-untracked-cache',
+    'no-unmerged', 'no-untracked-cache', 'no-verbose', 'really-refresh', 'refresh', 'remove',
+    'replace', 'show-index-version', 'skip-worktree', 'split-index', 'test-untracked-cache',
+    'unmerged', 'unresolve', 'untracked-cache', 'verbose',
+]);
+
+const APPLY_OPTIONS = optionTable([
+    ['cached', 'cached'], ['no-cached', 'noCached'],
+    ['index', 'index'], ['no-index', 'noIndex'],
+    ['check', 'check'], ['no-check', 'noCheck'],
+    ['include', 'include'], ['exclude', 'exclude'],
+    ['whitespace', 'value'], ['directory', 'value'], ['build-fake-ancestor', 'value'],
+], [
+    '3way', 'add', 'allow-empty', 'allow-overlap', 'apply', 'ignore-space-change', 'ignore-whitespace',
+    'inaccurate-eof', 'intent-to-add', 'no-3way', 'no-add', 'no-allow-empty', 'no-allow-overlap', 'no-apply',
+    'no-build-fake-ancestor', 'no-directory', 'no-ignore-space-change', 'no-ignore-whitespace',
+    'no-inaccurate-eof', 'no-intent-to-add', 'no-numstat', 'no-quiet', 'no-recount', 'no-reject',
+    'no-reverse', 'no-stat', 'no-summary', 'no-unidiff-zero', 'no-unsafe-paths', 'no-verbose',
+    'no-whitespace', 'numstat', 'ours', 'quiet', 'recount', 'reject', 'reverse', 'stat',
+    'summary', 'theirs', 'unidiff-zero', 'union', 'unsafe-paths', 'verbose',
+]);
+
+const CHECKOUT_OPTIONS = optionTable([
+    ['pathspec-from-file', 'fromFile'], ['orphan', 'branchValue'],
+    ['conflict', 'value'], ['unified', 'value'], ['inter-hunk-context', 'value'],
+], [
+    'auto-advance', 'detach', 'force', 'guess', 'ignore-other-worktrees',
+    'ignore-skip-worktree-bits', 'merge', 'no-auto-advance', 'no-conflict', 'no-detach',
+    'no-force', 'no-guess', 'no-ignore-other-worktrees', 'no-ignore-skip-worktree-bits',
+    'no-merge', 'no-orphan', 'no-overlay', 'no-overwrite-ignore', 'no-patch',
+    'no-pathspec-file-nul', 'no-pathspec-from-file', 'no-progress', 'no-quiet',
+    'no-recurse-submodules', 'no-track', 'ours', 'overlay', 'overwrite-ignore', 'patch',
+    'pathspec-file-nul', 'progress', 'quiet', 'recurse-submodules', 'theirs', 'track',
+]);
+
+const RESTORE_OPTIONS = optionTable([
+    ['staged', 'staged'], ['source', 'source'], ['pathspec-from-file', 'fromFile'],
+    ['conflict', 'value'], ['unified', 'value'], ['inter-hunk-context', 'value'],
+], [
+    'ignore-skip-worktree-bits', 'ignore-unmerged', 'merge', 'no-conflict',
+    'no-ignore-skip-worktree-bits', 'no-ignore-unmerged', 'no-merge', 'no-overlay', 'no-patch',
+    'no-pathspec-file-nul', 'no-pathspec-from-file', 'no-progress', 'no-quiet',
+    'no-recurse-submodules', 'no-source', 'no-staged', 'no-worktree', 'ours', 'overlay', 'patch',
+    'pathspec-file-nul', 'progress', 'quiet', 'recurse-submodules', 'theirs', 'worktree',
+]);
+
+const RESET_OPTIONS = optionTable([
+    ['pathspec-from-file', 'fromFile'],
+    ['soft', 'mode'], ['mixed', 'mode'], ['hard', 'mode'], ['merge', 'mode'], ['keep', 'mode'],
+    ['unified', 'value'], ['inter-hunk-context', 'value'],
+], [
+    'auto-advance', 'intent-to-add', 'no-auto-advance', 'no-intent-to-add', 'no-patch',
+    'no-pathspec-file-nul', 'no-pathspec-from-file', 'no-quiet', 'no-recurse-submodules',
+    'no-refresh', 'patch', 'pathspec-file-nul', 'quiet', 'recurse-submodules', 'refresh',
+]);
+
+function rmModifiesPolicy(candidate, repo, posix, stateOf) {
+    const args = argumentsOf(candidate, [], posix);
+    const paths = [];
+    let dryRun = false;
+    let fromFile = false;
+    let literal = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (literal || word === '-' || !word.startsWith('-')) {
+            paths.push(word);
+        } else if (word === '--') {
+            literal = true;
+        } else if (word.startsWith('--')) {
+            const effect = resolveLongOption(RM_OPTIONS, word.slice(2).split('=', 1)[0]);
+            if (effect === 'dryRun') dryRun = true;
+            else if (effect === 'noDryRun') dryRun = false;
+            else if (effect === 'fromFile') {
+                fromFile = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            }
+        } else if (word.slice(1).includes('n')) {
+            dryRun = true;
+        }
+    }
+    if (dryRun) return false;
+    if (!fromFile && (!paths.length || !pathspecsReach(paths, candidate.cwd, repo.root, posix))) return false;
+    return trackedInIndex(repo) || stateOf(repo, candidate.cwd) === 'written';
+}
+
+function mvModifiesPolicy(candidate, repo, posix, stateOf) {
+    const args = argumentsOf(candidate, [], posix);
+    const operands = [];
+    let dryRun = false;
+    let literal = false;
+    for (const word of args) {
+        if (literal || word === '-' || !word.startsWith('-')) {
+            operands.push(word);
+        } else if (word === '--') {
+            literal = true;
+        } else if (word.startsWith('--')) {
+            const effect = resolveLongOption(MV_OPTIONS, word.slice(2).split('=', 1)[0]);
+            if (effect === 'dryRun') dryRun = true;
+            else if (effect === 'noDryRun') dryRun = false;
+        } else if (word.slice(1).includes('n')) {
+            dryRun = true;
+        }
+    }
+    if (dryRun || operands.length < 2) return false;
+    const srcs = operands.slice(0, -1);
+    const dst = operands.at(-1);
+    const dstSpec = parseSpec(dst);
+    const dstReachesFile = reach(posix ? dstSpec.text : dstSpec.text.replaceAll('\\', '/'), dstSpec.top ? repo.root : candidate.cwd, repo.root).file
+        || (/[$`*?[\]{}]/.test(dst) && specReaches(dstSpec, candidate.cwd, repo.root, posix))
+        || (isPolicyDir(dst, posix, { root: repo.root, cwd: candidate.cwd })
+            && srcs.some((src) => namesPolicyFile(src, posix) || /[$`*?[\]{}]/.test(src)));
+    if (dstReachesFile) return true;
+    return pathspecsReach(srcs, candidate.cwd, repo.root, posix)
+        && (trackedInIndex(repo) || stateOf(repo, candidate.cwd) === 'written');
+}
+
+function updateIndexModifiesPolicy(candidate, repo, posix, stateOf) {
+    const args = argumentsOf(candidate, [], posix);
+    const paths = [];
+    let again = false;
+    let literal = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (literal || word === '-' || !word.startsWith('-')) {
+            paths.push(word);
+        } else if (word === '--') {
+            literal = true;
+        } else if (word.startsWith('--')) {
+            const eq = word.indexOf('=');
+            const effect = resolveLongOption(UPDATE_INDEX_OPTIONS, eq < 0 ? word.slice(2) : word.slice(2, eq));
+            if (effect === 'stdin' || effect === 'indexInfo') {
+                return true;
+            }
+            if (effect === 'again') {
+                again = true;
+            } else if (effect === 'cacheinfo') {
+                const spec = eq >= 0 ? word.slice(eq + 1) : (args[++i] ?? '');
+                let target = '';
+                if (spec.includes(',')) {
+                    target = spec.split(',').slice(2).join(',');
+                } else {
+                    i += 1;
+                    target = args[++i] ?? '';
+                }
+                if (!target || /[$`]/.test(target) || reach(target, repo.root, repo.root).file) return true;
+            } else if (effect === 'value' && eq < 0 && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+        } else if (word.slice(1).includes('g')) {
+            again = true;
+        }
+    }
+    if (again) {
+        const state = stateOf(repo, candidate.cwd);
+        if (state === 'tracked' || state === 'written') return true;
+    }
+    return paths.length > 0 && pathspecsReach(paths, candidate.cwd, repo.root, posix);
+}
+
+function applyModifiesPolicy(candidate, repo, posix) {
+    const args = argumentsOf(candidate, [], posix);
+    let cached = false;
+    let index = false;
+    let checkOnly = false;
+    const includes = [];
+    const excludes = [];
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (word === '--') break;
+        if (word === '-p' || word === '-C') {
+            if (typeof args[i + 1] === 'string') i += 1;
+            continue;
+        }
+        if (word.startsWith('--')) {
+            const eq = word.indexOf('=');
+            const val = eq < 0 ? null : word.slice(eq + 1);
+            const effect = resolveLongOption(APPLY_OPTIONS, eq < 0 ? word.slice(2) : word.slice(2, eq));
+            if (effect === 'cached') cached = true;
+            else if (effect === 'noCached') cached = false;
+            else if (effect === 'index') index = true;
+            else if (effect === 'noIndex') index = false;
+            else if (effect === 'check') checkOnly = true;
+            else if (effect === 'noCheck') checkOnly = false;
+            else if (effect === 'include') includes.push(val ?? (args[++i] ?? ''));
+            else if (effect === 'exclude') excludes.push(val ?? (args[++i] ?? ''));
+            else if (effect === 'value' && val === null && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+        }
+    }
+    if ((!cached && !index) || checkOnly) return false;
+    // git apply --exclude matches root-relative patch paths with wildmatch and does not
+    // normalize '.', './', or '..'. Only an exact literal match on '.aimhooman.json'
+    // reliably excludes the policy file.
+    if (excludes.some((pat) => (posix ? pat : pat.replaceAll('\\', '/')) === POLICY_FILE)) return false;
+    const applyIncludeSpec = (pat) => ({
+        text: pat,
+        top: true,
+        literal: false,
+        icase: false,
+        exclude: false,
+    });
+    if (includes.length > 0 && !includes.some((pat) => specReaches(applyIncludeSpec(pat), repo.root, repo.root, posix))) return false;
+    return true;
+}
+
+function checkoutModifiesPolicy(candidate, repo, posix) {
+    const args = argumentsOf(candidate, [], posix);
+    const before = [];
+    const after = [];
+    let sawDashDash = false;
+    let fromFile = false;
+    let branchMode = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (sawDashDash) {
+            after.push(word);
+            continue;
+        }
+        if (word === '--') {
+            sawDashDash = true;
+            continue;
+        }
+        if (word.startsWith('--')) {
+            const effect = resolveLongOption(CHECKOUT_OPTIONS, word.slice(2).split('=', 1)[0]);
+            if (effect === 'fromFile') {
+                fromFile = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            } else if (effect === 'branchValue') {
+                branchMode = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            } else if (effect === 'value' && !word.includes('=') && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+            continue;
+        }
+        if (word.startsWith('-')) {
+            if (word === '-b' || word === '-B') {
+                branchMode = true;
+                if (typeof args[i + 1] === 'string') i += 1;
+            } else if (word === '-U' && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+            continue;
+        }
+        before.push(word);
+    }
+    if (sawDashDash) {
+        if (before.length === 0) return false;
+        return fromFile || pathspecsReach(after, candidate.cwd, repo.root, posix);
+    }
+    if (branchMode) return false;
+    if (fromFile && before.length > 0) return true;
+    return before.length >= 2 && pathspecsReach(before.slice(1), candidate.cwd, repo.root, posix);
+}
+
+function restoreModifiesPolicy(candidate, repo, posix) {
+    const args = argumentsOf(candidate, [], posix);
+    const paths = [];
+    let staged = false;
+    let hasSource = false;
+    let fromFile = false;
+    let literal = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (literal || word === '-' || !word.startsWith('-')) {
+            paths.push(word);
+        } else if (word === '--') {
+            literal = true;
+        } else if (word.startsWith('--')) {
+            const effect = resolveLongOption(RESTORE_OPTIONS, word.slice(2).split('=', 1)[0]);
+            if (effect === 'staged') staged = true;
+            else if (effect === 'source') {
+                hasSource = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            } else if (effect === 'fromFile') {
+                fromFile = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            } else if (effect === 'value' && !word.includes('=') && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+        } else {
+            const chars = word.slice(1);
+            for (let j = 0; j < chars.length; j += 1) {
+                const ch = chars[j];
+                if (ch === 'S') staged = true;
+                else if (ch === 's') {
+                    hasSource = true;
+                    if (j === chars.length - 1 && typeof args[i + 1] === 'string') i += 1;
+                    break;
+                } else if (ch === 'U') {
+                    if (j === chars.length - 1 && typeof args[i + 1] === 'string') i += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (!staged || !hasSource) return false;
+    return fromFile || (paths.length > 0 && pathspecsReach(paths, candidate.cwd, repo.root, posix));
+}
+
+function resetModifiesPolicy(candidate, repo, posix) {
+    const args = argumentsOf(candidate, [], posix);
+    const before = [];
+    const after = [];
+    let sawDashDash = false;
+    let fromFile = false;
+    let hasMode = false;
+    for (let i = 0; i < args.length; i += 1) {
+        const word = args[i];
+        if (sawDashDash) {
+            after.push(word);
+            continue;
+        }
+        if (word === '--') {
+            sawDashDash = true;
+            continue;
+        }
+        if (word.startsWith('--')) {
+            const effect = resolveLongOption(RESET_OPTIONS, word.slice(2).split('=', 1)[0]);
+            if (effect === 'fromFile') {
+                fromFile = true;
+                if (!word.includes('=') && typeof args[i + 1] === 'string') i += 1;
+            } else if (effect === 'mode') {
+                hasMode = true;
+            } else if (effect === 'value' && !word.includes('=') && typeof args[i + 1] === 'string') {
+                i += 1;
+            }
+            continue;
+        }
+        if (word.startsWith('-')) {
+            if (word === '-U' && typeof args[i + 1] === 'string') i += 1;
+            continue;
+        }
+        before.push(word);
+    }
+    if (sawDashDash) {
+        if (before.length === 0) return false;
+        return fromFile || after.length === 0 || pathspecsReach(after, candidate.cwd, repo.root, posix);
+    }
+    if (hasMode) return false;
+    if (fromFile && before.length > 0) return true;
+    return before.length >= 2 && pathspecsReach(before.slice(1), candidate.cwd, repo.root, posix);
+}
+
+const INDEX_VERBS = new Set(['add', 'rm', 'mv', 'update-index', 'apply', 'checkout', 'restore', 'reset']);
 
 // The reason an agent may not run this line, or null. posix is false for the PowerShell and cmd
 // tools, where a backslash separates directories; scripts are the texts the line runs, parsed.
@@ -777,13 +1322,13 @@ export function policyChangeReason(parsed, command, { posix = true, scripts = []
     const initialCwd = startCwd || parsed.commands[0]?.cwd || '';
     const ran = [parsed, ...scripts.map((script) => script.parsed)]
         .flatMap((run) => [...run.commands, ...(run.nestedMutations ?? []), ...(run.started ?? [])]);
-    const adds = ran.filter((candidate) => candidate.verb === 'add');
+    const indexOps = ran.filter((candidate) => INDEX_VERBS.has(candidate.verb));
     const commits = ran.filter((candidate) => candidate.verb === 'commit');
     // Code that was not read may commit, and so may a Git command nothing names yet. The opaque
     // flag of a PowerShell or cmd line is set for every line of the tool.
     const mayCommit = (Boolean(parsed.commit) && !commits.length)
         || (posix && Boolean(parsed.opaqueCommitHiding) && !parsed.shapeOnly && /\bgit\b/i.test(text));
-    if (!adds.length && !commits.length && !mayCommit) return null;
+    if (!indexOps.length && !commits.length && !mayCommit) return null;
 
     resolved.clear();
     // One look at each directory and each repository: a line can hold hundreds of adds.
@@ -828,15 +1373,32 @@ export function policyChangeReason(parsed, command, { posix = true, scripts = []
     };
 
     const takesStaged = new Set(mayCommit ? [here] : []);
-    for (const candidate of [...adds, ...commits]) {
+    for (const candidate of [...indexOps, ...commits]) {
         const repo = repoAt(candidate.cwd);
         if (!repo) continue;
         const dialect = candidate.posix ?? posix;
-        const { index, need } = candidate.verb === 'add'
-            ? { index: false, need: addNeed(candidate, repo.root, dialect) }
-            : commitTakes(candidate, repo.root, dialect);
-        if (index) takesStaged.add(repo);
-        if (need && takes(stateOf(repo, candidate.cwd), need)) return POLICY_CHANGE_REASON;
+        if (candidate.verb === 'add') {
+            const need = addNeed(candidate, repo.root, dialect);
+            if (need && takes(stateOf(repo, candidate.cwd), need)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'commit') {
+            const { index, need } = commitTakes(candidate, repo.root, dialect);
+            if (index) takesStaged.add(repo);
+            if (need && takes(stateOf(repo, candidate.cwd), need)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'rm') {
+            if (rmModifiesPolicy(candidate, repo, dialect, stateOf)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'mv') {
+            if (mvModifiesPolicy(candidate, repo, dialect, stateOf)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'update-index') {
+            if (updateIndexModifiesPolicy(candidate, repo, dialect, stateOf)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'apply') {
+            if (applyModifiesPolicy(candidate, repo, dialect)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'checkout') {
+            if (checkoutModifiesPolicy(candidate, repo, dialect)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'restore') {
+            if (restoreModifiesPolicy(candidate, repo, dialect)) return POLICY_CHANGE_REASON;
+        } else if (candidate.verb === 'reset') {
+            if (resetModifiesPolicy(candidate, repo, dialect)) return POLICY_CHANGE_REASON;
+        }
     }
     for (const repo of takesStaged) {
         if (repo && stagedPolicy(repo) && !reviewedMigration(repo)) return POLICY_CHANGE_REASON;

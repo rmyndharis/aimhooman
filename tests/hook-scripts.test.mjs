@@ -1440,3 +1440,71 @@ test('an alias run inside a substitution is read as it is outside one', async ()
         }
     }
 });
+
+test('script recursion handles cycles, allows depth 4, and fails closed on strict when unread or deeper', async () => {
+    for (const profile of ['clean', 'compliance', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-script-limits-${profile}-`);
+        try {
+            const decide = (command) => invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command } });
+
+            // Script cycles skip revisited targets without tripping the depth limit.
+            writeFileSync(join(dir, 'cycle-a.sh'), '#!/bin/sh\nsh cycle-b.sh\n', { mode: 0o755 });
+            writeFileSync(join(dir, 'cycle-b.sh'), '#!/bin/sh\nsh cycle-a.sh\n', { mode: 0o755 });
+            assert.equal(await decide('sh cycle-a.sh'), null, `${profile}: shell script cycle`);
+
+            writeFileSync(join(dir, 'package.json'), JSON.stringify({
+                scripts: {
+                    build: 'echo build',
+                    cycleA: 'npm run cycleB',
+                    cycleB: 'npm run cycleA',
+                },
+            }));
+            assert.equal(await decide('npm run cycleA'), null, `${profile}: package script cycle`);
+            assert.equal(await decide('npm run build'), null, `${profile}: ordinary npm run build`);
+
+            // Depth 0 -> 1 -> 2 -> 3 -> 4 (5 scripts total, no deeper call at depth 4) is allowed.
+            for (let i = 0; i < 4; i += 1) {
+                writeFileSync(join(dir, `d${i}.sh`), `#!/bin/sh\nsh d${i + 1}.sh\n`, { mode: 0o755 });
+            }
+            writeFileSync(join(dir, 'd4.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+            assert.equal(await decide('sh d0.sh'), null, `${profile}: depth 4 allowed`);
+
+            // Depth 5 (an unvisited script inside d4.sh) fails closed on strict only.
+            writeFileSync(join(dir, 'd4.sh'), '#!/bin/sh\nsh d5.sh\n', { mode: 0o755 });
+            writeFileSync(join(dir, 'd5.sh'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+            const deepOut = await decide('sh d0.sh');
+            if (profile === 'strict') {
+                assert.equal(deepOut?.permissionDecision, 'deny', 'strict denies depth > 4');
+                assert.match(deepOut.permissionDecisionReason, /recursion limit/);
+            } else {
+                assert.equal(deepOut, null, `${profile}: allows depth > 4`);
+            }
+
+            // Over SCRIPT_BYTES (256 KiB), over SCRIPT_BUDGET (4 MiB), and non-regular script paths.
+            writeFileSync(join(dir, 'oversized.sh'), `#!/bin/sh\n# ${'a'.repeat(256 * 1024 + 16)}\necho ok\n`, { mode: 0o755 });
+            mkdirSync(join(dir, 'nonregular.sh'));
+            const chunk = `#!/bin/sh\n# ${'b'.repeat(250 * 1024)}\n`;
+            const callers = [];
+            for (let i = 0; i < 17; i += 1) {
+                writeFileSync(join(dir, `part-${i}.sh`), chunk, { mode: 0o755 });
+                callers.push(`sh part-${i}.sh`);
+            }
+            writeFileSync(join(dir, 'budget.sh'), `#!/bin/sh\n${callers.join('\n')}\n`, { mode: 0o755 });
+            writeFileSync(join(dir, 'package.json'), JSON.stringify({
+                scripts: { build: 'sh oversized.sh' },
+            }));
+
+            for (const command of ['sh oversized.sh', 'sh nonregular.sh', 'sh budget.sh', 'npm run build']) {
+                const out = await decide(command);
+                if (profile === 'strict') {
+                    assert.equal(out?.permissionDecision, 'deny', `strict denies ${command}`);
+                    assert.match(out.permissionDecisionReason, /unreadable or oversized script/);
+                } else {
+                    assert.equal(out, null, `${profile}: allows ${command}`);
+                }
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
