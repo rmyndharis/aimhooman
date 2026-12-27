@@ -10,6 +10,7 @@ import {
     openSync,
     readFileSync,
     readdirSync,
+    readlinkSync,
     renameSync,
     rmSync,
     rmdirSync,
@@ -17,6 +18,7 @@ import {
     unlinkSync,
     writeFileSync,
 } from 'node:fs';
+import { hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { childLimit } from './git-environment.mjs';
 
@@ -183,15 +185,50 @@ function processIdentity(pid) {
     return null;
 }
 
+function currentHost() {
+    try {
+        return hostname() || null;
+    } catch {
+        return null;
+    }
+}
+
+function currentPidNamespace() {
+    if (process.platform !== 'linux') return null;
+    try {
+        return readlinkSync('/proc/self/ns/pid') || null;
+    } catch {
+        return null;
+    }
+}
+
+function pidAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return error?.code !== 'ESRCH';
+    }
+}
+
+function sameExecutionNamespace(candidate) {
+    const host = currentHost();
+    if (!host || typeof candidate.host !== 'string' || candidate.host !== host) return false;
+    if (process.platform === 'linux') {
+        const pidNamespace = currentPidNamespace();
+        if (!pidNamespace || typeof candidate.pidNamespace !== 'string' || candidate.pidNamespace !== pidNamespace) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function lockOwnerIsActive(owner) {
     if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.token !== 'string') {
         return false;
     }
-    try {
-        process.kill(owner.pid, 0);
-    } catch (error) {
-        return error?.code !== 'ESRCH';
-    }
+    if (!pidAlive(owner.pid)) return false;
     // identity is what this release records, and processIdentity alone what 0.7.3 did.
     const recorded = owner.identity ?? owner.processIdentity;
     if (typeof recorded === 'string') {
@@ -213,7 +250,7 @@ function readCandidate(path, token) {
     try {
         candidate = JSON.parse(readFileSync(path, 'utf8'));
     } catch (error) {
-        if (error?.code === 'ENOENT') return null;
+        if (candidateGone(error)) return null;
         throw new Error(`malformed state lock candidate "${path}"`, { cause: error });
     }
     const valid = candidate
@@ -223,6 +260,8 @@ function readCandidate(path, token) {
         && candidate.pid > 0
         && (candidate.processIdentity === null || typeof candidate.processIdentity === 'string')
         && (candidate.identity === undefined || candidate.identity === null || typeof candidate.identity === 'string')
+        && (candidate.host === undefined || candidate.host === null || typeof candidate.host === 'string')
+        && (candidate.pidNamespace === undefined || candidate.pidNamespace === null || typeof candidate.pidNamespace === 'string')
         && typeof candidate.choosing === 'boolean'
         && (candidate.choosing
             ? candidate.ticket === null
@@ -247,7 +286,11 @@ function removeDeadCandidate(candidate, staleMs) {
         if (candidateGone(error)) return true;
         throw error;
     }
-    if (age < staleMs || lockOwnerIsActive(candidate)) return false;
+    // Same-host (and same PID-namespace on Linux) ESRCH proves the candidate's
+    // owner exited even before staleMs expires. Legacy or cross-host/namespace
+    // candidates keep the full staleMs wait.
+    const fastReclaim = sameExecutionNamespace(candidate) && !pidAlive(candidate.pid);
+    if (!fastReclaim && (age < staleMs || lockOwnerIsActive(candidate))) return false;
     // Candidate names are random UUIDs and are never reused. Once its exact
     // process identity is dead, no conforming writer can replace this path, so
     // deleting it has none of the check-then-unlink race of a shared lockfile.
@@ -301,6 +344,8 @@ export function withLock(lockPath, fn, options = {}) {
     transient.set(candidatePath, queueDir);
     mkdirSync(queueDir, { recursive: true });
     const identity = processIdentity(process.pid);
+    const host = currentHost();
+    const pidNamespace = currentPidNamespace();
     const candidate = {
         version: 1,
         pid: process.pid,
@@ -310,6 +355,8 @@ export function withLock(lockPath, fn, options = {}) {
         // with nothing to compare it keeps the holder while the PID lives.
         processIdentity: identity?.startsWith('linux:') ? identity : null,
         identity,
+        ...(host ? { host } : {}),
+        ...(pidNamespace ? { pidNamespace } : {}),
         choosing: true,
         ticket: null,
     };
@@ -386,7 +433,7 @@ export function withLock(lockPath, fn, options = {}) {
         if (published) {
             try { (options.unlinkCandidate || unlinkSync)(candidatePath); }
             catch (error) {
-                if (error?.code !== 'ENOENT') {
+                if (!candidateGone(error)) {
                     if (primaryError) {
                         throw new AggregateError(
                             [primaryError, error],

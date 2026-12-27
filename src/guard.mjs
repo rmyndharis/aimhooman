@@ -5,10 +5,12 @@
 // exercised without spawning it.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { atomicWrite } from './atomic-write.mjs';
 import { gitEnvironment, childLimit } from './git-environment.mjs';
 import {
+    GitRevisionError,
     introducedCommits,
     stagedPaths,
     stagedRenameSources,
@@ -97,6 +99,56 @@ const PRECOMMIT_CLEAN_VERSION = 1;
 function precommitCleanPath(repo) {
     return join(repo.stateDir, 'precommit-clean.json');
 }
+function precommitHeadState(repo) {
+    try {
+        return resolveCommit(repo, 'HEAD');
+    } catch (error) {
+        if (error instanceof GitRevisionError && unbornHead(repo)) return 'unborn';
+        throw error;
+    }
+}
+function precommitCleanDigest(repo) {
+    try {
+        const head = precommitHeadState(repo);
+        const hash = createHash('sha256');
+        const feed = (tag, bytes) => {
+            hash.update(`${tag}:${bytes.length}:`);
+            hash.update(bytes);
+            hash.update('\0');
+        };
+        feed('head', Buffer.from(head, 'utf8'));
+
+        const mergeHeadPath = join(repo.gitDir, 'MERGE_HEAD');
+        try {
+            feed('merge-head', readFileSync(mergeHeadPath));
+        } catch (error) {
+            if (error?.code !== 'ENOENT') return null;
+            feed('merge-head-absent', Buffer.alloc(0));
+        }
+
+        const overridesPath = join(repo.stateDir, 'overrides.json');
+        try {
+            feed('overrides', readFileSync(overridesPath));
+        } catch (error) {
+            if (error?.code !== 'ENOENT') return null;
+            feed('overrides-absent', Buffer.alloc(0));
+        }
+
+        const rulesDir = join(repo.stateDir, 'rules');
+        let ruleFiles = [];
+        try {
+            ruleFiles = readdirSync(rulesDir).filter((name) => name.endsWith('.json')).sort();
+        } catch (error) {
+            if (error?.code !== 'ENOENT') return null;
+        }
+        for (const name of ruleFiles) {
+            feed(`rule:${name}`, readFileSync(join(rulesDir, name)));
+        }
+        return hash.digest('hex');
+    } catch {
+        return null;
+    }
+}
 export function recordPrecommitClean(repo, profile) {
     let treeSha;
     try {
@@ -104,12 +156,15 @@ export function recordPrecommitClean(repo, profile) {
     } catch {
         return; // cannot compute the sha → do not record; commit-msg will scan
     }
+    const digest = precommitCleanDigest(repo);
+    if (!digest) return;
     try {
         mkdirSync(repo.stateDir, { recursive: true });
         writeFileSync(precommitCleanPath(repo), JSON.stringify({
             version: PRECOMMIT_CLEAN_VERSION,
             tree: treeSha,
             profile,
+            digest,
             complete: true,
         }));
     } catch {
@@ -123,10 +178,15 @@ export function precommitCleanMatches(repo, treeSha, profile) {
     } catch {
         return false; // missing/corrupt → fall back to full scan
     }
-    return marker?.version === PRECOMMIT_CLEAN_VERSION
-        && marker.complete === true
-        && marker.tree === treeSha
-        && marker.profile === profile;
+    if (marker?.version !== PRECOMMIT_CLEAN_VERSION
+        || marker.complete !== true
+        || marker.tree !== treeSha
+        || marker.profile !== profile
+        || typeof marker.digest !== 'string') {
+        return false;
+    }
+    const digest = precommitCleanDigest(repo);
+    return Boolean(digest) && marker.digest === digest;
 }
 
 // The tree whose reviews a hook has printed. The final guard prints a review
@@ -147,9 +207,10 @@ export function recordReviewsShown(repo, tree = null) {
 }
 function reviewsShown(repo, tree) {
     try {
-        const shown = JSON.parse(readFileSync(reviewsShownPath(repo), 'utf8'))?.tree === tree;
+        const parsed = JSON.parse(readFileSync(reviewsShownPath(repo), 'utf8'));
+        if (typeof tree !== 'string' || parsed?.tree !== tree) return false;
         rmSync(reviewsShownPath(repo), { force: true });
-        return shown;
+        return true;
     } catch {
         return false;
     }
@@ -158,18 +219,41 @@ function reviewsShown(repo, tree) {
 // The commits the final guard refused. Nothing else tells one apart once it has
 // a ref or the identity has changed. It stays a commit made here, so only its
 // bytes decide: one refused for a gap in the scan can still pass later.
-function refusedCommits(repo) {
+const MAX_REFUSED_COMMITS = 1000;
+function readRefusedCommitsList(repo) {
     try {
-        return new Set(readFileSync(join(repo.stateDir, 'refused-commits'), 'utf8').split('\n').filter(Boolean));
+        return readFileSync(join(repo.stateDir, 'refused-commits'), 'utf8').split(/\r?\n/).filter(Boolean);
     } catch {
-        return new Set();
+        return [];
     }
+}
+function refusedCommits(repo) {
+    return new Set(readRefusedCommitsList(repo));
 }
 function recordRefusedCommit(repo, revision) {
     try {
-        if (refusedCommits(repo).has(revision)) return;
+        const existing = readRefusedCommitsList(repo);
+        if (existing.length > 0
+            && existing[existing.length - 1] === revision
+            && existing.length <= MAX_REFUSED_COMMITS
+            && new Set(existing).size === existing.length) {
+            return;
+        }
+        const unique = [];
+        const seen = new Set();
+        for (let index = existing.length - 1; index >= 0; index -= 1) {
+            const item = existing[index];
+            if (item === revision || seen.has(item)) continue;
+            seen.add(item);
+            unique.push(item);
+        }
+        unique.reverse();
+        unique.push(revision);
+        const capped = unique.length > MAX_REFUSED_COMMITS
+            ? unique.slice(unique.length - MAX_REFUSED_COMMITS)
+            : unique;
         mkdirSync(repo.stateDir, { recursive: true });
-        appendFileSync(join(repo.stateDir, 'refused-commits'), `${revision}\n`);
+        atomicWrite(join(repo.stateDir, 'refused-commits'), `${capped.join('\n')}\n`);
     } catch {
         // best effort; the committer check in authoredHere still applies
     }

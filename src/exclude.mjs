@@ -29,8 +29,19 @@ export function patternsForRules(rules) {
         if (lines(rule.match?.except).some((e) => !scopes.some((scope) => e.startsWith(scope) && e !== scope))) continue;
         for (const pattern of lines(rule.match?.paths)) patterns.add(pattern);
         // An exception becomes a `!` line. Git re-includes nothing below an
-        // excluded directory, so `dir/**` also re-includes `dir/` itself.
+        // excluded directory, so every intermediate directory inside the scope
+        // must also be re-included (`dir/a/`, `dir/a/b/`, `dir/a/b/**`).
         for (const pattern of lines(rule.match?.except)) {
+            const matchingScopes = scopes.filter((scope) => pattern.startsWith(scope) && pattern !== scope);
+            matchingScopes.sort((left, right) => left.length - right.length);
+            const scope = matchingScopes[0];
+            if (scope) {
+                const rest = pattern.slice(scope.length);
+                const dirParts = rest.split('/').slice(0, -1);
+                for (let index = 1; index <= dirParts.length; index += 1) {
+                    reincluded.add(`!${scope}${dirParts.slice(0, index).join('/')}/`);
+                }
+            }
             if (pattern.endsWith('/**')) reincluded.add(`!${pattern.slice(0, -2)}`);
             reincluded.add(`!${pattern}`);
         }
@@ -50,26 +61,35 @@ export function defaultPatterns() {
     return cachedDefaultPatterns;
 }
 
+function renderBlock(patterns, eol = '\n') {
+    return Buffer.from(`${BEGIN}${eol}${patterns.join(eol)}${eol}${END}${eol}`).toString('latin1');
+}
+
+function detectEol(value) {
+    return value.includes('\r\n') ? '\r\n' : '\n';
+}
+
 // applyExclude writes or refreshes the managed block. Idempotent. A refresh
 // rewrites the block where it stands: Git applies the last matching line, so
 // a user's `!` negation below the block stops working if the block moves past it.
 export function applyExclude(file, patterns) {
     validatePatterns(patterns);
-    const block = Buffer.from(`${BEGIN}\n${patterns.join('\n')}\n${END}\n`).toString('latin1');
     // Each command of an agent asks for a refresh, and nearly all find the block as it should be.
     const present = readExclude(file, '');
     const standing = managedRange(present);
-    if (standing && present.startsWith(block, standing.start)) return;
+    if (standing && present.startsWith(renderBlock(patterns, detectEol(present)), standing.start)) return;
     withLock(`${file}.aimhooman.lock`, () => {
         mkdirSync(dirname(file), { recursive: true });
         const existing = readExclude(file, '');
+        const eol = detectEol(existing);
+        const block = renderBlock(patterns, eol);
         const range = managedRange(existing);
         if (range) {
             const rest = existing.slice(range.end + END.length).replace(/^\r?\n/, '');
             writeExclude(file, existing.slice(0, range.start) + block + rest);
             return;
         }
-        const body = existing && !existing.endsWith('\n') ? `${existing}\n` : existing;
+        const body = existing && !existing.endsWith('\n') ? `${existing}${eol}` : existing;
         writeExclude(file, body + block);
     });
 }

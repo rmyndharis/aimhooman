@@ -19,9 +19,9 @@ const OVERRIDE_FIELDS = new Set([
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 const REVIEWED_MODE = /^(?:100644|100755)$/;
 const RFC3339_DATE_TIME = new RegExp(
-    '^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])'
-    + 't(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?'
-    + '(?:z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$',
+    '^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])'
+    + 't([01]\\d|2[0-3]):([0-5]\\d):([0-5]\\d|60)(?:\\.\\d+)?'
+    + '(z|([+-])([01]\\d|2[0-3]):([0-5]\\d))$',
     'i',
 );
 
@@ -353,15 +353,34 @@ function overrideEntries(value, key, file, dropped = { count: 0 }) {
 }
 
 function isRfc3339DateTime(value) {
-    if (!RFC3339_DATE_TIME.test(value) || !Number.isFinite(Date.parse(value))) return false;
-    const date = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
-    if (!date) return false;
-    const year = Number(date[1]);
-    const month = Number(date[2]);
-    const day = Number(date[3]);
+    if (typeof value !== 'string') return false;
+    const match = RFC3339_DATE_TIME.exec(value);
+    if (!match) return false;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
     const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
     const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    return day <= daysInMonth[month - 1];
+    if (day > daysInMonth[month - 1]) return false;
+    if (second === 60) {
+        const tzSign = match[8] === '-' ? -1 : 1;
+        const tzHour = Number(match[9] || 0);
+        const tzMinute = Number(match[10] || 0);
+        const utcMinute = minute - tzMinute * tzSign;
+        const utcHour = hour - tzHour * tzSign - (utcMinute < 0 ? 1 : 0);
+        if (!((utcHour === 23 || utcHour === -1) && (utcMinute === 59 || utcMinute === -1))) {
+            return false;
+        }
+        const normalized = value.replace(
+            /(t\d{2}:\d{2}):60((?:\.\d+)?(?:z|[+-]\d{2}:\d{2}))$/i,
+            '$1:59$2',
+        );
+        return Number.isFinite(Date.parse(normalized));
+    }
+    return Number.isFinite(Date.parse(value));
 }
 
 function validateOverrideBinding(entry, key, index, file) {

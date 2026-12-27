@@ -3,6 +3,7 @@ import assert from 'node:assert';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { normalizeGitPath } from '../src/git-path.mjs';
 import {
     LocalConfigError,
     LocalOverridesError,
@@ -562,4 +563,60 @@ test('a queue directory swept mid-acquisition is recreated, not failed onto the 
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('isRfc3339DateTime allows UTC 23:59:60 leap seconds and rejects non-leap :60 timestamps', () => {
+    const root = mkdtempSync(join(tmpdir(), 'aim-state-leap-'));
+    const state = join(root, 'state');
+    const oid = 'a'.repeat(40);
+    try {
+        mkdirSync(state);
+        const file = join(state, 'overrides.json');
+        const writeAt = (at) => writeFileSync(file, JSON.stringify({
+            schema_version: 1,
+            allow: [{
+                target: 'AGENTS.md',
+                scope: 'reviewed-instruction',
+                head: oid,
+                transition: 'staged',
+                newObjectId: oid,
+                newMode: '100644',
+                at,
+            }],
+            deny: [],
+        }));
+
+        for (const valid of [
+            '2016-12-31T23:59:60Z',
+            '2016-12-31T23:59:60.123Z',
+            '2017-01-01T00:59:60+01:00',
+            '2016-12-31T18:59:60-05:00',
+        ]) {
+            writeAt(valid);
+            assert.equal(loadOverrides(state).allow[0].at, valid, `valid leap second: ${valid}`);
+        }
+
+        for (const invalid of [
+            '2026-01-01T12:34:60Z',
+            '2016-12-31T23:58:60Z',
+            '2016-12-31T23:59:60+01:00',
+        ]) {
+            writeAt(invalid);
+            assert.throws(() => loadOverrides(state), /at must be an RFC3339 date-time/, `invalid :60: ${invalid}`);
+        }
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('normalizeGitPath collapses repeated slashes and dot segments', () => {
+    assert.equal(normalizeGitPath('a//b'), 'a/b');
+    assert.equal(normalizeGitPath('a///b//c'), 'a/b/c');
+    assert.equal(normalizeGitPath('./a/b'), 'a/b');
+    assert.equal(normalizeGitPath('././a/b'), 'a/b');
+    assert.equal(normalizeGitPath('a/./b'), 'a/b');
+    assert.equal(normalizeGitPath('a/././b'), 'a/b');
+    assert.equal(normalizeGitPath('a/b/.'), 'a/b');
+    assert.equal(normalizeGitPath('a/.'), 'a');
+    assert.equal(normalizeOverrideTarget('./src//nested/./file.txt/.'), 'src/nested/file.txt');
 });

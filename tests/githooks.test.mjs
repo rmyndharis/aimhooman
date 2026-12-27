@@ -2709,6 +2709,39 @@ test('a moved Node pin allows the operation when no Node exists to run the remed
             assert.equal(out.status, 0, 'refusing here would trap the repository');
             assert.match(out.stderr, /no Node interpreter found/);
             assert.match(out.stderr, /without protection/);
+
+            // Strict always fails closed even when PATH has no Node interpreter, while clean and
+            // compliance keep the fail-open degradation above.
+            mkdirSync(join(root, '.git', 'aimhooman'), { recursive: true });
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{"schema_version":1,"profile":"compliance"}\n');
+            const compliance = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(compliance.status, 0, compliance.stderr);
+
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{"schema_version":1,"profile":"strict"}\n');
+            const strictLocal = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(strictLocal.status, 20, strictLocal.stderr);
+            assert.match(strictLocal.stderr, /pinned Node interpreter is missing/);
+            assert.match(strictLocal.stderr, /strict/);
+            assert.doesNotMatch(strictLocal.stderr, /allowing this operation/);
+
+            writeFileSync(join(root, '.git', 'aimhooman', 'config.json'), '{"schema_version":1,"profile":"clean"}\n');
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            const strictProject = spawnSync(HOOK_SHELL, [shellArgumentPath(hookPath)], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(strictProject.status, 20, strictProject.stderr);
+            assert.match(strictProject.stderr, /strict/);
         });
     } finally {
         rmSync(base, { recursive: true, force: true });
@@ -4204,6 +4237,110 @@ test('a chained compiled binary hook executes directly instead of being sourced 
             const commit = spawnSync('git', ['commit', '-m', 'plain message'], { cwd: root, encoding: 'utf8' });
             assert.equal(commit.status, 0, commit.stderr);
             assert.match(readFileSync(marker, 'utf8'), /commit-msg$/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test('aimhooman_guard_ok rejects tampered version or fingerprint headers before fast-pathing', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-guard-hdr-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            const missingCli = join(base, 'missing-cli.mjs');
+
+            const badHeaders = [
+                ['wrong version', `#!/bin/sh -p\n# aimhooman-managed hook (reference-transaction)\n# aimhooman-hook-version: 1\n# aimhooman-hook-fingerprint: ${'a'.repeat(64)}\nexit 0\n`],
+                ['truncated fingerprint', `#!/bin/sh -p\n# aimhooman-managed hook (reference-transaction)\n# aimhooman-hook-version: 2\n# aimhooman-hook-fingerprint: ${'a'.repeat(63)}\nexit 0\n`],
+                ['overlong fingerprint', `#!/bin/sh -p\n# aimhooman-managed hook (reference-transaction)\n# aimhooman-hook-version: 2\n# aimhooman-hook-fingerprint: ${'a'.repeat(65)}\nexit 0\n`],
+                ['uppercase hex fingerprint', `#!/bin/sh -p\n# aimhooman-managed hook (reference-transaction)\n# aimhooman-hook-version: 2\n# aimhooman-hook-fingerprint: ${'A'.repeat(64)}\nexit 0\n`],
+            ];
+
+            for (const [label, forged] of badHeaders) {
+                // With missing CLI on empty pre-commit fast-path, an intact guard stays silent;
+                // a rejected header forces run_aimhooman() and emits "guard unavailable".
+                rmSync(join(hooks, 'reference-transaction'), { force: true });
+                installHooks(repo, missingCli);
+                writeFileSync(join(hooks, 'reference-transaction'), forged, { mode: 0o755 });
+                chmodSync(join(hooks, 'reference-transaction'), 0o755);
+
+                const fast = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-commit'))], {
+                    cwd: root,
+                    encoding: 'utf8',
+                    env: { ...process.env, PATH: '' },
+                });
+                assert.equal(fast.status, 0, `${label}: ${fast.stderr}`);
+                assert.match(fast.stderr, /guard unavailable/, `${label}: must skip fast path`);
+
+                // With real CLI, the forced Node invocation verifies full integrity and fails closed (20).
+                rmSync(join(hooks, 'reference-transaction'), { force: true });
+                installHooks(repo, CLI);
+                writeFileSync(join(hooks, 'reference-transaction'), forged, { mode: 0o755 });
+                chmodSync(join(hooks, 'reference-transaction'), 0o755);
+                const full = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-commit'))], {
+                    cwd: root,
+                    encoding: 'utf8',
+                });
+                assert.equal(full.status, 20, `${label}: ${full.stderr}`);
+                assert.match(full.stderr, /reference-transaction.*unavailable/s, label);
+            }
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test('pre-commit skips fast-exit and aimhooman_strict fails closed when MERGE_HEAD holds strict', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-merge-head-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const main = git(root, ['branch', '--show-current']);
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            git(root, ['commit', '-q', '-m', 'clean policy']);
+
+            git(root, ['checkout', '-q', '-b', 'strict-side']);
+            writeFileSync(join(root, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+            git(root, ['add', '.aimhooman.json']);
+            git(root, ['commit', '-q', '-m', 'strict on side']);
+
+            git(root, ['checkout', '-q', main]);
+            writeFileSync(join(root, 'local.txt'), 'local\n');
+            git(root, ['add', 'local.txt']);
+            git(root, ['commit', '-q', '-m', 'local work']);
+
+            // --no-commit -s ours leaves index identical to HEAD while creating MERGE_HEAD.
+            git(root, ['merge', '--no-commit', '-s', 'ours', 'strict-side']);
+
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            installHooks(repo, join(base, 'missing-cli.mjs'));
+
+            // pre-commit must not fast-exit 0 on empty diff when MERGE_HEAD exists, and
+            // aimhooman_strict must see the strict policy in MERGE_HEAD and fail closed (20).
+            const res = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-commit'))], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(res.status, 20, res.stderr);
+            assert.match(res.stderr, /strict/);
+
+            // CRLF MERGE_HEAD (e.g. Windows) must also fail closed rather than skip the commit hash.
+            const mergeHeadFile = join(repo.gitDir, 'MERGE_HEAD');
+            const strictOid = git(root, ['rev-parse', 'strict-side']);
+            writeFileSync(mergeHeadFile, `${strictOid}\r\n`);
+            const crlfRes = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'pre-commit'))], {
+                cwd: root,
+                encoding: 'utf8',
+                env: { ...process.env, PATH: '' },
+            });
+            assert.equal(crlfRes.status, 20, crlfRes.stderr);
+            assert.match(crlfRes.stderr, /strict/);
         });
     } finally {
         rmSync(base, { recursive: true, force: true });
