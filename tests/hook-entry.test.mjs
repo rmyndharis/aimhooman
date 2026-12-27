@@ -115,7 +115,10 @@ test('non-shell hook pre-tool-use fast-path latency stays under 25ms', async () 
         hookSamples.push(measureSpawn([CLI, 'hook', 'pre-tool-use'], payload));
     }
     const delta = median(hookSamples) - median(bareSamples);
-    assert.ok(delta < 25, `subprocess delta over bare node was ${delta.toFixed(2)}ms (>= 25ms)`);
+    // Windows runners add ~10-20ms of extra ESM/stat overhead under V8 coverage on Node 22;
+    // eager loading of shell-parse.mjs + cli.mjs adds 60-120ms+, so 50ms still catches regressions.
+    const deltaLimit = process.platform === 'win32' ? 50 : 25;
+    assert.ok(delta < deltaLimit, `subprocess delta over bare node was ${delta.toFixed(2)}ms (>= ${deltaLimit}ms)`);
 });
 
 test('runHookEntry denies malformed, empty, oversized, errored, and timed-out stdin', async () => {

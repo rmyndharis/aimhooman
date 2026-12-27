@@ -2125,18 +2125,20 @@ test('init rollback leaves pre-existing config.json untouched on hook decline an
 test('init --global rollback reads raw global config without writing included hooksPath into gitconfig', () => {
     const repo = createRepo();
     try {
+        const globalConfig = join(repo.home, '.gitconfig');
+        repo.env = { ...repo.env, USERPROFILE: repo.home, GIT_CONFIG_GLOBAL: globalConfig };
         const included = join(repo.home, 'included.gitconfig');
         const globalAimHooks = join(repo.home, '.aimhooman', 'hooks');
         writeFileSync(included, `[core]\n\thooksPath = ${globalAimHooks.replace(/\\/g, '/')}\n`);
         const rawGitconfig = `[include]\n\tpath = ${included.replace(/\\/g, '/')}\n`;
-        writeFileSync(repo.env.GIT_CONFIG_GLOBAL, rawGitconfig);
+        writeFileSync(globalConfig, rawGitconfig);
 
         // Make ~/.aimhooman/hooks/pre-commit a directory so installGlobalHooks fails before git config runs.
         mkdirSync(join(globalAimHooks, 'pre-commit'), { recursive: true });
         const failed = run(repo, ['init', '--global', '--yes']);
         assert.equal(failed.status, 30, failed.stdout + failed.stderr);
         assert.doesNotMatch(failed.stderr, /rollback incomplete/);
-        assert.equal(readFileSync(repo.env.GIT_CONFIG_GLOBAL, 'utf8'), rawGitconfig);
+        assert.equal(readFileSync(globalConfig, 'utf8'), rawGitconfig);
     } finally {
         cleanup(repo);
     }
