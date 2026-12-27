@@ -88,34 +88,40 @@ function enforcementPolicy(repo) {
 
 // runHook implements `aimhooman hook <event>` for AI coding tool adapters. since is the moment
 // on the performance clock from which the host has been waiting: 0 for the command itself.
-export async function runHook(args, { since = performance.now() } = {}) {
+export async function runHook(args, { since = performance.now(), rawStdin, input } = {}) {
     answer = null;
-    const code = await answerHook(args, since);
+    const code = await answerHook(args, since, { rawStdin, input });
     // One write, and after the check: a check cut off inside its own write would leave the
     // host with no answer or with two.
     if (answer) emit(answer);
     return code;
 }
 
-async function answerHook(args, since) {
+async function answerHook(args, since, preRead = {}) {
     const event = args[0];
     let input = {};
     let inputError = '';
-    try {
-        const raw = await readStdin();
-        if (!raw.trim()) {
-            inputError = 'the hook payload was empty';
-        } else {
-            const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                inputError = 'the hook payload must be a JSON object';
+    if (preRead.input && typeof preRead.input === 'object' && !Array.isArray(preRead.input)) {
+        input = preRead.input;
+    } else {
+        try {
+            const [seconds] = hostTime({});
+            const timeoutMs = Math.max(1, Math.floor(since + seconds * 800 - performance.now()));
+            const raw = preRead.rawStdin !== undefined ? preRead.rawStdin : await readStdin(32 * 1024 * 1024, timeoutMs);
+            if (!raw.trim()) {
+                inputError = 'the hook payload was empty';
             } else {
-                input = parsed;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    inputError = 'the hook payload must be a JSON object';
+                } else {
+                    input = parsed;
+                }
             }
+        } catch (error) {
+            inputError = `the hook payload is not valid JSON (${error.message})`;
+            input = {};
         }
-    } catch (error) {
-        inputError = `the hook payload is not valid JSON (${error.message})`;
-        input = {};
     }
     if (event === 'pre-tool-use' && inputError) {
         return emitDecision(
@@ -1701,16 +1707,62 @@ function emit(obj) {
     process.stdout.write(JSON.stringify(obj));
 }
 
-function readStdin() {
+function readStdin(maxBytes = 32 * 1024 * 1024, timeoutMs = Infinity) {
     return new Promise((resolve, reject) => {
         if (process.stdin.isTTY) {
             resolve('');
             return;
         }
-        let data = '';
-        process.stdin.setEncoding('utf8');
-        process.stdin.on('data', (c) => (data += c));
-        process.stdin.on('end', () => resolve(data));
-        process.stdin.on('error', reject);
+        const chunks = [];
+        let totalBytes = 0;
+        let settled = false;
+        let timer = null;
+        const cleanup = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            process.stdin.removeListener('data', onData);
+            process.stdin.removeListener('end', onEnd);
+            process.stdin.removeListener('close', onClose);
+            process.stdin.removeListener('error', fail);
+        };
+        const fail = (error) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            process.stdin.pause?.();
+            reject(error);
+        };
+        const onData = (chunk) => {
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+            totalBytes += buf.length;
+            if (totalBytes > maxBytes) {
+                fail(new Error(`the hook payload exceeded the ${maxBytes}-byte input limit`));
+                return;
+            }
+            chunks.push(buf);
+        };
+        const onEnd = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(Buffer.concat(chunks).toString('utf8'));
+        };
+        const onClose = () => {
+            if (settled) return;
+            if (process.stdin.readableEnded) {
+                onEnd();
+                return;
+            }
+            fail(new Error('hook input closed before EOF'));
+        };
+        process.stdin.on('data', onData);
+        process.stdin.on('end', onEnd);
+        process.stdin.on('close', onClose);
+        process.stdin.on('error', fail);
+        if (Number.isFinite(timeoutMs)) {
+            timer = setTimeout(() => fail(new Error('timed out reading hook payload')), Math.max(1, Math.floor(timeoutMs)));
+        }
     });
 }

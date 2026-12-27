@@ -1978,3 +1978,199 @@ test('a review that never passed pre-commit is named once, at the final ref guar
 function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+test('plain init keeping local strict over a clean team policy validates local rule packs strictly', () => {
+    const repo = createRepo('strict');
+    try {
+        writePolicy(repo, 'clean');
+        git(repo, ['add', '.aimhooman.json']);
+        git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '-m', 'Add clean project policy']);
+
+        mkdirSync(join(stateDir(repo), 'rules'), { recursive: true });
+        writeFileSync(join(stateDir(repo), 'rules', 'broken.json'), '{not valid json');
+
+        // Plain init keeps the clone's strict floor, so malformed local rules fail closed (20) rather than warning.
+        const reinit = run(repo, ['init']);
+        assert.equal(reinit.status, 20, reinit.stdout + reinit.stderr);
+        assert.match(reinit.stderr, /cannot initialise policy/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('doctor distinguishes reviewed overrides by newMode and still catches exact duplicates', () => {
+    const repo = createRepo('clean');
+    try {
+        const head = git(repo, ['rev-parse', 'HEAD']);
+        const newObjectId = 'a'.repeat(40);
+        const baseEntry = {
+            target: 'AGENTS.md',
+            scope: 'reviewed-instruction',
+            head,
+            transition: 'staged',
+            newObjectId,
+        };
+        writeFileSync(join(stateDir(repo), 'overrides.json'), JSON.stringify({
+            schema_version: 1,
+            allow: [
+                { ...baseEntry, newMode: '100644' },
+                { ...baseEntry, newMode: '100755' },
+            ],
+            deny: [],
+        }));
+
+        const distinct = run(repo, ['doctor']);
+        assert.equal(distinct.status, 0, distinct.stdout + distinct.stderr);
+        assert.match(distinct.stdout, /ok overrides load \(2 allow, 0 deny\)/);
+
+        writeFileSync(join(stateDir(repo), 'overrides.json'), JSON.stringify({
+            schema_version: 1,
+            allow: [
+                { ...baseEntry, newMode: '100644' },
+                { ...baseEntry, newMode: '100644' },
+            ],
+            deny: [],
+        }));
+        const duplicate = run(repo, ['doctor']);
+        assert.equal(duplicate.status, 20, duplicate.stdout + duplicate.stderr);
+        assert.match(duplicate.stdout, /x overrides contain duplicate "AGENTS\.md"/);
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('uninstall --purge-state preserves stateDir, message backups, and temp indexes when restore fails', () => {
+    const repo = createRepo('clean');
+    try {
+        const common = git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+        const hooks = gitPath(repo, 'hooks');
+        const preCommit = join(hooks, 'pre-commit');
+        const bak = join(common, 'COMMIT_EDITMSG.aimhooman-bak');
+        const indexDir = join(common, 'aimhooman-index-leftover');
+
+        writeFileSync(bak, ATTRIBUTION);
+        mkdirSync(indexDir, { recursive: true });
+        writeFileSync(join(indexDir, 'index'), 'x');
+        // Replace the dispatcher with a foreign hook while keeping a chained backup so uninstall refuses to purge.
+        writeFileSync(preCommit, '#!/bin/sh\necho foreign\n', { mode: 0o755 });
+        const chainedDir = join(stateDir(repo), 'chained');
+        mkdirSync(chainedDir, { recursive: true });
+        writeFileSync(join(chainedDir, 'pre-commit'), '#!/bin/sh\necho chained\n', { mode: 0o755 });
+
+        const out = run(repo, ['uninstall', '--purge-state']);
+        assert.equal(out.status, 30, out.stdout + out.stderr);
+        assert.match(out.stderr, /state NOT purged/);
+        assert.ok(existsSync(stateDir(repo)), 'stateDir must remain on failed purge');
+        assert.ok(existsSync(bak), 'message backup must remain when state is not purged');
+        assert.ok(existsSync(indexDir), 'temp index dir must remain when state is not purged');
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('init rollback leaves pre-existing config.json untouched on hook decline and restores .legacy hooks', () => {
+    // Part 1: when hooks installation declines before saveConfig runs, existing config.json bytes stay untouched.
+    const declinedRepo = createRepo();
+    const sharedHooks = mkdtempSync(join(tmpdir(), 'aim-shared-hooks-'));
+    try {
+        const state = stateDir(declinedRepo);
+        mkdirSync(state, { recursive: true });
+        const rawConfig = '{"profile":"clean","gitignore":{"enabled":true,"created":true}}\n';
+        const configPath = join(state, 'config.json');
+        writeFileSync(configPath, rawConfig);
+        git(declinedRepo, ['config', 'core.hooksPath', sharedHooks]);
+
+        const declined = run(declinedRepo, ['init', '--profile', 'strict']);
+        assert.equal(declined.status, 20, declined.stdout + declined.stderr);
+        assert.equal(readFileSync(configPath, 'utf8'), rawConfig);
+    } finally {
+        rmSync(sharedHooks, { recursive: true, force: true });
+        cleanup(declinedRepo);
+    }
+
+    // Part 2: when applyExclude fails after saveConfig runs, config.json (including gitignore) and .legacy hooks restore.
+    const rollbackRepo = createRepo();
+    try {
+        const hooks = gitPath(rollbackRepo, 'hooks');
+        const state = stateDir(rollbackRepo);
+        mkdirSync(hooks, { recursive: true });
+        mkdirSync(join(state, 'chained'), { recursive: true });
+        const hookLegacy = join(hooks, 'pre-commit.legacy');
+        const chainedLegacy = join(state, 'chained', 'pre-commit.legacy');
+        const rawHookLegacy = '#!/bin/sh\necho hook-legacy\n';
+        const rawChainedLegacy = '#!/bin/sh\necho chained-legacy\n';
+        writeFileSync(hookLegacy, rawHookLegacy, { mode: 0o755 });
+        writeFileSync(chainedLegacy, rawChainedLegacy, { mode: 0o755 });
+
+        const rawConfig = '{"profile":"clean","gitignore":{"enabled":true,"created":false}}\n';
+        const configPath = join(state, 'config.json');
+        writeFileSync(configPath, rawConfig);
+
+        // Replace .git/info/exclude with a directory so applyExclude fails after installHooks and saveConfig run.
+        const exclude = gitPath(rollbackRepo, 'info/exclude');
+        rmSync(exclude, { recursive: true, force: true });
+        mkdirSync(exclude, { recursive: true });
+
+        const failed = run(rollbackRepo, ['init', '--profile', 'strict']);
+        assert.equal(failed.status, 30, failed.stdout + failed.stderr);
+        assert.match(failed.stderr, /prior files were restored/);
+        assert.equal(readFileSync(configPath, 'utf8'), rawConfig);
+        assert.equal(readFileSync(hookLegacy, 'utf8'), rawHookLegacy);
+        assert.equal(readFileSync(chainedLegacy, 'utf8'), rawChainedLegacy);
+    } finally {
+        cleanup(rollbackRepo);
+    }
+});
+
+test('init --global rollback reads raw global config without writing included hooksPath into gitconfig', () => {
+    const repo = createRepo();
+    try {
+        const globalConfig = join(repo.home, '.gitconfig');
+        repo.env = { ...repo.env, USERPROFILE: repo.home, GIT_CONFIG_GLOBAL: globalConfig };
+        const included = join(repo.home, 'included.gitconfig');
+        const globalAimHooks = join(repo.home, '.aimhooman', 'hooks');
+        writeFileSync(included, `[core]\n\thooksPath = ${globalAimHooks.replace(/\\/g, '/')}\n`);
+        const rawGitconfig = `[include]\n\tpath = ${included.replace(/\\/g, '/')}\n`;
+        writeFileSync(globalConfig, rawGitconfig);
+
+        // Make ~/.aimhooman/hooks/pre-commit a directory so installGlobalHooks fails before git config runs.
+        mkdirSync(join(globalAimHooks, 'pre-commit'), { recursive: true });
+        const failed = run(repo, ['init', '--global', '--yes']);
+        assert.equal(failed.status, 30, failed.stdout + failed.stderr);
+        assert.doesNotMatch(failed.stderr, /rollback incomplete/);
+        assert.equal(readFileSync(globalConfig, 'utf8'), rawGitconfig);
+    } finally {
+        cleanup(repo);
+    }
+});
+
+test('fix --apply restores a pre-existing backup and removes a newly created backup when target write fails', () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+    const repo = createRepo('strict');
+    const roDir = join(repo.root, 'ro-target');
+    const linkDir = join(repo.root, 'writable-link');
+    try {
+        mkdirSync(roDir, { recursive: true });
+        mkdirSync(linkDir, { recursive: true });
+        const target = join(roDir, 'MSG');
+        const link = join(linkDir, 'MSG');
+        const msg = 'feat: ship\n\nCo-authored-by: Claude <noreply@anthropic.com>\n';
+        writeFileSync(target, msg);
+        symlinkSync(target, link);
+        chmodSync(roDir, 0o555);
+
+        // Case 1: no prior backup -> failed target write removes the newly created backup.
+        const first = run(repo, ['fix', '--message', link, '--apply']);
+        assert.equal(first.status, 30, first.stdout + first.stderr);
+        assert.equal(existsSync(`${link}.aimhooman-bak`), false);
+
+        // Case 2: pre-existing backup -> failed target write restores the original backup bytes.
+        writeFileSync(`${link}.aimhooman-bak`, 'prior backup content\n');
+        const second = run(repo, ['fix', '--message', link, '--apply']);
+        assert.equal(second.status, 30, second.stdout + second.stderr);
+        assert.equal(readFileSync(`${link}.aimhooman-bak`, 'utf8'), 'prior backup content\n');
+    } finally {
+        try { chmodSync(roDir, 0o755); } catch { /* ignore */ }
+        cleanup(repo);
+    }
+});

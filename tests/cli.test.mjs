@@ -2599,3 +2599,163 @@ test('precommit ignored-artifact notice creates stateDir when missing and dedupl
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('fix removes the backup file when writing the repaired message fails', {
+    skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, () => {
+    const dir = makeRepo('clean');
+    const roDir = mkdtempSync(join(tmpdir(), 'aim-fix-ro-'));
+    const linkDir = mkdtempSync(join(tmpdir(), 'aim-fix-link-'));
+    try {
+        const target = join(roDir, 'COMMIT_EDITMSG');
+        const link = join(linkDir, 'COMMIT_EDITMSG');
+        writeFileSync(target, 'Fix bug\n\nCo-authored-by: Claude <noreply@anthropic.com>\n');
+        symlinkSync(target, link);
+        // Keep linkDir writable so the backup atomicWrite succeeds, while roDir blocks replacing realpath(link).
+        chmodSync(roDir, 0o555);
+
+        const out = result('fix', ['--message', link], dir);
+        assert.equal(out.status, 30, out.stderr);
+        assert.match(out.stderr, /cannot write fixed message/);
+        assert.equal(existsSync(`${link}.aimhooman-bak`), false);
+    } finally {
+        chmodSync(roDir, 0o755);
+        rmSync(roDir, { recursive: true, force: true });
+        rmSync(linkDir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('fix in strict preview refuses invalid UTF-8 bytes with exit 10 without advising --apply', () => {
+    const dir = makeRepo('strict');
+    try {
+        const msg = join(dir, 'BAD_UTF8_MSG');
+        writeFileSync(msg, Buffer.concat([
+            Buffer.from('Fix\n\nCo-authored-by: Claude <noreply@anthropic.com>\n'),
+            Buffer.from([0xff, 0xfe, 0x80]),
+        ]));
+        const out = result('fix', ['--message', msg], dir);
+        assert.equal(out.status, 10, out.stderr);
+        assert.match(out.stderr, /not valid UTF-8/);
+        assert.doesNotMatch(out.stderr, /rerun with --apply/);
+        assert.equal(existsSync(`${msg}.aimhooman-bak`), false);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('fix passes HEAD as overrideHead when preparing repairs on strict', () => {
+    const dir = makeRepo('strict');
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        writeFileSync(join(dir, '.git', 'aimhooman', 'overrides.json'), JSON.stringify({
+            schema_version: 1,
+            allow: [
+                { target: 'attribution.claude-coauthor', scope: 'rule', reason: 'allow trailer' },
+                { target: 'attribution.ai-noreply', scope: 'rule', reason: 'allow noreply' },
+                {
+                    target: 'AGENTS.md',
+                    scope: 'reviewed-instruction',
+                    head,
+                    transition: 'staged',
+                    newObjectId: 'a'.repeat(40),
+                    newMode: '100644',
+                },
+            ],
+            deny: [],
+        }));
+        const msg = join(dir, 'STRICT_OVERRIDE_MSG');
+        writeFileSync(msg, 'Fix parser\n\nCo-authored-by: Claude <noreply@anthropic.com>\n');
+        const out = result('fix', ['-m', msg], dir);
+        assert.equal(out.status, 0, out.stderr);
+        assert.match(out.stderr, /found no automatically repairable attribution lines/);
+
+        const applied = result('fix', ['-m', msg, '--apply'], dir);
+        assert.equal(applied.status, 0, applied.stderr);
+        assert.match(applied.stdout, /nothing to fix/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('override list prints scope and oldObjectId cleanly and override remove filters by --scope', () => {
+    const dir = makeRepo('clean');
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const oldOid = '1'.repeat(40);
+        const newOid = '2'.repeat(40);
+        const seeded = {
+            schema_version: 1,
+            allow: [
+                { target: 'AGENTS.md', scope: 'path', reason: 'ordinary path' },
+                {
+                    target: 'AGENTS.md',
+                    scope: 'reviewed-instruction',
+                    head,
+                    transition: 'staged',
+                    newObjectId: newOid,
+                    newMode: '100644',
+                    reason: 'reviewed change',
+                },
+                {
+                    target: '.aimhooman.json',
+                    scope: 'policy-migration',
+                    head,
+                    transition: 'staged',
+                    oldObjectId: oldOid,
+                    newObjectId: newOid,
+                    newMode: '100644',
+                    reason: 'approved migration',
+                },
+            ],
+            deny: [],
+        };
+        writeFileSync(join(dir, '.git', 'aimhooman', 'overrides.json'), JSON.stringify(seeded));
+
+        const listed = result('override', ['list'], dir);
+        assert.equal(listed.status, 0, listed.stderr);
+        assert.match(listed.stdout, /AGENTS\.md \(path\)/);
+        assert.match(listed.stdout, new RegExp(`AGENTS\\.md \\(reviewed-instruction\\) @ ${head} \\[staged -> 100644:${newOid}\\]`));
+        assert.match(listed.stdout, new RegExp(`\\.aimhooman\\.json \\(policy-migration\\) @ ${head} \\[staged: ${oldOid} -> 100644:${newOid}\\]`));
+
+        const jsonListed = result('override', ['list', '--json'], dir);
+        assert.equal(jsonListed.status, 0, jsonListed.stderr);
+        const parsed = JSON.parse(jsonListed.stdout);
+        assert.equal(parsed.schema_version, 1);
+        assert.equal(parsed.allow.length, 3);
+
+        // Removing --scope path leaves the reviewed-instruction override on the same target intact.
+        const removedPath = result('override', ['remove', 'AGENTS.md', '--scope', 'path'], dir);
+        assert.equal(removedPath.status, 0, removedPath.stderr);
+        assert.match(removedPath.stdout, /removed override "AGENTS\.md" \(scope: path\)/);
+
+        const missingScope = result('override', ['remove', 'AGENTS.md', '--scope', 'path'], dir);
+        assert.equal(missingScope.status, 20);
+        assert.match(missingScope.stderr, /no override for "AGENTS\.md" with scope "path"/);
+
+        const remaining = JSON.parse(result('override', ['list', '--json'], dir).stdout);
+        assert.deepEqual(remaining.allow.map((entry) => entry.scope), ['reviewed-instruction', 'policy-migration']);
+
+        const removedReviewed = result('override', ['remove', 'AGENTS.md', '--scope', 'reviewed-instruction'], dir);
+        assert.equal(removedReviewed.status, 0, removedReviewed.stderr);
+        const afterReviewed = JSON.parse(result('override', ['list', '--json'], dir).stdout);
+        assert.deepEqual(afterReviewed.allow.map((entry) => entry.scope), ['policy-migration']);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('pushcheck and refcheck handle CRLF line endings cleanly', () => {
+    const dir = makeRepo('clean');
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const zero = '0'.repeat(40);
+        const refOut = result('refcheck', ['prepared'], dir, `${zero} ${head} refs/heads/main\r\n`);
+        assert.equal(refOut.status, 0, refOut.stderr);
+
+        const pushOut = result('pushcheck', [], dir, `refs/heads/main ${head} refs/heads/main ${head}\r\n`);
+        assert.equal(pushOut.status, 0, pushOut.stderr);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
