@@ -18,12 +18,13 @@ const CLI = join(ROOT, 'bin/aimhooman.mjs');
 export function protectedPathAuthorizationPlan(base, head, cwd = ROOT) {
     const repo = openRepo(cwd);
     const history = historyRange(repo, `${base}...${head}`);
-    const changes = protectedPathChanges(repo, history);
+    const migrations = policyMigrations(repo, history);
+    const changes = protectedPathChanges(repo, history, migrations);
     return {
         head: history.head,
         paths: [...new Set(changes.map((change) => change.path))].sort(),
         snapshots: changes.map((change) => ({ ...change })),
-        migrations: policyMigrations(repo, history),
+        migrations,
     };
 }
 
@@ -58,7 +59,7 @@ export function authorizeProtectedPathPlan(
     };
 }
 
-function protectedPathChanges(repo, history) {
+function protectedPathChanges(repo, history, migrations = []) {
     const engine = newEngine('strict');
     const changes = new Map();
     for (const commit of history.commits) {
@@ -78,6 +79,10 @@ function protectedPathChanges(repo, history) {
                 }
             }
         }
+    }
+    for (const migration of migrations) {
+        const change = { commit: migration.transition, path: '.aimhooman.json' };
+        changes.set(`${change.commit}\0${change.path}`, change);
     }
     return [...changes.values()].sort((left, right) => (
         left.commit.localeCompare(right.commit) || left.path.localeCompare(right.path)

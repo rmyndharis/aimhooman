@@ -215,6 +215,7 @@ export function parseRawDiff(buffer, source) {
             path = fields[i++];
         }
         const deleted = match[5] === 'D';
+        const modeOnly = match[5] === 'M' && match[3] === match[4];
         entries.push({
             path,
             ...(path === sourcePath ? {} : { sourcePath }),
@@ -222,6 +223,7 @@ export function parseRawDiff(buffer, source) {
             mode: deleted ? null : match[2],
             type: deleted ? 'deleted' : typeForMode(match[2]),
             status: match[5],
+            ...(modeOnly ? { modeOnly: true } : {}),
         });
     }
 
@@ -349,6 +351,13 @@ export function mergeHeads(repo) {
 export function stagedPathsDifferingFrom(repo, commit) {
     assertOid(commit);
     return nulStrings(gitBuf(['diff', '--cached', '--name-only', SHOW_SUBMODULES, '--no-renames', '-z', commit, '--'], repo.root));
+}
+
+// stagedEntriesAgainst snapshots the staged index diff against a specific commit
+// (such as a MERGE_HEAD parent), enriched with blob metadata.
+export function stagedEntriesAgainst(repo, commit) {
+    assertOid(commit);
+    return diffEntries(repo, ['--cached', commit]);
 }
 
 // ignoredByPatterns lists untracked, ignored paths under the given pathspecs.

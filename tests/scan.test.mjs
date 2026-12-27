@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openRepo } from '../src/gitx.mjs';
 import { newEngine, newEngineWithDiagnostics } from '../src/scan.mjs';
+import { resolveStagedPolicy, scanGitTarget } from '../src/scan-target.mjs';
+import { saveOverrides } from '../src/state.mjs';
 import { globToRegExp, loadRules, loadRulesWithDiagnostics, RulePackError } from '../src/rules.mjs';
 
 test('flags a Claude session file, ignores normal source', () => {
@@ -424,4 +428,249 @@ test('local rule pack with a leading UTF-8 BOM loads cleanly', () => {
         const findings = engine.checkPaths(['bom-secret/data.txt']);
         assert.equal(findings[0]?.ruleId, 'local.bom-rule');
     } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+function gitRepo() {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-scan-target-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    writeFileSync(join(dir, 'README.md'), 'root\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: dir });
+    execFileSync('git', ['commit', '-q', '-m', 'root'], { cwd: dir });
+    return dir;
+}
+
+function runGit(cwd, args) {
+    return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+test('resolveStagedPolicy and scanIndex enforce strict MERGE_HEAD policy even when stagedEntries is empty', () => {
+    const dir = gitRepo();
+    try {
+        const main = runGit(dir, ['branch', '--show-current']);
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'clean' }));
+        runGit(dir, ['add', '.aimhooman.json']);
+        runGit(dir, ['commit', '-q', '-m', 'clean policy']);
+        const cleanOid = runGit(dir, ['rev-parse', 'HEAD:.aimhooman.json']);
+
+        runGit(dir, ['checkout', '-q', '-b', 'strict-side']);
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'strict' }));
+        runGit(dir, ['add', '.aimhooman.json']);
+        runGit(dir, ['commit', '-q', '-m', 'strict policy']);
+        const strictOid = runGit(dir, ['rev-parse', 'HEAD:.aimhooman.json']);
+
+        runGit(dir, ['checkout', '-q', main]);
+        runGit(dir, ['merge', '--no-commit', '-s', 'ours', 'strict-side']);
+        const head = runGit(dir, ['rev-parse', 'HEAD']);
+        const repo = openRepo(dir);
+
+        const resolved = resolveStagedPolicy(repo);
+        assert.equal(resolved.floor, 'head-strict-floor');
+        assert.deepEqual(resolved.baselineObjectIds, [strictOid]);
+        assert.equal(resolved.policy.profile, 'strict');
+
+        const staged = scanGitTarget(repo, { kind: 'staged' });
+        assert.equal(staged.profile, 'strict');
+        assert.deepEqual(staged.policy_enforced_object_ids, [strictOid]);
+        const finding = staged.findings.find((item) => item.ruleId === 'generic.project-policy');
+        assert.ok(finding);
+        assert.equal(finding.decision, 'block');
+        assert.deepEqual(finding.policyEnforcedObjectIds, [strictOid]);
+        assert.ok(finding.remediation.some((line) => line.includes(`--staged --old ${strictOid}`)));
+
+        saveOverrides(repo.stateDir, {
+            allow: [{
+                target: '.aimhooman.json',
+                scope: 'policy-migration',
+                head,
+                transition: 'staged',
+                oldObjectId: strictOid,
+                newObjectId: cleanOid,
+                newMode: '100644',
+            }],
+            deny: [],
+        });
+        const cleared = scanGitTarget(repo, { kind: 'staged' });
+        assert.equal(cleared.findings.length, 0);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('withoutMergeInherited drops inherited merge entries on clean while strict scans the whole staged index', () => {
+    const dir = gitRepo();
+    try {
+        const main = runGit(dir, ['branch', '--show-current']);
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'clean' }));
+        runGit(dir, ['add', '.aimhooman.json']);
+        runGit(dir, ['commit', '-q', '-m', 'clean policy']);
+
+        runGit(dir, ['checkout', '-q', '-b', 'side']);
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{}\n');
+        runGit(dir, ['add', '-f', '.claude/settings.local.json']);
+        runGit(dir, ['commit', '-q', '-m', 'side artifact']);
+
+        runGit(dir, ['checkout', '-q', main]);
+        runGit(dir, ['merge', '--no-commit', '--no-ff', 'side']);
+        const repo = openRepo(dir);
+
+        const cleanReport = scanGitTarget(repo, { kind: 'staged' });
+        assert.equal(cleanReport.findings.some((item) => item.path === '.claude/settings.local.json'), false);
+
+        const strictReport = scanGitTarget(repo, { kind: 'staged', explicitProfile: 'strict' });
+        assert.equal(strictReport.findings.some((item) => item.path === '.claude/settings.local.json' && item.decision === 'block'), true);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('scanRange emits protectedPolicyFinding only for direct differing strict parents while preserving strictLineage', () => {
+    const dir = gitRepo();
+    try {
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'strict' }));
+        runGit(dir, ['add', '.aimhooman.json']);
+        runGit(dir, ['commit', '-q', '-m', 'strict root']);
+        const c0 = runGit(dir, ['rev-parse', 'HEAD']);
+        const strictOid = runGit(dir, ['rev-parse', 'HEAD:.aimhooman.json']);
+
+        writeFileSync(join(dir, 'keep.txt'), 'keep strict\n');
+        runGit(dir, ['add', 'keep.txt']);
+        runGit(dir, ['commit', '-q', '-m', 'still strict']);
+        const c1 = runGit(dir, ['rev-parse', 'HEAD']);
+
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'clean' }));
+        runGit(dir, ['add', '.aimhooman.json']);
+        runGit(dir, ['commit', '-q', '-m', 'downgrade to clean']);
+        const c2 = runGit(dir, ['rev-parse', 'HEAD']);
+
+        writeFileSync(join(dir, 'AGENTS.md'), '# added after unacknowledged downgrade\n');
+        runGit(dir, ['add', 'AGENTS.md']);
+        runGit(dir, ['commit', '-q', '-m', 'add instructions']);
+        const c3 = runGit(dir, ['rev-parse', 'HEAD']);
+
+        const repo = openRepo(dir);
+        const report = scanGitTarget(repo, { kind: 'range', range: `${c0}..${c3}` });
+        const policyFindings = report.findings.filter((item) => (
+            item.ruleId === 'generic.project-policy'
+            && item.remediation?.some((line) => line.includes('aimhooman policy-review'))
+        ));
+        assert.equal(policyFindings.length, 1);
+        assert.equal(policyFindings[0].commit, c2);
+        assert.deepEqual(policyFindings[0].policyEnforcedObjectIds, [strictOid]);
+        assert.ok(policyFindings[0].remediation.some((line) => line.includes(`--transition ${c2} --old ${strictOid}`)));
+
+        const instructionFinding = report.findings.find((item) => item.ruleId === 'generic.agent-instructions');
+        assert.ok(instructionFinding);
+        assert.equal(instructionFinding.commit, c3);
+        assert.equal(instructionFinding.scanProfile, 'strict');
+        assert.equal(instructionFinding.decision, 'block');
+        assert.deepEqual(instructionFinding.policyEnforcedObjectIds, [strictOid]);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('withoutMergeInherited keeps conflict resolutions picking theirs when both parents diverged', () => {
+    const dir = gitRepo();
+    try {
+        const main = runGit(dir, ['branch', '--show-current']);
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'clean' }));
+        writeFileSync(join(dir, 'conflict.js'), 'const v = 0;\n');
+        runGit(dir, ['add', '.aimhooman.json', 'conflict.js']);
+        runGit(dir, ['commit', '-q', '-m', 'base']);
+
+        runGit(dir, ['checkout', '-q', '-b', 'side']);
+        writeFileSync(join(dir, 'conflict.js'), '// generated by AI\nconst v = 2;\n');
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{}\n');
+        runGit(dir, ['add', '-f', 'conflict.js', '.claude/settings.local.json']);
+        runGit(dir, ['commit', '-q', '-m', 'side edit']);
+
+        runGit(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'conflict.js'), 'const v = 1;\n');
+        runGit(dir, ['add', 'conflict.js']);
+        runGit(dir, ['commit', '-q', '-m', 'main edit']);
+
+        assert.throws(() => runGit(dir, ['merge', '--no-commit', '--no-ff', 'side']), /Command failed: git merge/);
+        runGit(dir, ['checkout', '--theirs', 'conflict.js']);
+        runGit(dir, ['add', 'conflict.js']);
+
+        const repo = openRepo(dir);
+        const report = scanGitTarget(repo, { kind: 'staged' });
+        assert.equal(
+            report.findings.some((item) => item.path === 'conflict.js' && item.ruleId === 'marker.ai-authored'),
+            true,
+            'diverged conflict resolved to theirs must remain scanned in pre-merge-commit',
+        );
+        assert.equal(
+            report.findings.some((item) => item.path === '.claude/settings.local.json'),
+            false,
+            'unconflicted inherited side file still drops on clean',
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('scanIndex recovers conflict resolutions picking ours when both parents diverged', () => {
+    const dir = gitRepo();
+    try {
+        const main = runGit(dir, ['branch', '--show-current']);
+        writeFileSync(join(dir, '.aimhooman.json'), JSON.stringify({ schema_version: 1, profile: 'clean' }));
+        writeFileSync(join(dir, 'conflict.js'), 'const v = 0;\n');
+        writeFileSync(join(dir, 'AGENTS.md'), '# base instructions\n');
+        runGit(dir, ['add', '.aimhooman.json', 'conflict.js', 'AGENTS.md']);
+        runGit(dir, ['commit', '-q', '-m', 'base']);
+
+        runGit(dir, ['checkout', '-q', '-b', 'side']);
+        writeFileSync(join(dir, 'conflict.js'), 'const v = 2;\n');
+        writeFileSync(join(dir, 'AGENTS.md'), '# side edit\n');
+        runGit(dir, ['add', 'conflict.js', 'AGENTS.md']);
+        runGit(dir, ['commit', '-q', '-m', 'side edit']);
+
+        runGit(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'conflict.js'), '// generated by AI\nconst v = 1;\n');
+        writeFileSync(join(dir, 'main-only.js'), '// generated by AI\nconst onlyMain = 1;\n');
+        runGit(dir, ['rm', '-q', 'AGENTS.md']);
+        runGit(dir, ['add', 'conflict.js', 'main-only.js']);
+        runGit(dir, ['commit', '-q', '-m', 'main edit']);
+
+        assert.throws(() => runGit(dir, ['merge', '--no-commit', '--no-ff', 'side']), /Command failed: git merge/);
+        runGit(dir, ['checkout', '--ours', 'conflict.js']);
+        runGit(dir, ['rm', '-q', '--force', 'AGENTS.md']);
+        runGit(dir, ['add', 'conflict.js']);
+
+        const repo = openRepo(dir);
+        const cleanReport = scanGitTarget(repo, { kind: 'staged' });
+        assert.equal(
+            cleanReport.findings.some((item) => item.path === 'conflict.js' && item.ruleId === 'marker.ai-authored'),
+            true,
+            'diverged conflict resolved to ours must be scanned even when index matches HEAD',
+        );
+        assert.equal(
+            cleanReport.findings.some((item) => item.path === 'main-only.js'),
+            false,
+            'non-diverged HEAD-only file stays with its own commit',
+        );
+
+        const strictReport = scanGitTarget(repo, { kind: 'staged', explicitProfile: 'strict' });
+        assert.equal(
+            strictReport.findings.some((item) => item.path === 'conflict.js' && item.ruleId === 'marker.ai-authored'),
+            true,
+        );
+        assert.equal(
+            strictReport.findings.some((item) => item.path === 'AGENTS.md' && item.ruleId === 'generic.agent-instructions'),
+            true,
+            'diverged deletion resolved to ours must be caught under strict',
+        );
+        assert.equal(
+            strictReport.findings.some((item) => item.path === 'main-only.js'),
+            false,
+            'strict merge scan does not falsely blame unrelated HEAD history',
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

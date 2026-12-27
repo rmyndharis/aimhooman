@@ -44,6 +44,10 @@ export function scanEntries(repo, engine, entries, options = {}) {
             if (entry.type && entry.type !== 'deleted') increment(stats.skipped, `type:${entry.type}`);
             continue;
         }
+        if (entry.modeOnly === true) {
+            increment(stats.skipped, 'mode-only');
+            continue;
+        }
         stats.blob_files += 1;
         if (!entry.oid || !Number.isSafeInteger(entry.size) || entry.size < 0) {
             increment(stats.skipped, 'metadata-unavailable');
@@ -84,8 +88,14 @@ export function scanEntries(repo, engine, entries, options = {}) {
     }
     if (probeable.length) {
         const probeOids = [...new Set(probeable.map((entry) => entry.oid))];
-        const probes = probeObjects(repo, probeOids, probeable, probeBatchBytes);
+        const { probes, failures } = probeObjects(repo, probeOids, probeable, probeBatchBytes);
         for (const entry of probeable) {
+            const failure = failures.get(entry.oid);
+            if (failure) {
+                increment(stats.skipped, failure);
+                appendPath(stats.skippedPaths, failure, entry.path, entry.size);
+                continue;
+            }
             const header = probes.get(entry.oid);
             if (header && decodeUtf16(header) === null && isBinary(header)) {
                 increment(stats.skipped, 'binary');
@@ -215,30 +225,46 @@ function readObjects(repo, objectIds, expectedBytes = 0) {
 // memory in a single cat-file --batch buffer.
 function probeObjects(repo, objectIds, entries, batchLimit = PROBE_CAP) {
     const unique = [...new Set(objectIds.filter(Boolean))];
-    if (!unique.length) return new Map();
+    if (!unique.length) return { probes: new Map(), failures: new Map() };
     const sizeByOid = new Map();
     for (const entry of entries) {
         if (entry.oid && entry.size > 0) sizeByOid.set(entry.oid, Math.max(sizeByOid.get(entry.oid) || 0, entry.size));
     }
     const probes = new Map();
+    const failures = new Map();
     let batch = [];
     let batchBytes = 0;
     const flush = () => {
         if (!batch.length) return;
         const output = catFileBatch(repo, batch, batchBytes);
         let offset = 0;
-        for (const requested of batch) {
+        for (let index = 0; index < batch.length; index++) {
+            const requested = batch[index];
             const newline = output.indexOf(0x0a, offset);
-            if (newline < 0) break;
+            if (newline < 0) {
+                for (let rest = index; rest < batch.length; rest++) failures.set(batch[rest], 'unexpected-object');
+                break;
+            }
             const header = output.subarray(offset, newline).toString('utf8');
             offset = newline + 1;
             const fields = header.split(' ');
-            if (fields[1] === 'missing') continue;
-            if (fields.length !== 3 || !/^\d+$/.test(fields[2])) break;
+            if (fields[1] === 'missing') {
+                failures.set(requested, 'missing-object');
+                continue;
+            }
+            if (fields.length !== 3 || !/^\d+$/.test(fields[2])) {
+                for (let rest = index; rest < batch.length; rest++) failures.set(batch[rest], 'unexpected-object');
+                break;
+            }
             const size = Number(fields[2]);
             const end = offset + size;
-            if (end > output.length || output[end] !== 0x0a) break;
-            if (fields[1] === 'blob') {
+            if (end > output.length || output[end] !== 0x0a) {
+                for (let rest = index; rest < batch.length; rest++) failures.set(batch[rest], 'unexpected-object');
+                break;
+            }
+            if (fields[1] !== 'blob') {
+                failures.set(requested, 'unexpected-object');
+            } else {
                 // Copy the probe slice so the full batch buffer can be reclaimed.
                 probes.set(requested, Buffer.from(output.subarray(offset, offset + Math.min(size, PROBE_BYTES))));
             }
@@ -254,7 +280,7 @@ function probeObjects(repo, objectIds, entries, batchLimit = PROBE_CAP) {
         batchBytes += size;
     }
     flush();
-    return probes;
+    return { probes, failures };
 }
 
 function increment(record, key) {
@@ -277,15 +303,16 @@ function isBinary(buffer) {
 // blob to isBinary. Only the mark is trusted: guessing at unmarked NUL data
 // would decode images into garbage and hand that to the content rules.
 function decodeUtf16(buffer) {
-    if (buffer.length < 4 || buffer.length % 2 !== 0) return null;
+    if (buffer.length < 4) return null;
+    const evenEnd = buffer.length - (buffer.length % 2);
     const [first, second] = buffer;
     // FF FE 00 00 opens UTF-32LE, which shares the UTF-16LE mark's first two bytes.
     if (first === 0xff && second === 0xfe && !(buffer[2] === 0 && buffer[3] === 0)) {
-        return buffer.subarray(2).toString('utf16le');
+        return buffer.subarray(2, evenEnd).toString('utf16le');
     }
     // swap16 mutates in place, so byte-swap a copy and leave the read batch alone.
     if (first === 0xfe && second === 0xff) {
-        return Buffer.from(buffer.subarray(2)).swap16().toString('utf16le');
+        return Buffer.from(buffer.subarray(2, evenEnd)).swap16().toString('utf16le');
     }
     return null;
 }

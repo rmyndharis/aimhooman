@@ -527,8 +527,14 @@ test('a staged instruction deletion needs an exact reviewed tombstone', () => {
 
 test('range syntax rejects missing and extra endpoints', () => {
     assert.deepEqual(parseHistoryRange('main...feature'), { base: 'main', operator: '...', head: 'feature' });
+    assert.deepEqual(parseHistoryRange('v1.0..v2.0'), { base: 'v1.0', operator: '..', head: 'v2.0' });
+    assert.deepEqual(parseHistoryRange('release.1...main'), { base: 'release.1', operator: '...', head: 'main' });
     assert.throws(() => parseHistoryRange('HEAD'), /both endpoints/);
     assert.throws(() => parseHistoryRange('a..b..c'), /both endpoints/);
+    assert.throws(() => parseHistoryRange('a....b'), /both endpoints/);
+    assert.throws(() => parseHistoryRange('a.....b'), /both endpoints/);
+    assert.throws(() => parseHistoryRange('a....'), /both endpoints/);
+    assert.throws(() => parseHistoryRange('....b'), /both endpoints/);
 });
 
 // Git writes one line to the trace for each process it starts, whichever program starts it.
@@ -670,6 +676,203 @@ test('a merge that takes one side whole, or adds nothing, changes nothing', () =
         const ours = git(dir, ['rev-parse', 'HEAD']);
         const oursParents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
         assert.deepEqual(commitChanges(repo, ours, ours, oursParents).entries, []);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('merge conflict overrides attribute chosen side when both parents diverged from merge base, including deletions', () => {
+    const dir = repository();
+    try {
+        writeFileSync(join(dir, 'mod.txt'), 'base\n');
+        writeFileSync(join(dir, 'del.txt'), 'base\n');
+        writeFileSync(join(dir, 'side-only.txt'), 'base\n');
+        git(dir, ['add', 'mod.txt', 'del.txt', 'side-only.txt']);
+        git(dir, ['commit', '-q', '-m', 'seed shared files']);
+
+        const main = git(dir, ['branch', '--show-current']);
+        git(dir, ['checkout', '-q', '-b', 'side']);
+        writeFileSync(join(dir, 'mod.txt'), 'side\n');
+        writeFileSync(join(dir, 'del.txt'), 'side edit\n');
+        writeFileSync(join(dir, 'both-added.txt'), 'side add\n');
+        writeFileSync(join(dir, 'side-only.txt'), 'side change\n');
+        git(dir, ['add', 'mod.txt', 'del.txt', 'both-added.txt', 'side-only.txt']);
+        git(dir, ['commit', '-q', '-m', 'side changes']);
+
+        git(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'mod.txt'), 'main\n');
+        git(dir, ['rm', '-q', 'del.txt']);
+        writeFileSync(join(dir, 'both-added.txt'), 'main add\n');
+        git(dir, ['add', 'mod.txt', 'both-added.txt']);
+        git(dir, ['commit', '-q', '-m', 'main changes']);
+
+        assert.throws(() => git(dir, ['merge', '--no-commit', '--no-ff', 'side']), /Command failed: git merge/);
+        // Resolve every conflict by picking one parent's exact state (ours for mod.txt and del.txt,
+        // theirs for both-added.txt), plus an evil merge edit on README.md.
+        git(dir, ['checkout', '--ours', 'mod.txt']);
+        git(dir, ['rm', '-q', '--force', 'del.txt']);
+        git(dir, ['checkout', '--theirs', 'both-added.txt']);
+        writeFileSync(join(dir, 'README.md'), 'evil merge\n');
+        git(dir, ['add', 'mod.txt', 'both-added.txt', 'README.md']);
+        git(dir, ['commit', '-q', '--no-edit']);
+
+        const repo = openRepo(dir);
+        const merge = git(dir, ['rev-parse', 'HEAD']);
+        const parents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        const { entries } = commitChanges(repo, merge, merge, parents);
+        const byPath = new Map(entries.map((entry) => [entry.path, entry]));
+
+        assert.deepEqual([...byPath.keys()].sort(), ['README.md', 'both-added.txt', 'del.txt', 'mod.txt']);
+        assert.equal(byPath.get('del.txt')?.status, 'D');
+        assert.equal(byPath.get('del.txt')?.type, 'deleted');
+        assert.equal(byPath.get('mod.txt')?.status, 'M');
+        assert.equal(byPath.get('both-added.txt')?.status, 'M');
+        assert.equal(byPath.get('README.md')?.status, 'M');
+        assert.equal(byPath.has('side-only.txt'), false, 'non-conflicting change stays with its parent');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('multi-parent commitChanges falls back safely on unrelated histories and shallow clones', () => {
+    const dir = repository();
+    const shallow = mkdtempSync(join(tmpdir(), 'aim-history-shallow-merge-'));
+    try {
+        const main = git(dir, ['branch', '--show-current']);
+        git(dir, ['checkout', '-q', '--orphan', 'unrelated']);
+        git(dir, ['rm', '-q', '-rf', '.']);
+        writeFileSync(join(dir, 'orphan.txt'), 'orphan\n');
+        git(dir, ['add', 'orphan.txt']);
+        git(dir, ['commit', '-q', '-m', 'orphan root']);
+
+        git(dir, ['checkout', '-q', main]);
+        git(dir, ['merge', '-q', '--allow-unrelated-histories', '--no-edit', 'unrelated']);
+        writeFileSync(join(dir, 'merge-evil.txt'), 'evil\n');
+        git(dir, ['add', 'merge-evil.txt']);
+        git(dir, ['commit', '-q', '--amend', '--no-edit']);
+
+        const repo = openRepo(dir);
+        const merge = git(dir, ['rev-parse', 'HEAD']);
+        const parents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        const unrelatedResult = commitChanges(repo, merge, merge, parents);
+        assert.deepEqual(unrelatedResult.entries.map((entry) => entry.path), ['merge-evil.txt']);
+
+        // Also verify shallow clone fallback when a merge's parents are truncated.
+        git(dir, ['checkout', '-q', '-b', 'side-branch', main]);
+        git(dir, ['reset', '-q', '--hard', 'HEAD~1']);
+        git(dir, ['checkout', '-q', '-b', 'left']);
+        writeFileSync(join(dir, 'left.txt'), 'left\n');
+        git(dir, ['add', 'left.txt']);
+        git(dir, ['commit', '-q', '-m', 'left']);
+        git(dir, ['checkout', '-q', 'side-branch']);
+        writeFileSync(join(dir, 'right.txt'), 'right\n');
+        git(dir, ['add', 'right.txt']);
+        git(dir, ['commit', '-q', '-m', 'right']);
+        git(dir, ['merge', '-q', '--no-ff', '--no-edit', 'left']);
+
+        execFileSync('git', ['clone', '-q', '--no-local', '--depth', '1', dir, shallow], { encoding: 'utf8' });
+        const shallowRepo = openRepo(shallow);
+        const shallowHead = git(shallow, ['rev-parse', 'HEAD']);
+        const shallowMerge = commitChanges(shallowRepo, shallowHead);
+        assert.deepEqual(shallowMerge.parents, []);
+        assert.ok(shallowMerge.entries.some((entry) => entry.path === 'right.txt'));
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(shallow, { recursive: true, force: true });
+    }
+});
+
+test('criss-cross merge keeps reverted paths and leaves clean forward inheritance alone', () => {
+    const dir = repository();
+    try {
+        writeFileSync(join(dir, 'shared.txt'), 'v0\n');
+        git(dir, ['add', 'shared.txt']);
+        git(dir, ['commit', '-q', '-m', 'base']);
+        const base = git(dir, ['rev-parse', 'HEAD']);
+
+        git(dir, ['checkout', '-q', '-b', 'b1', base]);
+        writeFileSync(join(dir, 'shared.txt'), 'v1\n');
+        git(dir, ['add', 'shared.txt']);
+        git(dir, ['commit', '-q', '-m', 'b1 edits shared']);
+        const b1 = git(dir, ['rev-parse', 'HEAD']);
+
+        git(dir, ['checkout', '-q', '-b', 'b2', base]);
+        writeFileSync(join(dir, 'other.txt'), 'g1\n');
+        git(dir, ['add', 'other.txt']);
+        git(dir, ['commit', '-q', '-m', 'b2 edits other']);
+        const b2 = git(dir, ['rev-parse', 'HEAD']);
+
+        // Create criss-cross parents p0 (clean merge -> v1) and p1 (edited merge -> v2).
+        git(dir, ['checkout', '-q', '-b', 'p0', b1]);
+        git(dir, ['merge', '-q', '--no-edit', b2]);
+        const p0 = git(dir, ['rev-parse', 'HEAD']);
+
+        git(dir, ['checkout', '-q', '-b', 'p1', b2]);
+        git(dir, ['merge', '-q', '--no-commit', b1]);
+        writeFileSync(join(dir, 'shared.txt'), 'v2\n');
+        git(dir, ['add', 'shared.txt']);
+        git(dir, ['commit', '-q', '-m', 'p1 changes shared to v2']);
+        const p1 = git(dir, ['rev-parse', 'HEAD']);
+
+        // Sanity: p0 and p1 have two merge bases (b1 and b2).
+        const bases = git(dir, ['merge-base', '--all', p0, p1]).split(/\r?\n/).filter(Boolean);
+        assert.equal(bases.length, 2);
+
+        const repo = openRepo(dir);
+
+        // Clean forward merge picking p1's v2 inherits shared.txt from p1.
+        git(dir, ['checkout', '-q', '-b', 'clean-merge', p0]);
+        git(dir, ['merge', '-q', '--no-edit', p1]);
+        const cleanMerge = git(dir, ['rev-parse', 'HEAD']);
+        assert.deepEqual(commitChanges(repo, cleanMerge, cleanMerge, [p0, p1]).entries, []);
+
+        // Overriding merge picking p0's v1 reverts p1's v2 and must attribute shared.txt.
+        git(dir, ['checkout', '-q', '-b', 'revert-merge', p0]);
+        git(dir, ['merge', '-q', '-s', 'ours', '--no-edit', p1]);
+        const revertMerge = git(dir, ['rev-parse', 'HEAD']);
+        assert.deepEqual(
+            commitChanges(repo, revertMerge, revertMerge, [p0, p1]).entries.map((entry) => entry.path),
+            ['shared.txt'],
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('merge commitChanges clears modeOnly when any parent differs in blob content', () => {
+    const dir = repository();
+    try {
+        writeFileSync(join(dir, 'run.sh'), '#!/bin/sh\necho base\n');
+        git(dir, ['add', 'run.sh']);
+        git(dir, ['commit', '-q', '-m', 'seed script']);
+        const main = git(dir, ['branch', '--show-current']);
+
+        git(dir, ['checkout', '-q', '-b', 'side']);
+        writeFileSync(join(dir, 'run.sh'), '#!/bin/sh\n// generated by AI\necho side\n');
+        git(dir, ['add', 'run.sh']);
+        git(dir, ['commit', '-q', '-m', 'side content change']);
+
+        git(dir, ['checkout', '-q', main]);
+        writeFileSync(join(dir, 'run.sh'), '#!/bin/sh\n// generated by AI\necho main\n');
+        git(dir, ['add', 'run.sh']);
+        git(dir, ['commit', '-q', '-m', 'main content change']);
+
+        assert.throws(() => git(dir, ['merge', '--no-commit', '--no-ff', 'side']), /Command failed: git merge/);
+        // Pick parent 0's blob content AND flip its executable bit: parent 0 sees a
+        // mode-only diff while parent 1 sees a content + mode diff.
+        git(dir, ['checkout', '--ours', 'run.sh']);
+        git(dir, ['update-index', '--chmod=+x', 'run.sh']);
+        git(dir, ['commit', '-q', '--no-edit']);
+
+        const repo = openRepo(dir);
+        const merge = git(dir, ['rev-parse', 'HEAD']);
+        const parents = git(dir, ['rev-list', '--parents', '-n', '1', 'HEAD']).split(' ').slice(1);
+        const forward = commitChanges(repo, merge, merge, parents).entries.find((entry) => entry.path === 'run.sh');
+        const reversed = commitChanges(repo, merge, merge, [...parents].reverse()).entries.find((entry) => entry.path === 'run.sh');
+        assert.ok(forward);
+        assert.ok(reversed);
+        assert.equal(Boolean(forward.modeOnly), false);
+        assert.equal(Boolean(reversed.modeOnly), false);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

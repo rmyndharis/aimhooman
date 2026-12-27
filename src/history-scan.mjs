@@ -42,7 +42,8 @@ function assertRevision(value, label) {
 export function parseHistoryRange(value) {
     assertRevision(value, 'range');
     const match = /^(.+?)(\.\.\.?)(.+)$/.exec(value);
-    if (!match || match[1].includes('..') || match[3].includes('..')) {
+    if (!match || match[1].includes('..') || match[3].includes('..')
+        || match[1].endsWith('.') || match[3].startsWith('.')) {
         throw new ArgumentError('range must contain both endpoints exactly once, for example base..head');
     }
     const [, base, operator, head] = match;
@@ -101,9 +102,11 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
     const grouped = new Map();
     // What each parent's diff holds, as path, object and mode. A merge answers for
     // what it adds beyond the commits it merges, so an entry one parent already has
-    // the same way is left to the commit that made it.
+    // the same way is left to the commit that made it — unless both parents diverged
+    // from their merge base and the merge chose one side over the other.
     const signature = (entry) => [entry.path, entry.oid || '', entry.mode || ''].join('\0');
     const perParent = [];
+    const diffPathsByParent = [];
 
     for (const parent of comparisons) {
         const args = [
@@ -114,13 +117,18 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         else args.push(parent, commit);
         args.push('--');
         const seen = new Set();
+        const diffPaths = new Set();
         perParent.push(seen);
+        diffPathsByParent.push(diffPaths);
         for (const entry of parseCommitDiff(gitBuffer(repo, args))) {
             seen.add(signature(entry));
+            diffPaths.add(entry.path);
+            if (entry.status === 'R' && entry.sourcePath) diffPaths.add(entry.sourcePath);
             const key = [entry.path, entry.sourcePath || '', entry.oid || '', entry.mode || '', entry.status].join('\0');
             const current = grouped.get(key);
             if (current) {
                 if (parent && !current.parents.includes(parent)) current.parents.push(parent);
+                if (current.modeOnly && !entry.modeOnly) delete current.modeOnly;
             } else {
                 grouped.set(key, {
                     ...entry,
@@ -131,8 +139,27 @@ export function commitChanges(repo, revision, resolvedCommit, resolvedParents) {
         }
     }
 
+    const caches = { mergeBaseCache: new Map(), baseDiffCache: new Map() };
+    const shouldKeep = (entry) => {
+        if (perParent.every((seen) => seen.has(signature(entry)))) return true;
+        if (parents.length <= 1) return false;
+        const matchingIndices = [];
+        const differingIndices = [];
+        for (let i = 0; i < parents.length; i += 1) {
+            if (diffPathsByParent[i].has(entry.path)) differingIndices.push(i);
+            else matchingIndices.push(i);
+        }
+        if (!matchingIndices.length) return true;
+        const pathsToCheck = entry.status === 'R' && entry.sourcePath
+            ? [entry.path, entry.sourcePath]
+            : [entry.path];
+        return matchingIndices.every((matchIdx) => differingIndices.some((diffIdx) => (
+            parentsDivergedOnPaths(repo, parents[matchIdx], parents[diffIdx], pathsToCheck, caches)
+        )));
+    };
+
     const entries = [...grouped.values()]
-        .filter((entry) => perParent.every((seen) => seen.has(signature(entry))))
+        .filter(shouldKeep)
         .sort(compareEntries);
     const metadata = objectMetadata(
         repo,
@@ -289,6 +316,66 @@ function isAncestor(repo, ancestor, descendant) {
 
 function isZeroObjectId(value) {
     return /^(?:0{40}|0{64})$/.test(value);
+}
+
+export function parentsDivergedOnPaths(repo, matchParent, diffParent, paths, caches = {}) {
+    const mergeBaseCache = caches.mergeBaseCache ?? new Map();
+    const baseDiffCache = caches.baseDiffCache ?? new Map();
+    const bases = pairwiseMergeBases(repo, matchParent, diffParent, mergeBaseCache);
+    if (!bases) return false;
+    const baseDiffs = [];
+    for (const base of bases) {
+        const changedInMatch = diffChangedPaths(repo, base, matchParent, baseDiffCache);
+        const changedInDiff = diffChangedPaths(repo, base, diffParent, baseDiffCache);
+        if (!changedInMatch || !changedInDiff) return false;
+        baseDiffs.push({ changedInMatch, changedInDiff });
+    }
+    return paths.some((path) => (
+        baseDiffs.every(({ changedInDiff }) => changedInDiff.has(path))
+        && baseDiffs.some(({ changedInMatch }) => changedInMatch.has(path))
+    ));
+}
+
+function pairwiseMergeBases(repo, left, right, cache) {
+    const key = left < right ? `${left}\0${right}` : `${right}\0${left}`;
+    if (cache.has(key)) return cache.get(key);
+    let bases = null;
+    try {
+        const output = gitStringQuiet(repo, ['merge-base', '--all', left, right]);
+        const parsed = output ? output.split(/\r?\n/).filter(Boolean) : [];
+        if (parsed.length && parsed.every((oid) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(oid))) {
+            bases = parsed;
+        }
+    } catch (error) {
+        if (error?.status !== 1 && !isShallowRepository(repo)) throw error;
+    }
+    cache.set(key, bases);
+    return bases;
+}
+
+function diffChangedPaths(repo, base, parent, cache) {
+    if (base === parent) return new Set();
+    const key = `${base}\0${parent}`;
+    if (cache.has(key)) return cache.get(key);
+    let output;
+    try {
+        output = gitBuffer(repo, [
+            'diff-tree', '--no-commit-id', '--raw', '--no-abbrev', '-r', '-z',
+            '--no-renames', '--diff-filter=ACMRTD', SHOW_SUBMODULES, base, parent, '--',
+        ]);
+    } catch (error) {
+        if (isShallowRepository(repo)) {
+            cache.set(key, null);
+            return null;
+        }
+        throw error;
+    }
+    const changed = new Set();
+    for (const entry of parseCommitDiff(output)) {
+        changed.add(entry.path);
+    }
+    cache.set(key, changed);
+    return changed;
 }
 
 // The raw-diff grammar parser is shared with gitx. Entries here additionally

@@ -16,6 +16,7 @@ import {
     localCommitters,
     mergeHeads,
     openRepo,
+    parseRawDiff,
     readCommitPath,
     readStagedPath,
     fetchEvidence,
@@ -1174,4 +1175,23 @@ test('readCommitPath remembers what a commit holds, hands each caller its own co
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('parseRawDiff marks mode-only changes without marking content changes', () => {
+    const oidA = 'a'.repeat(40);
+    const oidB = 'b'.repeat(40);
+    const buf = Buffer.from([
+        `:100644 100755 ${oidA} ${oidA} M\0script.sh`,
+        `:100644 100644 ${oidA} ${oidB} M\0changed.js`,
+        `:000000 100644 ${'0'.repeat(40)} ${oidB} A\0added.js`,
+        '',
+    ].join('\0'));
+    const entries = parseRawDiff(buf, 'diff-tree');
+    assert.equal(entries.length, 3);
+    assert.equal(entries[0].path, 'script.sh');
+    assert.equal(entries[0].modeOnly, true);
+    assert.equal(entries[1].path, 'changed.js');
+    assert.equal(Boolean(entries[1].modeOnly), false);
+    assert.equal(entries[2].path, 'added.js');
+    assert.equal(Boolean(entries[2].modeOnly), false);
 });
