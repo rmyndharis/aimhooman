@@ -2826,6 +2826,39 @@ test('every built-in message rule carries a literal the commit-msg fast path gre
     }
 });
 
+test('commit-msg fast path recognizes expanded attribution anchors instead of skipping Node', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-attr-anchors-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            installHooks(repo, join(base, 'missing-cli.mjs'));
+            const hook = join(hooks, 'commit-msg');
+            const message = join(base, 'message.txt');
+            const lines = [
+                'Made-with: AMP',
+                'Reviewed-by: Devin <devin-ai-integration[bot]@users.noreply.github.com>',
+                'Co-authored-by: Copilot <copilot@github.com>',
+                'Assisted-by: Amp <amp@ampcode.com>',
+            ];
+            for (const line of lines) {
+                assert.match(line, new RegExp(MESSAGE_ANCHOR_ERE, 'i'), `no anchor for: ${line}`);
+                writeFileSync(message, `Subject\n\n${line}\n`);
+                const res = spawnSync(HOOK_SHELL, [shellArgumentPath(hook), shellArgumentPath(message)], {
+                    cwd: root,
+                    encoding: 'utf8',
+                    env: { ...process.env, PATH: '' },
+                });
+                assert.equal(res.status, 0, `${line}: ${res.stderr}`);
+                assert.match(res.stderr, /guard unavailable/, `fast path wrongly skipped: ${line}`);
+            }
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
 // pre-commit with a proven-empty index skips the Node spawn.
 test('pre-commit fast path skips the Node spawn when nothing is staged', () => {
     const base = mkdtempSync(join(tmpdir(), 'aim-hooks-empty-index-'));
