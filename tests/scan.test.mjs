@@ -230,7 +230,11 @@ test('catalog: new AI-tool residue paths are blocked/flagged', () => {
     assert.equal(e.checkPaths(['.copilot/session-42.json'])[0]?.decision, 'block');
     assert.equal(e.checkPaths(['.copilot/config.json'])[0]?.decision, 'block');
     assert.equal(e.checkPaths(['copilot/config.json']).length, 0);
-    assert.equal(e.checkPaths(['.agents/rules/project.md']).length, 0);
+    // `.agents/rules/**` now falls under generic.agent-instructions, while `.agents/skills/**` remains ordinary config.
+    const [agentRule] = e.checkPaths(['.agents/rules/project.md']);
+    assert.equal(agentRule?.decision, 'review');
+    assert.equal(agentRule?.matchedRules[0]?.ruleId, 'generic.agent-instructions');
+    assert.equal(e.checkPaths(['.agents/skills/release/SKILL.md']).length, 0);
 });
 
 test('catalog: blocks what agent tools write and leaves their project config alone', () => {
