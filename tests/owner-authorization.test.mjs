@@ -237,6 +237,48 @@ test('protected path discovery includes deletion-only ranges', () => {
     }
 });
 
+test('policy migration merge commits always receive a .aimhooman.json snapshot in authorization plans', () => {
+    const root = policyRepository();
+    try {
+        git(root, ['branch', '-m', 'main']);
+        writePolicy(root, 'clean');
+        git(root, ['add', '.aimhooman.json']);
+        git(root, ['commit', '-q', '-m', 'clean baseline']);
+        const base = git(root, ['rev-parse', 'HEAD']);
+
+        git(root, ['checkout', '-q', '-b', 'strict-side']);
+        writePolicy(root, 'strict', true);
+        git(root, ['add', '.aimhooman.json']);
+        git(root, ['commit', '-q', '-m', 'side turns strict']);
+        const strictOid = git(root, ['rev-parse', 'HEAD:.aimhooman.json']);
+
+        git(root, ['checkout', '-q', 'main']);
+        writeFileSync(join(root, 'main.txt'), 'main\n');
+        git(root, ['add', 'main.txt']);
+        git(root, ['commit', '-q', '-m', 'main work']);
+        git(root, ['merge', '-q', '-s', 'ours', '--no-edit', 'strict-side']);
+        const mergeHead = git(root, ['rev-parse', 'HEAD']);
+        const cleanOid = git(root, ['rev-parse', 'HEAD:.aimhooman.json']);
+
+        const plan = protectedPathAuthorizationPlan(base, mergeHead, root);
+        assert.ok(plan.paths.includes('.aimhooman.json'));
+        assert.ok(plan.snapshots.some((snapshot) => (
+            snapshot.commit === mergeHead && snapshot.path === '.aimhooman.json'
+        )));
+        assert.deepEqual(plan.migrations, [{
+            head: mergeHead,
+            transition: mergeHead,
+            oldObjectId: strictOid,
+            newObjectId: cleanOid,
+        }]);
+
+        authorize(plan, mergeHead, root);
+        assert.equal(policyFinding(root, base, mergeHead), undefined);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
 function authorize(plan, head, root) {
     return authorizeProtectedPathPlan(
         plan,

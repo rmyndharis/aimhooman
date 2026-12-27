@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { Engine, newEngineWithDiagnostics } from './scan.mjs';
 import { loadConfig, loadOverrides } from './state.mjs';
 import { applyExplicitProfile, applyStrictFloor, localFallback, resolvePolicy } from './policy-resolver.mjs';
@@ -7,12 +5,19 @@ import {
     GitRevisionError,
     mergeHeads,
     stagedEntries,
+    stagedEntriesAgainst,
     stagedPathsDifferingFrom,
     trackedEntries,
     unbornHead,
     unmergedPaths,
 } from './gitx.mjs';
-import { commitChanges, commitMessage, commitSnapshot, historyRange } from './history-scan.mjs';
+import {
+    commitChanges,
+    commitMessage,
+    commitSnapshot,
+    historyRange,
+    parentsDivergedOnPaths,
+} from './history-scan.mjs';
 import { DEFAULT_SCAN_LIMITS, FATAL_SKIP_REASONS, scanEntries } from './scan-session.mjs';
 import { loadRulesWithDiagnostics } from './rules.mjs';
 
@@ -76,16 +81,23 @@ export function scanMessage(repo, text, options = {}) {
 function scanIndex(repo, options) {
     const kind = options.kind || 'staged';
     const {
-        rawPolicy, floor, localFloor, policy, head, acknowledged, baselineObjectId, diagnostics: policyDiagnostics,
+        rawPolicy, floor, localFloor, policy, head, acknowledged,
+        baselineObjectId, baselineObjectIds, diagnostics: policyDiagnostics,
     } = resolveStagedPolicy(repo, options.explicitProfile);
     const loaded = engineForPolicy(repo, policy, options.overrideHead || head);
     const accumulator = createAccumulator(options.limits);
     accumulator.addSkipped(loaded.skipped);
     let entries = kind === 'tracked' ? trackedEntries(repo) : stagedEntries(repo);
+    const stagedHeadPaths = kind === 'staged' ? new Set(entries.map((entry) => entry.path)) : null;
     // A merge stages what the commit it merges holds. That is the other side's
     // history, read commit by commit where the final guard sees it, so the merge
     // answers for what it adds beyond both sides. Strict still reads all of it.
-    if (kind === 'staged' && policy.profile !== 'strict') entries = withoutMergeInherited(repo, entries);
+    if (kind === 'staged' && policy.profile !== 'strict') entries = withoutMergeInherited(repo, entries, head);
+    // A conflict resolved by picking HEAD (--ours, or git merge -s ours) leaves
+    // the path absent from git diff --cached HEAD even though both parents
+    // diverged from their merge base; include those paths so pre-merge-commit
+    // matches commitChanges.
+    if (kind === 'staged') entries = entries.concat(mergeDivergedOursEntries(repo, stagedHeadPaths, head));
     const conflicts = unmergedPaths(repo);
     const diagnostics = [...policyDiagnostics, ...loaded.diagnostics];
 
@@ -106,8 +118,11 @@ function scanIndex(repo, options) {
     }
 
     if (floor && !isVersionedStrict(rawPolicy)) {
+        const oldObjectIds = baselineObjectIds?.length
+            ? baselineObjectIds
+            : (baselineObjectId ? [baselineObjectId] : []);
         accumulator.add([protectedPolicyFinding(rawPolicy, policy, null, {
-            oldObjectIds: baselineObjectId ? [baselineObjectId] : [],
+            oldObjectIds,
             transition: 'staged',
             local: localFloor,
         })]);
@@ -131,19 +146,96 @@ function scanIndex(repo, options) {
 }
 
 // withoutMergeInherited drops the staged entries that a commit being merged holds
-// unchanged. Anything the merge itself changed, a conflict resolved by hand
-// included, differs from every commit it merges and stays. A merge head Git
-// cannot read keeps every entry, so a gap only widens what is scanned.
-function withoutMergeInherited(repo, entries) {
+// unchanged, unless both HEAD and that merge parent diverged from their merge base
+// on the path (a conflict resolved by picking one side). Anything the merge itself
+// changed differs from every commit it merges and stays. A merge head Git cannot
+// read keeps every entry, so a gap only widens what is scanned.
+function withoutMergeInherited(repo, entries, head) {
     const heads = mergeHeads(repo);
     if (!heads.length || !entries.length) return entries;
     let differing;
     try {
-        differing = heads.map((head) => new Set(stagedPathsDifferingFrom(repo, head)));
+        differing = heads.map((mergeHead) => new Set(stagedPathsDifferingFrom(repo, mergeHead)));
     } catch {
         return entries;
     }
-    return entries.filter((entry) => differing.every((paths) => paths.has(entry.path)));
+    const hasHeadCommit = typeof head === 'string' && !/^0+$/.test(head);
+    const caches = { mergeBaseCache: new Map(), baseDiffCache: new Map() };
+    return entries.filter((entry) => {
+        const matchingHeads = [];
+        for (let i = 0; i < heads.length; i += 1) {
+            if (!differing[i].has(entry.path)) matchingHeads.push(heads[i]);
+        }
+        if (!matchingHeads.length) return true;
+        if (!hasHeadCommit) return false;
+        const pathsToCheck = entry.status === 'R' && entry.sourcePath
+            ? [entry.path, entry.sourcePath]
+            : [entry.path];
+        try {
+            return matchingHeads.every((mergeHead) => (
+                parentsDivergedOnPaths(repo, mergeHead, head, pathsToCheck, caches)
+            ));
+        } catch {
+            return true;
+        }
+    });
+}
+
+// mergeDivergedOursEntries recovers staged merge resolutions that match HEAD
+// (absent from `git diff --cached HEAD`) when both HEAD and a differing
+// MERGE_HEAD diverged from their merge base on that path.
+function mergeDivergedOursEntries(repo, stagedHeadPaths, head) {
+    const heads = mergeHeads(repo);
+    if (!heads.length || typeof head !== 'string' || /^0+$/.test(head)) return [];
+    let differingByHead;
+    try {
+        differingByHead = heads.map((mergeHead) => {
+            const byPath = new Map();
+            for (const entry of stagedEntriesAgainst(repo, mergeHead)) {
+                byPath.set(entry.path, entry);
+            }
+            return byPath;
+        });
+    } catch {
+        return [];
+    }
+    const candidatePaths = new Set();
+    for (const byPath of differingByHead) {
+        for (const path of byPath.keys()) {
+            if (!stagedHeadPaths.has(path)) candidatePaths.add(path);
+        }
+    }
+    if (!candidatePaths.size) return [];
+    const caches = { mergeBaseCache: new Map(), baseDiffCache: new Map() };
+    const recovered = [];
+    for (const path of [...candidatePaths].sort()) {
+        const matchingParents = [head];
+        const differingParents = [];
+        let chosen = null;
+        for (let i = 0; i < heads.length; i += 1) {
+            const entry = differingByHead[i].get(path);
+            if (entry) {
+                differingParents.push(heads[i]);
+                if (!chosen) chosen = { ...entry };
+                else if (chosen.modeOnly && !entry.modeOnly) delete chosen.modeOnly;
+            } else {
+                matchingParents.push(heads[i]);
+            }
+        }
+        if (!chosen) continue;
+        const pathsToCheck = chosen.status === 'R' && chosen.sourcePath
+            ? [chosen.path, chosen.sourcePath]
+            : [chosen.path];
+        try {
+            const keep = matchingParents.every((matchParent) => differingParents.some((diffParent) => (
+                parentsDivergedOnPaths(repo, matchParent, diffParent, pathsToCheck, caches)
+            )));
+            if (keep) recovered.push(chosen);
+        } catch {
+            recovered.push(chosen);
+        }
+    }
+    return recovered;
 }
 
 export function resolveStagedPolicy(repo, explicitProfile) {
@@ -152,27 +244,39 @@ export function resolveStagedPolicy(repo, explicitProfile) {
     // this version cannot read must not stop the commit that repairs it. It
     // might have said strict: it floors like a strict policy, and a weaker
     // replacement needs the same bound review, named by its object ID.
+    // A merge waiting for its commit also replaces the policy of every commit
+    // in MERGE_HEAD.
     const baseline = headPolicy(repo, true);
-    const floorPolicy = isVersionedStrict(baseline) || baseline?.unparseable ? baseline : null;
     const head = baseline?.target?.startsWith('commit:')
         ? baseline.target.slice('commit:'.length)
         : unbornHead(repo);
-    const acknowledged = Boolean(floorPolicy) && policyMigrationAllowed(repo, {
+    const mergeHeadPolicies = mergeHeads(repo).map((revision) => (
+        resolvePolicy(repo, { target: 'commit', revision, tolerant: true })
+    ));
+    const allBaselines = [baseline, ...mergeHeadPolicies].filter(Boolean);
+    const floorPolicies = allBaselines.filter((candidate) => (
+        isVersionedStrict(candidate) || candidate?.unparseable
+    ));
+    const differingFloorObjectIds = [...new Set(
+        floorPolicies
+            .map((candidate) => candidate.policy_object_id)
+            .filter((oid) => oid && oid !== rawPolicy.policy_object_id)
+    )].sort();
+    const acknowledged = differingFloorObjectIds.length > 0 && policyMigrationAllowed(repo, {
         head,
         transition: 'staged',
-        oldObjectIds: [floorPolicy.policy_object_id],
+        oldObjectIds: differingFloorObjectIds,
         newObjectId: rawPolicy.policy_object_id,
         newMode: rawPolicy.policy_mode,
     });
-    const headFloor = floorPolicy && !acknowledged && !isVersionedStrict(rawPolicy)
+    const headFloor = differingFloorObjectIds.length > 0 && !acknowledged && !isVersionedStrict(rawPolicy)
         ? 'head-strict-floor'
         : null;
-    // A versioned strict (or unreadable) policy at HEAD has its own floor and its own bound review.
-    // A merge brings the policy of the commit it merges: that one is history, and the
-    // merge commit is judged by both parents in the final guard. Before the merge is
-    // written, as in pre-merge-commit, it cannot be told from a new one.
-    const localFloor = !floorPolicy && process.env.AIMHOOMAN_ACTIVE_HOOK !== 'pre-merge-commit'
-        && lowersChosenStrict(repo, rawPolicy, [baseline?.policy_object_id, ...mergedPolicies(repo)].filter(Boolean));
+    // A versioned strict (or unreadable) policy at HEAD or MERGE_HEAD has its own floor
+    // and its own bound review. Before a merge is written, as in pre-merge-commit,
+    // a locally chosen strict cannot distinguish a newly staged policy from a merged one.
+    const localFloor = !floorPolicies.length && process.env.AIMHOOMAN_ACTIVE_HOOK !== 'pre-merge-commit'
+        && lowersChosenStrict(repo, rawPolicy, allBaselines.map((candidate) => candidate.policy_object_id).filter(Boolean));
     const floor = headFloor ?? (localFloor ? 'local-strict-floor' : null);
     return {
         rawPolicy,
@@ -180,15 +284,21 @@ export function resolveStagedPolicy(repo, explicitProfile) {
         localFloor,
         head,
         acknowledged,
-        baselineObjectId: floorPolicy ? floorPolicy.policy_object_id : null,
-        diagnostics: baseline?.unparseable
-            ? [{ level: 'warning', message: `${baseline.unparseable}; it counts as strict until a readable policy replaces it` }]
-            : [],
+        baselineObjectId: differingFloorObjectIds[0] ?? floorPolicies[0]?.policy_object_id ?? null,
+        baselineObjectIds: differingFloorObjectIds,
+        diagnostics: allBaselines
+            .filter((candidate) => candidate?.unparseable)
+            .map((candidate) => ({
+                level: 'warning',
+                message: `${candidate.unparseable}; it counts as strict until a readable policy replaces it`,
+            })),
         policy: effectivePolicy(
             rawPolicy,
             explicitProfile,
             floor,
-            floorPolicy ? [floorPolicy.policy_object_id] : [],
+            differingFloorObjectIds.length
+                ? differingFloorObjectIds
+                : floorPolicies.map((candidate) => candidate.policy_object_id),
         ),
     };
 }
@@ -401,17 +511,23 @@ function scanRange(repo, options) {
         const rawPolicy = resolvePolicy(repo, { target: 'commit', revision: commit.commit });
         rawPolicies.set(commit.commit, rawPolicy);
         const parentStrictObjects = new Set();
+        const directStrictOldObjectIds = new Set();
         for (const parent of commit.parents) {
-            if (strictLineage.has(parent)) {
-                for (const objectId of strictLineage.get(parent)) parentStrictObjects.add(objectId);
-                continue;
-            }
             let parentPolicy = rawPolicies.get(parent);
             if (!parentPolicy) {
                 parentPolicy = resolvePolicy(repo, { target: 'commit', revision: parent });
                 rawPolicies.set(parent, parentPolicy);
             }
-            if (isVersionedStrict(parentPolicy)) parentStrictObjects.add(parentPolicy.policy_object_id);
+            if (isVersionedStrict(parentPolicy)
+                && parentPolicy.policy_object_id
+                && parentPolicy.policy_object_id !== rawPolicy.policy_object_id) {
+                directStrictOldObjectIds.add(parentPolicy.policy_object_id);
+            }
+            if (strictLineage.has(parent)) {
+                for (const objectId of strictLineage.get(parent)) parentStrictObjects.add(objectId);
+            } else if (isVersionedStrict(parentPolicy)) {
+                parentStrictObjects.add(parentPolicy.policy_object_id);
+            }
         }
         const acknowledged = parentStrictObjects.size > 0 && policyMigrationAllowed(repo, {
             head: history.head,
@@ -434,9 +550,9 @@ function scanRange(repo, options) {
         const loaded = engineForPolicy(repo, policy, history.head, preloaded, preloadedOverrides);
         diagnostics.push(...loaded.diagnostics);
 
-        if (floor && !isVersionedStrict(rawPolicy)) {
+        if (floor && !isVersionedStrict(rawPolicy) && directStrictOldObjectIds.size > 0) {
             accumulator.add([protectedPolicyFinding(rawPolicy, policy, commit, {
-                oldObjectIds: [...parentStrictObjects],
+                oldObjectIds: [...directStrictOldObjectIds].sort(),
                 transition: commit.commit,
             })]);
         }
@@ -635,17 +751,6 @@ function headPolicy(repo, tolerant = false) {
     } catch (error) {
         if (error instanceof GitRevisionError) return null;
         throw error;
-    }
-}
-
-// The policy objects of the commits a merge waiting for its commit brings in
-// (MERGE_HEAD lists them), or none.
-function mergedPolicies(repo) {
-    try {
-        return readFileSync(join(repo.gitDir, 'MERGE_HEAD'), 'utf8').split(/\s+/).filter(Boolean)
-            .map((revision) => resolvePolicy(repo, { target: 'commit', revision, tolerant: true }).policy_object_id);
-    } catch {
-        return [];
     }
 }
 

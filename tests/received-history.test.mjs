@@ -1061,3 +1061,34 @@ test('strict: a merge that replaces two different strict policies takes one revi
         rmSync(base, { recursive: true, force: true });
     }
 });
+
+test('git merge -s ours against a strict MERGE_HEAD requires policy-review before committing clean', () => {
+    const { base, mate, me } = team(null, { '.aimhooman.json': policyText('clean') });
+    try {
+        writeFileSync(join(mate, '.aimhooman.json'), policyText('strict'));
+        git(mate, ['add', '.aimhooman.json']);
+        git(mate, ['commit', '-q', '-m', 'turn strict on remote']);
+        git(mate, ['push', '-q', 'origin', 'main']);
+
+        writeFileSync(join(me, 'local.txt'), 'local\n');
+        git(me, ['add', 'local.txt']);
+        assert.equal(run(me, ['commit', '-q', '-m', 'local work']).status, 0);
+        git(me, ['fetch', '-q', 'origin']);
+
+        const blocked = run(me, ['merge', '-s', 'ours', '--no-edit', 'origin/main']);
+        assert.notEqual(blocked.status, 0, blocked.stderr);
+        assert.match(blocked.stderr, /BLOCK +generic\.project-policy/);
+        const reviews = printedReviews(blocked.stderr, '.aimhooman.json', { every: true });
+        assert.ok(reviews.some((args) => args.includes('policy-review') && args.includes('--staged')), blocked.stderr);
+        for (const args of reviews) {
+            const reviewed = aimhooman(me, args);
+            assert.equal(reviewed.status, 0, `${args.join(' ')}\n${reviewed.stderr}`);
+        }
+
+        const commit = run(me, ['commit', '--no-edit']);
+        assert.equal(commit.status, 0, commit.stderr);
+        assert.equal(JSON.parse(git(me, ['show', 'HEAD:.aimhooman.json'])).profile, 'clean');
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
