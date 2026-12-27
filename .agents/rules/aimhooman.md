@@ -10,7 +10,8 @@ Its policy:
   `.claude/statsig/*`, `.claude/projects/*`, `.claude/logs/*`, `CLAUDE.local.md`,
   `.codex/sessions/*`, `.codex/history*`, `.codex/log/*`, `.codex/logs/*`,
   `.copilot/*`, `.cursor/session*`, `.cursor/chats/*`, `.cursor/logs/*`,
-  `.aider.*history*`, `.aider.tags.cache.v*/*`, `.specstory/history/*`,
+  `.aider.*history*`, `.aider.tags.cache.v*/*`, `.crush/crush.db*`,
+  `.crush/logs/*`, `.crush/plans/*`, `.specstory/history/*`,
   `.continue/sessions/*`, `.playwright-mcp/*`, `.remember/*`, and
   `.superpowers/*`. The examples are not
   exhaustive; the packaged `rules/paths.json` is the detection source of truth
