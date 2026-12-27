@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { protectedPathAuthorizationPlan } from '../scripts/authorize-owner-paths.mjs';
+import { runCiHistory } from '../scripts/scan-ci-history.mjs';
 import { selectPushBase } from '../src/history-scan.mjs';
 
 function repository() {
@@ -208,4 +209,164 @@ test('push workflow scans history; release workflow cuts a tag into a direct npm
     // scheme and naming it there is not a credential.
     assert.doesNotMatch(releaseWorkflow, /NODE_AUTH_TOKEN\s*:/);
     assert.doesNotMatch(releaseWorkflow, /\$\{\{\s*secrets\./);
+});
+
+test('runCiHistory returns 0 without scanning when selectBase returns null', async () => {
+    const logs = [];
+    const status = await runCiHistory({
+        env: {
+            CI_HISTORY_CONTEXT: 'push',
+            BASE_SHA: '0'.repeat(40),
+            HEAD_SHA: '1'.repeat(40),
+            REF_NAME: 'main',
+            DEFAULT_BRANCH: 'main',
+        },
+        cwd: '/tmp/repo',
+        selectBase: () => null,
+        planFn: () => {
+            throw new Error('planFn should not be called');
+        },
+        verifyAuthority: async () => {
+            throw new Error('verifyAuthority should not be called');
+        },
+        authorizePlan: () => {
+            throw new Error('authorizePlan should not be called');
+        },
+        spawn: () => {
+            throw new Error('spawn should not be called');
+        },
+        log: (message) => logs.push(message),
+    });
+
+    assert.equal(status, 0);
+    assert.deepEqual(logs, ['aimhooman: pushed ref contains no commits outside the default branch']);
+});
+
+test('runCiHistory scans range directly when push touches no protected paths', async () => {
+    const base = 'a'.repeat(40);
+    const head = 'b'.repeat(40);
+    const calls = [];
+    const status = await runCiHistory({
+        env: {
+            CI_HISTORY_CONTEXT: 'push',
+            BASE_SHA: '0'.repeat(40),
+            HEAD_SHA: head,
+            REF_NAME: 'topic',
+            DEFAULT_BRANCH: 'main',
+        },
+        cwd: '/tmp/repo',
+        selectBase: () => base,
+        planFn: (gotBase, gotHead, gotCwd) => {
+            assert.equal(gotBase, base);
+            assert.equal(gotHead, head);
+            assert.equal(gotCwd, '/tmp/repo');
+            return { paths: [], snapshots: new Map(), migrations: [] };
+        },
+        verifyAuthority: async () => {
+            throw new Error('verifyAuthority should not be called');
+        },
+        authorizePlan: () => {
+            throw new Error('authorizePlan should not be called');
+        },
+        spawn: (command, args, options) => {
+            calls.push({ command, args, options });
+            return { status: 0 };
+        },
+    });
+
+    assert.equal(status, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].command, process.execPath);
+    assert.deepEqual(calls[0].args.slice(1), [
+        'check', '--range', `${base}...${head}`, '--profile', 'strict', '--json',
+    ]);
+    assert.equal(calls[0].options.cwd, '/tmp/repo');
+});
+
+test('runCiHistory verifies owner authority and authorizes protected paths before scanning', async () => {
+    const base = 'a'.repeat(40);
+    const head = 'c'.repeat(40);
+    const plan = { paths: ['AGENTS.md'], snapshots: new Map(), migrations: [] };
+    const authority = { actor: 'owner', workflowRunId: 42 };
+    const events = [];
+
+    const status = await runCiHistory({
+        env: {
+            CI_HISTORY_CONTEXT: 'push',
+            BASE_SHA: base,
+            HEAD_SHA: head,
+            REF_NAME: 'feature',
+            DEFAULT_BRANCH: 'main',
+        },
+        cwd: '/tmp/repo',
+        selectBase: () => base,
+        planFn: () => plan,
+        verifyAuthority: async (options) => {
+            events.push(['verify', options]);
+            return authority;
+        },
+        authorizePlan: (gotPlan, gotAuthority, options) => {
+            events.push(['authorize', gotPlan, gotAuthority, options]);
+        },
+        spawn: (_command, args) => {
+            events.push(['spawn', args.slice(1)]);
+            return { status: 0 };
+        },
+    });
+
+    assert.equal(status, 0);
+    assert.deepEqual(events[0], ['verify', {
+        env: {
+            CI_HISTORY_CONTEXT: 'push',
+            BASE_SHA: base,
+            HEAD_SHA: head,
+            REF_NAME: 'feature',
+            DEFAULT_BRANCH: 'main',
+        },
+        expectedEvent: 'push',
+        expectedHead: head,
+        expectedRef: 'feature',
+        expectedWorkflowPath: '.github/workflows/test.yml',
+        requireWorkflowAtHead: true,
+    }]);
+    assert.deepEqual(events[1], ['authorize', plan, authority, {
+        context: `push to feature at ${head}`,
+        event: 'push',
+        refName: 'feature',
+        workflowPath: '.github/workflows/test.yml',
+        cwd: '/tmp/repo',
+    }]);
+    assert.deepEqual(events[2], ['spawn', [
+        'check', '--range', `${base}...${head}`, '--profile', 'strict', '--json',
+    ]]);
+});
+
+test('runCiHistory rejects unsupported contexts and propagates scan exits or errors', async () => {
+    await assert.rejects(
+        () => runCiHistory({
+            env: {
+                CI_HISTORY_CONTEXT: 'pull_request',
+                HEAD_SHA: 'd'.repeat(40),
+            },
+        }),
+        /unsupported CI_HISTORY_CONTEXT "pull_request"/,
+    );
+
+    const baseArgs = {
+        env: {
+            CI_HISTORY_CONTEXT: 'push',
+            BASE_SHA: 'a'.repeat(40),
+            HEAD_SHA: 'e'.repeat(40),
+            REF_NAME: 'topic',
+        },
+        selectBase: () => 'a'.repeat(40),
+        planFn: () => ({ paths: [], snapshots: new Map(), migrations: [] }),
+    };
+
+    assert.equal(await runCiHistory({ ...baseArgs, spawn: () => ({ status: 10 }) }), 10);
+    assert.equal(await runCiHistory({ ...baseArgs, spawn: () => ({ status: null }) }), 30);
+    await assert.rejects(
+        () => runCiHistory({ ...baseArgs, spawn: () => ({ error: new Error('exec failed') }) }),
+        /exec failed/,
+    );
 });

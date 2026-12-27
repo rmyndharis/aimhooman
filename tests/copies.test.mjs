@@ -189,7 +189,7 @@ function removeRuleset(text) {
 function findMarkedMarkdown(directory) {
     const found = [];
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-        if (['.git', 'node_modules', 'docs'].includes(entry.name)) continue;
+        if (['.git', 'node_modules', 'docs', '_docs'].includes(entry.name)) continue;
         const path = join(directory, entry.name);
         if (entry.isDirectory()) found.push(...findMarkedMarkdown(path));
         else if (/\.mdc?$/.test(entry.name) && readFileSync(path, 'utf8').includes(RULESET_START)) {

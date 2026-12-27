@@ -114,5 +114,6 @@ if (ids.size !== rules.length) throw new Error('built-in rule IDs are not unique
 loadProjectPolicy(ROOT);
 
 execFileSync(process.execPath, ['scripts/sync-catalog.mjs', '--check'], { cwd: ROOT });
+execFileSync(process.execPath, ['scripts/sync-hosts.mjs', '--check'], { cwd: ROOT });
 
-console.log(`validated ${tracked.filter((path) => path.endsWith('.json')).length} JSON files, ${rules.length} rules, source syntax, catalog sync, and version ${pkg.version}`);
+console.log(`validated ${tracked.filter((path) => path.endsWith('.json')).length} JSON files, ${rules.length} rules, source syntax, catalog and host sync, and version ${pkg.version}`);

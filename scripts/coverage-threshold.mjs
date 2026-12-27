@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import {
     dirname, extname, isAbsolute, join, relative, sep,
 } from 'node:path';
@@ -17,6 +17,14 @@ const SOURCE_EXTENSIONS = new Set(['.cjs', '.js', '.mjs']);
 export const THRESHOLDS = Object.freeze({
     src: Object.freeze({ branch: 50, line: 75, function: 75 }),
     bin: Object.freeze({ branch: 35, line: 75, function: 85 }),
+});
+
+export const SCRIPT_THRESHOLDS = Object.freeze({
+    'scripts/authorize-owner-paths.mjs': Object.freeze({ branch: 75, line: 80, function: 85 }),
+    'scripts/codex-manifest.mjs': Object.freeze({ branch: 75, line: 80, function: 95 }),
+    'scripts/github-owner-authority.mjs': Object.freeze({ branch: 75, line: 90, function: 95 }),
+    'scripts/package-manifest.mjs': Object.freeze({ branch: 80, line: 85, function: 95 }),
+    'scripts/scan-ci-history.mjs': Object.freeze({ branch: 50, line: 75, function: 85 }),
 });
 
 // Branch coverage cannot stand in for the other two: V8 collapses a function that never
@@ -47,9 +55,16 @@ function sourceFilesIn(root, directory, prefix = directory) {
 }
 
 export function productionSourceFiles(root = ROOT) {
-    return Object.keys(THRESHOLDS)
-        .flatMap((directory) => sourceFilesIn(root, directory))
-        .sort();
+    const files = Object.keys(THRESHOLDS)
+        .flatMap((directory) => sourceFilesIn(root, directory));
+    if (existsSync(join(root, 'scripts'))) {
+        for (const script of Object.keys(SCRIPT_THRESHOLDS)) {
+            if (statSync(join(root, script), { throwIfNoEntry: false })?.isFile()) {
+                files.push(script);
+            }
+        }
+    }
+    return files.sort();
 }
 
 function relativeCoveragePath(root, path) {
@@ -62,8 +77,9 @@ function relativeCoveragePath(root, path) {
 }
 
 function thresholdsFor(path) {
+    if (Object.hasOwn(SCRIPT_THRESHOLDS, path)) return SCRIPT_THRESHOLDS[path];
     const directory = path.split('/', 1)[0];
-    return THRESHOLDS[directory];
+    return Object.hasOwn(THRESHOLDS, directory) ? THRESHOLDS[directory] : undefined;
 }
 
 export function evaluateCoverage(summary, {
@@ -126,7 +142,8 @@ export default async function* coverageThresholdReporter(source) {
                 `${directory} ${thresholds.branch}% branch, ${thresholds.line}% line, `
                 + `${thresholds.function}% function`
             )).join('; ');
-            yield `production coverage passed for ${result.coveredFiles} files (${held})\n`;
+            const scriptCount = Object.keys(SCRIPT_THRESHOLDS).length;
+            yield `production coverage passed for ${result.coveredFiles} files (${held}; ${scriptCount} scripts)\n`;
         }
     }
 

@@ -59,6 +59,10 @@ test('package manifest rejects internal reviews, credentials, and local AI state
         'src/.remember/state.json',
         'src/.superpowers/cache.json',
         'src/.agent/state.json',
+        'src/.agent/foo',
+        'src/.crush/crush.db-wal',
+        'src/.claude/worktrees/wt/file',
+        'src/.gitignore.aimhooman.lock',
     ];
     for (const path of forbidden) {
         assert.throws(
@@ -69,6 +73,9 @@ test('package manifest rejects internal reviews, credentials, and local AI state
     }
     assert.doesNotThrow(() => assertPackageManifest([
         ...requiredFiles(),
+        'AGENTS.md',
+        '.agents/rules/aimhooman.md',
+        'GEMINI.md',
         'src/.env.example',
     ], root));
 });
@@ -107,6 +114,9 @@ test('package manifest allows a public PEM certificate but rejects private-key P
 test('package manifest rejects paths outside the public package contract', () => {
     for (const path of [
         '.github/workflows/release.yml',
+        '.agent/foo',
+        '.crush/crush.db-wal',
+        '.claude/worktrees/wt/file',
         // The README logo renders from the repository; the package does not carry it.
         'docs/logo/aimhooman-logo.png',
         '/src/absolute.mjs',

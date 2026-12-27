@@ -1,5 +1,23 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadRules } from '../src/rules.mjs';
+import { Engine } from '../src/scan.mjs';
+
+const LOCAL_AI_STATE_CATEGORIES = new Set(['ephemeral-state', 'local-settings']);
+const EXTRA_LOCAL_AI_STATE_RE = /(^|\/)(?:\.agent\/|\.aider\.|[^/]*\.aimhooman\.lock)/i;
+let cachedAiStateEngine = null;
+
+function aiStateEngine() {
+    if (!cachedAiStateEngine) cachedAiStateEngine = new Engine('strict', loadRules());
+    return cachedAiStateEngine;
+}
+
+function isLocalAiState(path) {
+    if (EXTRA_LOCAL_AI_STATE_RE.test(path)) return true;
+    return aiStateEngine().checkPaths([path]).some((finding) => (
+        finding.matchedRules?.some((match) => LOCAL_AI_STATE_CATEGORIES.has(match.category))
+    ));
+}
 
 function filesBelow(directory, prefix) {
     const paths = [];
@@ -64,7 +82,7 @@ export function assertPackageManifest(paths, sourceRoot) {
                 throw new Error(`packed artifact contains private-key content: ${path}`);
             }
         }
-        if (/(^|\/)(?:\.claude\.json|\.claude\/session[^/]*\.json|\.codex\/(?:sessions\/|history)|\.copilot\/|\.cursor\/session|\.aider\.|\.specstory\/|\.continue\/sessions\/|\.playwright-mcp\/|\.remember\/|\.superpowers\/|\.agent\/)/i.test(path)) {
+        if (isLocalAiState(path)) {
             throw new Error(`packed artifact contains local AI state: ${path}`);
         }
     }
