@@ -915,8 +915,16 @@ function hookScript(name, cmd, cliPath, chainedPath, pinned = {}) {
   { IFS= read -r AIMHOOMAN_H1 && IFS= read -r AIMHOOMAN_H2 && IFS= read -r AIMHOOMAN_H3 && IFS= read -r AIMHOOMAN_H4; } < "$1" 2>/dev/null || return 1
   case "$AIMHOOMAN_H1" in '#!/bin/sh'|'#!/bin/sh -p') ;; *) return 1 ;; esac
   [ "$AIMHOOMAN_H2" = "${MARKER} ($2)" ] || return 1
-  case "$AIMHOOMAN_H3" in '# aimhooman-hook-version: '[0-9]*) ;; *) return 1 ;; esac
-  case "$AIMHOOMAN_H4" in '# aimhooman-hook-fingerprint: '[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) return 1 ;; esac
+  [ "$AIMHOOMAN_H3" = "# aimhooman-hook-version: ${HOOK_FORMAT_VERSION}" ] || return 1
+  case "$AIMHOOMAN_H4" in
+    '# aimhooman-hook-fingerprint: '*) ;;
+    *) return 1 ;;
+  esac
+  AIMHOOMAN_FP=\${AIMHOOMAN_H4#'# aimhooman-hook-fingerprint: '}
+  case "$AIMHOOMAN_FP" in
+    ''|*[!0123456789abcdef]*) return 1 ;;
+  esac
+  [ "\${#AIMHOOMAN_FP}" -eq 64 ] || return 1
 }
 `
         : '';
@@ -945,10 +953,13 @@ for AIMHOOMAN_GUARD in ${guardList}; do
   [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
 done
 if [ -n "$AIMHOOMAN_GUARDS_OK" ] && [ -z "$AIMHOOMAN_RAN_CHAINED" ]; then
-  PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
-  case $? in
-    0) exit 0 ;;
-  esac
+  AIMHOOMAN_MERGE_HEAD=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-path MERGE_HEAD 2>/dev/null) || AIMHOOMAN_MERGE_HEAD=
+  if [ -n "$AIMHOOMAN_MERGE_HEAD" ] && [ ! -e "$AIMHOOMAN_MERGE_HEAD" ]; then
+    PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
+    case $? in
+      0) exit 0 ;;
+    esac
+  fi
 fi
 `
             : name === 'pre-push'
@@ -1170,6 +1181,17 @@ aimhooman_strict() {
   for AIMHOOMAN_SPEC in ":.aimhooman.json" "HEAD:.aimhooman.json"; do
     aimhooman_policy_strict "$AIMHOOMAN_SPEC" && return 0
   done
+  AIMHOOMAN_MERGE_HEAD=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-path MERGE_HEAD 2>/dev/null) || AIMHOOMAN_MERGE_HEAD=
+  if [ -n "$AIMHOOMAN_MERGE_HEAD" ] && [ -f "$AIMHOOMAN_MERGE_HEAD" ]; then
+    AIMHOOMAN_CR=$(printf '\\r')
+    while IFS= read -r AIMHOOMAN_MH || [ -n "$AIMHOOMAN_MH" ]; do
+      AIMHOOMAN_MH=\${AIMHOOMAN_MH%"$AIMHOOMAN_CR"}
+      case "$AIMHOOMAN_MH" in
+        ''|*[!0-9a-fA-F]*) continue ;;
+      esac
+      aimhooman_policy_strict "$AIMHOOMAN_MH:.aimhooman.json" && return 0
+    done < "$AIMHOOMAN_MERGE_HEAD"
+  fi
 ${strictTransactionSpecs}  return 1
 }
 run_aimhooman() {
@@ -1185,12 +1207,17 @@ run_aimhooman() {
     return 0
   fi
   if [ ! -f "$AIMHOOMAN_NODE" ]; then
-    # Both remedies below are Node programs, so stopping is only fair when a Node
-    # exists to run them with. Without one the CLI file is inert: 'init' and
-    # 'uninstall' cannot run, and refusing would leave the repository unusable
-    # with no way to remove these hooks except deleting them by hand.
+    # Both remedies below are Node programs, so on clean and compliance stopping is
+    # only fair when a Node exists to run them with. Without one the CLI file is
+    # inert: 'init' and 'uninstall' cannot run, and refusing would leave a clean
+    # repository unusable except by deleting hooks by hand. Under strict, always
+    # fail closed regardless of PATH.
     if command -v node >/dev/null 2>&1; then
       echo "aimhooman: the pinned Node interpreter is missing (\$AIMHOOMAN_NODE); the operation was stopped. Run 'aimhooman init' to re-pin it, or 'aimhooman uninstall' to remove the guard." >&2
+      return 20
+    fi
+    if aimhooman_strict; then
+      echo "aimhooman: the pinned Node interpreter is missing (\$AIMHOOMAN_NODE); the operation was stopped under the strict profile. Install Node and run 'aimhooman init' to re-pin it, or remove the managed hooks." >&2
       return 20
     fi
     echo "aimhooman: guard unavailable (no Node interpreter found); allowing this operation without protection. Install Node and run 'aimhooman init' to restore the guard." >&2

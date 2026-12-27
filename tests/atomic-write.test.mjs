@@ -8,13 +8,14 @@ import fs, {
     mkdtempSync,
     readFileSync,
     readdirSync,
+    readlinkSync,
     renameSync,
     rmSync,
     statSync,
     writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
 import { atomicWrite, precedes, removeTransient, withLock } from '../src/atomic-write.mjs';
@@ -384,7 +385,7 @@ function failingFsCall(name, path, code, fn) {
 // at that moment must read it as gone; off Windows EPERM is a real permission
 // error and still fails the lock.
 test('a lock candidate being deleted on Windows reads as gone, not as a failure', () => {
-    for (const call of ['statSync', 'unlinkSync']) {
+    for (const call of ['statSync', 'readFileSync', 'unlinkSync']) {
         const dir = mkdtempSync(join(tmpdir(), 'aim-lock-delete-pending-'));
         const lock = join(dir, 'state.lock');
         const queue = `${lock}.queue`;
@@ -410,12 +411,31 @@ test('a lock candidate being deleted on Windows reads as gone, not as a failure'
             );
             assert.throws(
                 () => failingFsCall(call, candidate, 'EPERM', () => onPosix(() => withLock(lock, () => 'acquired', options))),
-                (error) => error.code === 'EPERM',
+                (error) => (call === 'readFileSync' ? error.cause?.code === 'EPERM' : error.code === 'EPERM'),
                 call,
             );
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+
+    // Release also ignores ENOENT and win32 EPERM on finally unlink, while still reporting POSIX EPERM.
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-release-gone-'));
+    try {
+        assert.equal(
+            onWin32(() => withLock(join(dir, 'win32.lock'), () => 'win32-eperm', {
+                unlinkCandidate() { throw Object.assign(new Error('gone'), { code: 'EPERM' }); },
+            })),
+            'win32-eperm',
+        );
+        assert.equal(
+            withLock(join(dir, 'enoent.lock'), () => 'enoent', {
+                unlinkCandidate() { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); },
+            }),
+            'enoent',
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
     }
 });
 
@@ -631,4 +651,68 @@ test('the bakery tiebreak orders equal tickets by code unit, not locale collatio
     // entry in the queue.
     const self = { ticket: 3, token: 'c0ffee00-0000-4000-8000-000000000000' };
     assert.equal(precedes(self, { ...self }), false);
+});
+
+test('ESRCH fast-reclaims before staleMs only when host and PID namespace match', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-fast-reclaim-'));
+    const lock = join(dir, 'state.lock');
+    const queue = `${lock}.queue`;
+    const token = '12345678-1234-4123-8123-123456789abc';
+    const candidatePath = join(queue, `${token}.json`);
+    const host = hostname();
+    const pidNamespace = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : null;
+    const baseCandidate = {
+        version: 1,
+        pid: 2147483646,
+        token,
+        processIdentity: null,
+        choosing: false,
+        ticket: 1,
+    };
+    try {
+        mkdirSync(queue, { recursive: true });
+
+        // Legacy candidate without host/pidNamespace waits for staleMs.
+        writeFileSync(candidatePath, JSON.stringify(baseCandidate));
+        assert.throws(
+            () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
+            /cannot acquire state lock/,
+        );
+
+        // Mismatched host keeps waiting for staleMs.
+        writeFileSync(candidatePath, JSON.stringify({
+            ...baseCandidate,
+            host: `${host}.other`,
+            ...(pidNamespace ? { pidNamespace } : {}),
+        }));
+        assert.throws(
+            () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
+            /cannot acquire state lock/,
+        );
+
+        if (pidNamespace) {
+            writeFileSync(candidatePath, JSON.stringify({
+                ...baseCandidate,
+                host,
+                pidNamespace: 'pid:[0]',
+            }));
+            assert.throws(
+                () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
+                /cannot acquire state lock/,
+            );
+        }
+
+        // Same host (and same PID namespace on Linux) with dead PID reclaims immediately before staleMs.
+        writeFileSync(candidatePath, JSON.stringify({
+            ...baseCandidate,
+            host,
+            ...(pidNamespace ? { pidNamespace } : {}),
+        }));
+        assert.equal(
+            withLock(lock, () => 'reclaimed', { retries: 1, staleMs: 600_000, retryDelayMs: 1 }),
+            'reclaimed',
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });

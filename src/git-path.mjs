@@ -4,7 +4,11 @@ import { basename, dirname, resolve } from 'node:path';
 export function normalizeGitPath(value) {
     let path = String(value || '');
     if (process.platform === 'win32') path = path.replace(/\\/g, '/');
-    return path.replace(/^(?:\.\/)+/, '');
+    path = path.replace(/\/+/g, '/');
+    path = path.replace(/^(?:\.\/)+/, '');
+    path = path.replace(/\/(?:\.\/)+/g, '/');
+    if (path.length > 2 && path.endsWith('/.')) path = path.slice(0, -2);
+    return path;
 }
 
 // realpathSync.native, not realpathSync: Git canonicalises through the OS

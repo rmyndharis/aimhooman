@@ -77,6 +77,11 @@ test('an exception reaching outside its rule keeps that rule out of the block', 
         patternsForRules([rule(['**/.x/**'], ['**/.x/keep/**'])]),
         ['**/.x/**', '!**/.x/keep/', '!**/.x/keep/**'],
     );
+    // Depth >= 2 exceptions emit `!` on every intermediate directory inside the scope.
+    assert.deepEqual(
+        patternsForRules([rule(['.specstory/**'], ['.specstory/cli/sub/**'])]),
+        ['.specstory/**', '!.specstory/cli/', '!.specstory/cli/sub/', '!.specstory/cli/sub/**'],
+    );
 });
 
 test('applyExclude writes a managed block and preserves user lines', () => {
@@ -147,13 +152,18 @@ test('the lines around the managed block keep their bytes, whatever their encodi
         applyExclude(file, patterns);
         removeExclude(file);
         assert.equal(readFileSync(file, 'utf8'), 'one\n');
-        // An editor that writes the whole file with \r\n ends the block with one too.
+        // Preserve existing CRLF line endings on both fast-path currency checks and refreshes.
         writeFileSync(file, 'one\n');
         applyExclude(file, patterns);
         const windows = `${readFileSync(file, 'utf8')}two\n`.replaceAll('\n', '\r\n');
         writeFileSync(file, windows);
+        const crlfIno = statSync(file).ino;
         applyExclude(file, patterns);
-        assert.ok(readFileSync(file, 'utf8').endsWith('managed excludes\ntwo\r\n'), 'refreshed');
+        assert.equal(statSync(file).ino, crlfIno, 'current CRLF block takes the fast path without rewriting');
+        assert.ok(readFileSync(file, 'utf8').endsWith('managed excludes\r\ntwo\r\n'), 'preserved');
+        applyExclude(file, [...patterns, '.three/**']);
+        assert.ok(readFileSync(file, 'utf8').includes('\r\n.three/**\r\n'), 'refreshed block keeps CRLF');
+        assert.ok(readFileSync(file, 'utf8').endsWith('managed excludes\r\ntwo\r\n'), 'refreshed');
         writeFileSync(file, windows);
         removeExclude(file);
         assert.equal(readFileSync(file, 'utf8').replaceAll('\r', ''), 'one\ntwo\n');

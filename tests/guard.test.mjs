@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openRepo, stagedPaths, stagedTreeSha, unbornHead } from '../src/gitx.mjs';
-import { saveConfig } from '../src/state.mjs';
+import { saveConfig, saveOverrides } from '../src/state.mjs';
 import {
     authoredHere,
     dispatchHooksChanged,
@@ -801,6 +801,109 @@ test('scanProposedCommits names what a commit received from elsewhere carries, a
         const mine = scan(true, { receivedAdvisory: true });
         assert.equal(mine.code, 10);
         assert.match(mine.stderr, /fix: git restore --staged/, 'a commit made here keeps its repair advice');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('precommit-clean invalidates when HEAD, overrides.json, or local rules change', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        mkdirSync(repo.stateDir, { recursive: true });
+        writeFileSync(join(dir, 'work.txt'), 'work\n');
+        git(dir, ['add', 'work.txt']);
+        const treeSha = stagedTreeSha(repo);
+
+        recordPrecommitClean(repo, 'clean');
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), true);
+
+        // Moving HEAD (even with an identical tree) invalidates the clean marker.
+        const headTree = git(dir, ['rev-parse', 'HEAD^{tree}']);
+        const parent = git(dir, ['rev-parse', 'HEAD']);
+        const nextHead = git(dir, ['commit-tree', headTree, '-p', parent, '-m', 'empty move']);
+        git(dir, ['update-ref', 'HEAD', nextHead]);
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), false);
+
+        recordPrecommitClean(repo, 'clean');
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), true);
+
+        // Changing overrides.json invalidates the clean marker.
+        saveOverrides(repo.stateDir, { allow: [{ target: 'README.md' }], deny: [] });
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), false);
+
+        recordPrecommitClean(repo, 'clean');
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), true);
+
+        // Adding or modifying a local rule pack invalidates the clean marker.
+        mkdirSync(join(repo.stateDir, 'rules'), { recursive: true });
+        writeFileSync(join(repo.stateDir, 'rules', 'custom.json'), '[]\n');
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), false);
+
+        recordPrecommitClean(repo, 'clean');
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), true);
+
+        // Creating MERGE_HEAD invalidates a non-merge clean marker with the same HEAD and tree.
+        writeFileSync(join(repo.gitDir, 'MERGE_HEAD'), `${nextHead}\n`);
+        assert.equal(precommitCleanMatches(repo, treeSha, 'clean'), false);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('reviews-shown.json is removed only when its recorded tree matches the scanned commit tree', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        mkdirSync(repo.stateDir, { recursive: true });
+        saveConfig(repo.stateDir, { profile: 'clean' });
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const c1 = commitBy(dir, 't@t', base, { 'AGENTS.md': '# one\n' }, 'review one');
+        const c2 = commitBy(dir, 't@t', base, { 'AGENTS.md': '# one\n', 'extra.txt': 'x\n' }, 'review two');
+        const t1 = git(dir, ['rev-parse', `${c1}^{tree}`]);
+        const shownPath = join(repo.stateDir, 'reviews-shown.json');
+
+        recordReviewsShown(repo, t1);
+        assert.equal(existsSync(shownPath), true);
+
+        const mismatched = captureStderr(() => {
+            assert.equal(scanProposedCommits(repo, [[c2, [], true]], { afterPrecommit: true }), 0);
+        });
+        assert.match(mismatched, /REVIEW +generic\.agent-instructions/);
+        assert.equal(existsSync(shownPath), true, 'mismatched tree must preserve reviews-shown.json');
+
+        const matched = captureStderr(() => {
+            assert.equal(scanProposedCommits(repo, [[c1, [], true]], { afterPrecommit: true }), 0);
+        });
+        assert.equal(matched, '');
+        assert.equal(existsSync(shownPath), false, 'matching tree consumes and removes reviews-shown.json');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('refused-commits retention stays bounded to 1000 entries and keeps the newest commits', () => {
+    const dir = freshRepo();
+    try {
+        const repo = openRepo(dir);
+        mkdirSync(repo.stateDir, { recursive: true });
+        saveConfig(repo.stateDir, { profile: 'strict' });
+        const refusedPath = join(repo.stateDir, 'refused-commits');
+        const prior = Array.from({ length: 1005 }, (_, index) => `${String(index).padStart(40, '0')}`);
+        writeFileSync(refusedPath, `${prior.join('\n')}\n`);
+
+        const base = git(dir, ['rev-parse', 'HEAD']);
+        const bad = commitBy(dir, 't@t', base, { '.claude/settings.local.json': '{}\n' }, 'bad commit');
+        captureStderr(() => {
+            assert.equal(scanProposedCommits(repo, [[bad, [], true]], { afterPrecommit: true }), 10);
+        });
+
+        const stored = readFileSync(refusedPath, 'utf8').trim().split('\n');
+        assert.equal(stored.length, 1000);
+        assert.equal(stored[0], prior[6]);
+        assert.equal(stored.includes(prior[0]), false);
+        assert.equal(stored.includes(prior[5]), false);
+        assert.equal(stored.at(-1), bad);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
