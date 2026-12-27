@@ -8,6 +8,7 @@ import {
     shellExecutable,
     shellPathHasExpansion,
     shellWords,
+    unescapeNonPosix,
     unique,
     withoutWrittenOut,
 } from './lex.mjs';
@@ -190,11 +191,11 @@ const GIT_BRANCH_READONLY_FLAGS = new Set([
     '--points-at',
 ]);
 
-export function gitCommandMayBypassRefGuard(verb, args = []) {
+export function gitCommandMayBypassRefGuard(verb, args = [], posix = true) {
     if (verb !== 'push') return false;
     // Git takes any unique prefix: --rece, --e.
-    return args.some((arg) => {
-        const name = arg.split('=', 1)[0];
+    return args.some((rawArg) => {
+        const name = unescapeNonPosix(rawArg, posix).split('=', 1)[0];
         return (name.length >= 6 && '--receive-pack'.startsWith(name))
             || (name.length >= 3 && '--exec'.startsWith(name));
     });
@@ -548,13 +549,17 @@ function globOrBraceMayBeOption(word) {
 // ${X:1:3} or ${X,,}. ${X}, ${#X} and a default as in ${X:-main} leave the value as it is.
 export const REWRITTEN_NAME = /\$\{(?:!([A-Za-z_]\w*)|\([^)]*\)([A-Za-z_]\w*)|([A-Za-z_]\w*)(?:\[[^\]]*\])?(?![}\w]|:?[-=+?]))/g;
 
-export function hookSkipOptions(verb, args, ctx = null) {
+export function hookSkipOptions(verb, args, ctxOrOptions = null, options = null) {
     if (!['push', 'merge', 'pull'].includes(verb)) return { noVerify: false, uncertain: false, expanded: false, guessed: false };
+    const isCtx = ctxOrOptions && ('writtenOut' in ctxOrOptions || 'memo' in ctxOrOptions);
+    const ctx = isCtx ? ctxOrOptions : null;
+    const { posix = true } = options ?? (isCtx ? {} : (ctxOrOptions ?? {}));
     let noVerify = false;
     let uncertain = false;
     let expanded = false;
     for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i];
+        const raw = args[i];
+        const arg = posix ? raw : unescapeNonPosix(raw, false);
         if (arg === '--') break;
         // A message or a push option is a value, never one of the flags.
         if (HOOK_SKIP_VALUE_OPTIONS.has(arg)) {
@@ -567,10 +572,10 @@ export function hookSkipOptions(verb, args, ctx = null) {
             noVerify = true;
         }
         // The name of an option that expands is any option: -$X, --no-$X. Its value is not.
-        uncertain ||= /[$`].*--/.test(arg)
+        uncertain ||= /[$`].*--/.test(raw)
             || globOrBraceMayBeOption(arg)
             || (arg.startsWith('-') && /[$`]/.test(withoutWrittenOut(arg.split('=', 1)[0], false, ctx?.writtenOut)));
-        expanded ||= /[$`]/.test(arg);
+        expanded ||= /[$`]/.test(raw);
     }
     // merge and pull skip only hooks that strict alone requires, so there an
     // expansion counts as --no-verify, not as a ref update nothing can verify.
@@ -757,7 +762,7 @@ const COMMIT_SHORT_OPTIONS = new Map([
     ['z', {}],
 ]);
 
-export function inspectCommitOptions(args) {
+export function inspectCommitOptions(args, { posix = true } = {}) {
     let noVerify = false;
     let futureIndex = false;
     // futureIndex from an option alone (-a, -i, --pathspec-from-file), and the
@@ -772,7 +777,8 @@ export function inspectCommitOptions(args) {
     // A word a command substitution makes: what it runs is never seen.
     let substituted = false;
     for (let i = 0; i < args.length; i++) {
-        const arg = args[i];
+        const raw = args[i];
+        const arg = posix ? raw : unescapeNonPosix(raw, false);
         if (arg === '--') {
             return {
                 noVerify,
@@ -787,9 +793,9 @@ export function inspectCommitOptions(args) {
         }
         // An option word the shell still expands (--{no-verify,}, --$X) can
         // become --no-verify as well.
-        if (arg.startsWith('-') && mayExpandToOption(arg)) {
+        if (arg.startsWith('-') && mayExpandToOption(raw)) {
             uncertain = true;
-            substituted ||= COMMAND_SUBSTITUTION.test(arg);
+            substituted ||= COMMAND_SUBSTITUTION.test(raw);
         }
         if (arg.startsWith('--')) {
             const separator = arg.indexOf('=');

@@ -67,10 +67,13 @@ what the guard cannot read:
   (`CMD="npm test"; $CMD`)
 - a Git command that can move a ref (`push`, `merge`, `pull`, `rebase`, `reset`, `checkout`,
   `update-ref`) in a group, a loop or an `if`, piped into another program, sent to the
-  background, given input with `<`, with a substitution among its words
-  (`git push origin "$(git branch --show-current)"`), or after another program on the line
-  (`npm test && git push`); the same holds for one inside `$(...)`, where
-  `OUT=$(git push origin main 2>&1)` runs and `OUT=$(git push origin main | tail -1)` does not
+  background, given input with `<`, or with a substitution among its words
+  (`git push origin "$(git branch --show-current)"`); on `clean` and `compliance`, a plain
+  chain after an ordinary build or test command (`npm test && git push origin main`) runs
+  when `pre-push` and `reference-transaction` are installed and no hook, config, or
+  policy-transition risk applies, while `strict` refuses any prefix before a ref mutation;
+  the same holds for one inside `$(...)`, where `OUT=$(git push origin main 2>&1)` runs and
+  `OUT=$(git push origin main | tail -1)` does not
 - a Git subcommand that is neither Git's own nor an installed extension such as `git lfs`
   (inside `$(...)` only where it is an alias, or a `git config` on the line can make it one),
   and one that writes past the hooks (`git send-pack`, `git fast-import`)
@@ -129,9 +132,15 @@ On every profile a heredoc is read as what its command makes of it: text for `ca
 `python3 -c "$(cat <<'EOF'` runs the code under it. Arithmetic over numbers and names
 (`echo $((a > b))`) is a number.
 
-All this holds for a tool that runs a POSIX shell. A line for a PowerShell, `cmd` or fish tool is
-not read that closely: `clean` and `compliance` let through `cd`, `echo` and the Git commands that
-read, stage or commit, and refuse nearly everything else, while `strict` refuses every line.
+All this holds for a tool that runs a POSIX shell. On `clean` and `compliance`, a
+PowerShell, `pwsh`, `cmd`, or `fish` tool call allows ordinary non-Git commands (`ls`,
+`dir`, `Get-ChildItem`, `npm test`) and direct or read-only Git commands, while still
+blocking `--no-verify`, `core.hooksPath`, `.git/hooks`, `.git/aimhooman`, `.aimhooman.json`,
+`aimhooman` subcommands that loosen policy, risky Git config settings, non-POSIX
+directory-targeting syntax (`cd`, `Set-Location`, `git -C`, `$env:GIT_DIR`), and
+risky or unverified Git operations (`iex`, `Start-Process`, parenthesized or piped Git
+mutations). On `strict`, non-POSIX executors fail closed because the full shell
+analyzer only models POSIX shell semantics.
 
 Git hooks are not a sandbox: an editor or another local
 program started during a commit has the same filesystem access and can change a later

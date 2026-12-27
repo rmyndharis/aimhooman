@@ -12,6 +12,7 @@ import {
     shellPathHasExpansion,
     shellPathIsAmbiguous,
     substitutionSpans,
+    unescapeNonPosix,
     withoutWrittenOut,
 } from './lex.mjs';
 import {
@@ -281,17 +282,7 @@ const PS_COPY_SOURCE_FLAG = /^-(?:p|pa|pat|path|li|lit|lite|liter|litera|literal
 const PS_COPY_OTHER_VALUE_FLAG = /^-(?:fi|fil|filt|filte|filter|in|inc|incl|inclu|includ|include|ex|exc|excl|exclu|exclud|exclude|cr|cre|cred|crede|creden|credent|credenti|credentia|credential|fr|fro|from|froms|fromse|fromses|fromsess|fromsessi|fromsessio|fromsession|to|tos|tose|toses|tosess|tosessi|tosessio|tosession)(?::(.*))?$/i;
 const PS_COPY_SWITCH_FLAG = /^-(?:fo|for|forc|force|re|rec|recu|recur|recurs|recurse|pas|pass|passt|passth|passthr|passthru|con|cont|conta|contai|contain|containe|container|conf|confi|confir|confirm|wh|wha|what|whati|whatif)(?::.*)?$/i;
 
-export function unescapeNonPosix(word, isPosix) {
-    const text = String(word || '');
-    if (isPosix) return text;
-    return text
-        .replace(/`u\{([0-9a-fA-F]{1,6})\}/g, (match, hex) => {
-            const code = parseInt(hex, 16);
-            return code <= 0x10ffff ? String.fromCodePoint(code) : match;
-        })
-        .replace(/`/g, '')
-        .replace(/(?<!\[)\^(.)/g, '$1');
-}
+export { unescapeNonPosix };
 
 function pathLastSegment(word) {
     const normalized = String(word || '').replace(/\\/g, '/').replace(/\/+$/, '');

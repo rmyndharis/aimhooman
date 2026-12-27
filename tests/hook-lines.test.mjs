@@ -1991,6 +1991,9 @@ test('a redirect beside a ref update is not a reason to refuse it; a pipe, a pre
             'git push origin main > push.log 2>&1',
             'git checkout -b feature 2>&1',
             'git merge --no-ff main 2>&1',
+            // With pre-push and reference-transaction installed on clean, a benign
+            // command chain before push does not mask a hook bypass and stays allowed.
+            'npm test && git push origin main',
         ], 'allow');
         await expectAll(dir, 'clean', [
             'git push origin main 2>&1 | tail -3',
@@ -1998,15 +2001,40 @@ test('a redirect beside a ref update is not a reason to refuse it; a pipe, a pre
             'git push --no-verify origin main 2>&1',
             'git push origin main | sh',
             'git push origin main &',
-            'npm test && git push origin main',
             'git push origin $(printf %s main)',
         ], 'deny');
+
+        if (process.platform !== 'win32') {
+            const bin = mkdtempSync(join(tmpdir(), 'aim-lines-ext-'));
+            const prevPath = process.env.PATH;
+            try {
+                writeFileSync(join(bin, 'git-tool'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+                process.env.PATH = `${bin}:${prevPath}`;
+                await expectAll(dir, 'clean', ['git tool'], 'allow');
+                await expectAll(dir, 'clean', [
+                    'git tool pull && git push origin main',
+                    'git tool && git push origin main',
+                    'x=$(git tool && git push origin main)',
+                ], 'deny');
+            } finally {
+                process.env.PATH = prevPath;
+                rmSync(bin, { recursive: true, force: true });
+            }
+        }
+
+        // Removing pre-push must restore refusal for `npm test && git push origin main`.
+        rmSync(join(dir, '.git', 'hooks', 'pre-push'), { force: true });
+        await expectAll(dir, 'clean', ['npm test && git push origin main'], 'deny');
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
     const strict = makeRepo('strict');
     try {
-        await expectAll(strict, 'strict', ['git push origin main 2>&1', 'git merge --no-ff main 2>&1'], 'deny');
+        await expectAll(strict, 'strict', [
+            'git push origin main 2>&1',
+            'git merge --no-ff main 2>&1',
+            'npm test && git push origin main',
+        ], 'deny');
     } finally {
         rmSync(strict, { recursive: true, force: true });
     }
@@ -2021,7 +2049,8 @@ test('a ref update inside a substitution is refused in the shapes that refuse it
         ['for b in a b; do git push origin $b; done', 'x=$(for b in a b; do git push origin $b; done)', 'for b in a b; do x=$(git push origin main); done'],
         ['if true; then git push origin main; fi', 'x=$(if true; then git push origin main; fi)', 'if x=$(git push origin main 2>&1); then echo ok; fi'],
         ['{ git push origin main; }', '{ x=$(git push origin main); }'],
-        ['npm test && git push origin main', 'x=$(npm test && git push origin main)', 'npm test && x=$(git push origin main)'],
+        // `npm test && x=$(git push ...)` runs unread code before a substitution that triggers a push.
+        ['npm test && x=$(git push origin main)'],
         ['git merge feature | cat', 'x=$(git merge feature | cat)'],
         ['git push origin "$(git branch --show-current)"', 'x=$(git push origin "$(git branch --show-current)")'],
         ['git branch -D feature | cat', 'echo "$(git branch -D feature | cat)"'],
@@ -2032,6 +2061,8 @@ test('a ref update inside a substitution is refused in the shapes that refuse it
         ['git push origin main && echo done', 'x=$(git push origin main) && echo done', 'x=$(git push origin main && echo done)'],
         ['git push origin main || echo failed', 'x=$(git push origin main 2>&1) || echo "$x"'],
         ['git fetch origin && git push origin main', 'x=$(git fetch origin && git push origin main)'],
+        // On clean with managed guards installed, running npm test before push is allowed inside or outside $( ).
+        ['npm test && git push origin main', 'x=$(npm test && git push origin main)'],
         ['git pull origin main', 'x=$(git pull origin main)'],
         ['f() { git push origin main; }; f', 'f() { x=$(git push origin main); }; f'],
         // A commit has the check of what is staged behind it, in a substitution as on the line.

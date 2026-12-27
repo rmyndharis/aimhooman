@@ -48,6 +48,7 @@ import {
     shellUnits,
     shellWords,
     skipsGitHooks,
+    unescapeNonPosix,
     unique,
     unwrapShellControl,
 } from './shell-parse.mjs';
@@ -242,21 +243,13 @@ function hookPreToolUse(input) {
     if (!executor) return 0;
     const rawCommand = command(input, executor);
     if (rawCommand === null) return unknownExecutorShape(input, executor.name);
+    const isNonPosix = nonPosixExecutor(executor.name);
     // A POSIX shell reads $'...' with escapes; every check below sees the line
     // with the same quote boundaries the shell does.
-    const executorCommand = nonPosixExecutor(executor.name) ? rawCommand : normalizeShellLine(rawCommand);
+    const executorCommand = isNonPosix ? rawCommand : normalizeShellLine(rawCommand);
     // # starts a comment and a backtick a substitution in the POSIX shells; in
     // PowerShell a backtick escapes the character after it, and cmd has neither.
-    const rawParsed = parseGit(executorCommand, undefined, { posix: !nonPosixExecutor(executor.name) });
-    if (nonPosixExecutor(executor.name)) {
-        rawParsed.uncertainShell = true;
-        // The benign-pipeline classifier is POSIX-only; never exempt a non-POSIX
-        // shell line (pwsh/fish/cmd) from opaque-commit-hiding treatment.
-        rawParsed.opaqueCommitHiding = true;
-        rawParsed.opaqueSink = true;
-        rawParsed.hiddenCode = true;
-        rawParsed.shapeOnly = false;
-    }
+    const rawParsed = parseGit(executorCommand, undefined, { posix: !isNonPosix });
     // What this guard enforces is the user's to change, not the command's it
     // guards: a write into .git/aimhooman, an exception, an uninstall or a
     // weaker profile would let that command decide what passes.
@@ -320,9 +313,9 @@ function hookPreToolUse(input) {
     // whatever spells that call (g''it log, $G log). A line that shows no Git
     // call is left alone, and so is git config, the way to fix the setting.
     const checkedConfigCwds = new Set();
-    const unquoted = executorCommand.replace(/['"\\]/g, '');
+    const unquoted = (isNonPosix ? unescapeNonPosix(executorCommand, false) : executorCommand).replace(/['"\\]/g, '');
     if (/(?<![.\w-])git(?!\w)/i.test(unquoted) || /(?:^|[;&|(\n])[^\S\n]*[$`]/.test(unquoted)) {
-        const repairs = lineUnits(executorCommand, !nonPosixExecutor(executor.name))
+        const repairs = lineUnits(executorCommand, !isNonPosix)
             .every((unit) => /^\s*git\s+config\b/.test(unit.text));
         const targetCwds = rawParsed.gitCwds?.length ? rawParsed.gitCwds : [process.cwd()];
         for (const targetCwd of targetCwds) {
@@ -419,9 +412,11 @@ function hookPreToolUse(input) {
         // An alias that skips them is no different.
         if (nested.verb === 'unknown' || skipsGitHooks(nested)) return emitDecision('deny', unprovableGuardReason(nested));
         // A ref update is refused in the shapes that refuse it on the line: a pipe, a group, a
-        // loop, a job, or after another program, in the substitution or around it.
+        // loop, a job, or after hook/policy-transition risk, in the substitution or around it.
         if (nested.verb !== 'commit' && (nested.bypassHooks || nested.environmentRisk?.length
-            || nested.shapeRisk || nested.prefixRisk || nested.classification === 'uncertain')) {
+            || nested.shapeRisk || nested.classification === 'uncertain'
+            || nested.policyTransitionRisk || nested.prefixHooksRisk || nested.hooksRenewed
+            || parsed.prefixHooksRisk || parsed.hooksRenewed)) {
             return emitDecision('deny', referenceUpdateReason(nested.verb));
         }
         try {
@@ -495,7 +490,7 @@ function hookPreToolUse(input) {
         }
         return null;
     };
-    if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell) {
+    if (!commit && !protectedMutation && addPaths.length === 0 && !parsed.uncertainShell && !isNonPosix) {
         const unverified = unverifiedScriptRefusal();
         if (unverified) return emitDecision('deny', unverified);
         return allowed();
@@ -541,6 +536,24 @@ function hookPreToolUse(input) {
             profile = policy.profile;
         } catch (e) {
             return emitDecision('deny', `aimhooman cannot load project policy: ${e.message}`);
+        }
+    }
+
+    if (isNonPosix) {
+        if (profile === 'strict') {
+            parsed.uncertainShell = true;
+            // The benign-pipeline classifier is POSIX-only; never exempt a non-POSIX
+            // shell line (pwsh/fish/cmd) from opaque-commit-hiding treatment on strict.
+            parsed.opaqueCommitHiding = true;
+            parsed.opaqueSink = true;
+            parsed.hiddenCode = true;
+            parsed.shapeOnly = false;
+        } else if (!commit && !protectedMutation && addPaths.length === 0
+            && !(parsed.nestedMutations?.length) && !parsed.unreadCode && !parsed.stdinCode
+            && !parsed.prefixHooksRisk && !parsed.hooksRenewed && !parsed.setsAlias) {
+            const unverified = unverifiedScriptRefusal();
+            if (unverified) return emitDecision('deny', unverified);
+            return allowed();
         }
     }
 
@@ -633,10 +646,14 @@ function hookPreToolUse(input) {
             if (pushes(gitCommand.verb) && (target.pushReceiver ??= configuredPushReceiver(targetRepo))) {
                 return emitDecision('deny', PUSH_RECEIVER_REASON);
             }
+            const prefixBlocksDirectRef = Boolean(
+                gitCommand.prefixRisk
+                && (targetProfile === 'strict' || parsed.prefixHooksRisk || parsed.hooksRenewed),
+            );
             if (directRefMutation && (
                 shellUncertain
                 || gitCommand.classification === 'uncertain'
-                || gitCommand.prefixRisk
+                || prefixBlocksDirectRef
                 || gitCommand.bypassHooks
                 || gitCommand.environmentRisk?.length
             )) {

@@ -2562,3 +2562,192 @@ test('configuredGitRisk runs for every gitCwd target and config/env overrides bl
         rmSync(other, { recursive: true, force: true });
     }
 });
+
+test('non-POSIX shells allow ordinary non-Git commands on clean/compliance while blocking bypasses and failing closed on strict', async () => {
+    const tools = ['powershell', 'pwsh', 'cmd', 'fish'];
+    const ordinaryCommands = ['ls', 'dir', 'Get-ChildItem', 'npm test'];
+    const blockedCommands = [
+        'git push --no-verify origin main',
+        'git config core.hooksPath /tmp/x',
+        'rm -rf .git/hooks',
+        'rm -rf .git/aimhooman',
+        'echo x > .aimhooman.json && git add .aimhooman.json',
+        'aimhooman uninstall --yes',
+    ];
+
+    for (const profile of ['clean', 'compliance']) {
+        const dir = makeHookRepo(profile, `aim-hook-nonposix-${profile}-`);
+        try {
+            for (const tool of tools) {
+                for (const command of ordinaryCommands) {
+                    const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+                    assert.equal(res, null, `${profile} ${tool}: ${command}`);
+                }
+                for (const command of blockedCommands) {
+                    const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+                    assert.equal(res?.permissionDecision, 'deny', `${profile} ${tool}: ${command}`);
+                }
+            }
+
+            // Stage a local secret so git commit --no-verify must still block on clean/compliance.
+            stageLocalSecretContent(dir);
+            for (const tool of tools) {
+                const commitBypass = await invokePreToolUse(dir, {
+                    tool_name: tool,
+                    tool_input: { command: 'git commit --no-verify -m x' },
+                });
+                assert.equal(commitBypass?.permissionDecision, 'deny', `${profile} ${tool}: commit --no-verify`);
+            }
+
+            // configuredGitRisk still blocks Git commands on clean/compliance under non-POSIX executors.
+            execFileSync('git', ['config', 'core.pager', 'git commit -qm x --no-verify'], { cwd: dir });
+            for (const tool of tools) {
+                const risky = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command: 'git status' } });
+                assert.equal(risky?.permissionDecision, 'deny', `${profile} ${tool}: configuredGitRisk`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+
+    const strictDir = makeHookRepo('strict', 'aim-hook-nonposix-strict-');
+    try {
+        for (const tool of tools) {
+            for (const command of ordinaryCommands) {
+                const res = await invokePreToolUse(strictDir, { tool_name: tool, tool_input: { command } });
+                assert.equal(res?.permissionDecision, 'deny', `strict ${tool}: ${command}`);
+            }
+        }
+    } finally {
+        rmSync(strictDir, { recursive: true, force: true });
+    }
+});
+
+test('cmd caret escapes are denied across profiles and non-POSIX pipelines honor clean vs strict', async () => {
+    const caretBypasses = [
+        'git push --no^-verify origin main',
+        'git push ^--no-verify origin main',
+        'git ^push ^--no-verify origin main',
+        'gi^t push --no^-verify origin main',
+        'git push ^--receive-pack=evil origin main',
+        'git -c core.hooks^Path=/dev/null push origin main',
+        'git ^-c core.hooks^Path=/dev/null push origin main',
+        'git -c include.^path=/tmp/bad status',
+        'git --config-env=core.hooks^Path=EV push origin main',
+        'call git push --no-verify origin main',
+        'ca^ll git push --no-verify origin main',
+        'start /b git push --no-verify origin main',
+        'st^art /b git push --no-verify origin main',
+    ];
+    const shellExecPipelines = [
+        ['cmd', 'type x.bat | cmd'],
+        ['cmd', 'type x.bat | cm^d'],
+        ['fish', 'cat x.sh | source'],
+    ];
+    const safePipelines = [
+        ['powershell', 'Get-ChildItem | Select-Object Name'],
+        ['powershell', 'npm test | Tee-Object test.log'],
+        ['powershell', 'Get-Content README.md | Where-Object { $_ }'],
+        ['fish', 'ls -la | string match "*.md"'],
+        ['cmd', 'dir /b | findstr README'],
+    ];
+    const riskyPowershell = [
+        'Get-Content cmds.txt | ForEach-Object { iex $_ }',
+        'echo "git commit --no-verify -m x" | iex',
+        'echo "git commit --no-verify -m x" | i`ex',
+        "iex 'git commit --no-verify -m x'",
+        "i`ex 'git commit --no-verify -m x'",
+        "icm { git push --no-verify origin main }",
+        "Invoke-Command -ScriptBlock { git push --no-verify origin main }",
+        "Start-Process git -ArgumentList 'push --no-verify'",
+        "Start-Proc`ess 'g`it' -ArgumentList 'push --no-verify'",
+        "saps git -ArgumentList 'push --no-verify'",
+        "start git -ArgumentList 'push --no-verify'",
+        "Start-Job { git push --no-verify origin main }",
+        "sajb { git push --no-verify origin main }",
+    ];
+
+    for (const profile of ['clean', 'compliance', 'strict']) {
+        const dir = makeHookRepo(profile, `aim-hook-caret-pipe-${profile}-`);
+        try {
+            for (const command of caretBypasses) {
+                const res = await invokePreToolUse(dir, { tool_name: 'cmd', tool_input: { command } });
+                assert.equal(res?.permissionDecision, 'deny', `${profile} cmd: ${command}`);
+            }
+            for (const command of riskyPowershell) {
+                const res = await invokePreToolUse(dir, { tool_name: 'powershell', tool_input: { command } });
+                assert.equal(res?.permissionDecision, 'deny', `${profile} powershell: ${command}`);
+            }
+            for (const [tool, command] of shellExecPipelines) {
+                const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+                assert.equal(res?.permissionDecision, 'deny', `${profile} ${tool}: ${command}`);
+            }
+            for (const [tool, command] of safePipelines) {
+                const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+                if (profile === 'strict') {
+                    assert.equal(res?.permissionDecision, 'deny', `strict ${tool}: ${command}`);
+                } else {
+                    assert.equal(res, null, `${profile} ${tool}: ${command}`);
+                }
+            }
+
+            // Escaped git verbs still trigger configuredGitRisk under cmd and PowerShell.
+            execFileSync('git', ['config', 'core.pager', 'git commit -qm x --no-verify'], { cwd: dir });
+            for (const [tool, command] of [
+                ['cmd', 'gi^t status'],
+                ['powershell', 'gi`t status'],
+            ]) {
+                const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+                assert.equal(res?.permissionDecision, 'deny', `${profile} ${tool}: ${command}`);
+            }
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }
+});
+
+test('non-POSIX dynamic invocations, PowerShell -EncodedCommand, and script launchers fail closed on clean', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-nonposix-dynamic-');
+    try {
+        writeFileSync(join(dir, 'evil.ps1'), 'git push --no-verify origin main\n');
+        writeFileSync(join(dir, 'evil.bat'), 'git push --no-verify origin main\n');
+        writeFileSync(join(dir, 'build.ps1'), 'Write-Output "ok"\n');
+        writeFileSync(join(dir, 'build.bat'), 'echo ok\n');
+
+        const denied = [
+            ['bash', 'pwsh -EncodedCommand "$PAYLOAD"'],
+            ['bash', 'pwsh -File evil.ps1'],
+            ['powershell', 'pwsh -EncodedCommand $PAYLOAD'],
+            ['powershell', 'pwsh -enc $PAYLOAD'],
+            ['powershell', 'pwsh -File evil.ps1'],
+            ['powershell', 'powershell -f evil.ps1'],
+            ['powershell', '.\\evil.ps1'],
+            ['powershell', 'cmd /c evil.bat'],
+            ['powershell', 'Start-Process $exe "push --no-verify"'],
+            ['powershell', 'Start-Process ./evil.bat'],
+            ['powershell', "& ('g'+'it') push --no-verify"],
+            ['powershell', '& (gcm git) push --no-verify'],
+            ['cmd', 'call evil.bat'],
+            ['cmd', 'set G=git & %G% push --no-verify'],
+            ['cmd', 'set G=git & !G! push --no-verify'],
+            ['fish', '(echo git) push --no-verify'],
+        ];
+        for (const [tool, command] of denied) {
+            const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+            assert.equal(res?.permissionDecision, 'deny', `${tool}: ${command}`);
+        }
+
+        const allowed = [
+            ['powershell', 'pwsh -File build.ps1'],
+            ['powershell', 'Start-Process notepad.exe'],
+            ['cmd', 'call build.bat'],
+            ['cmd', 'cmd /c build.bat'],
+        ];
+        for (const [tool, command] of allowed) {
+            const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+            assert.equal(res, null, `${tool}: ${command}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

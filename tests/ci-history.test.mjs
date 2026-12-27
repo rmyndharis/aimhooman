@@ -107,10 +107,10 @@ test('the action step picks a scan base for each push shape', (t) => {
     try {
         const script = join(dir, '.git', 'step.sh');
         writeFileSync(script, step);
-        const run = (base, head, refName) => spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
+        const run = (base, head, refName, extraEnv = {}) => spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', script], {
             cwd: dir,
             encoding: 'utf8',
-            env: { ...process.env, GITHUB_ACTION_PATH: root, BASE: base, HEAD: head, PROFILE: 'strict', REF_NAME: refName, DEFAULT_BRANCH: 'main' },
+            env: { ...process.env, GITHUB_ACTION_PATH: root, BASE: base, HEAD: head, PROFILE: 'strict', REF_NAME: refName, DEFAULT_BRANCH: 'main', ...extraEnv },
         });
         const zero = '0'.repeat(40);
         git(dir, ['commit', '-q', '--allow-empty', '-m', 'base']);
@@ -120,7 +120,16 @@ test('the action step picks a scan base for each push shape', (t) => {
         git(dir, ['commit', '-q', '--allow-empty', '-m', 'feature']);
         const feature = git(dir, ['rev-parse', 'HEAD']);
 
-        assert.match(run(zero, feature, 'feature').stdout, new RegExp(`RANGE ${main}\\.\\.\\.${feature}`));
+        const defaultRun = run(zero, feature, 'feature');
+        assert.match(defaultRun.stdout, new RegExp(`RANGE ${main}\\.\\.\\.${feature}`));
+        assert.doesNotMatch(defaultRun.stdout, /--advisory-reviews/);
+        assert.match(
+            run(zero, feature, 'feature', { ADVISORY_REVIEWS: 'true' }).stdout,
+            new RegExp(`RANGE ${main}\\.\\.\\.${feature} --profile strict --advisory-reviews`),
+        );
+        const invalidAdvisory = run(zero, feature, 'feature', { ADVISORY_REVIEWS: 'yes' });
+        assert.equal(invalidAdvisory.status, 20);
+        assert.match(invalidAdvisory.stderr, /advisory-reviews must be 'true' or 'false'/);
         const empty = run(zero, main, 'empty');
         assert.equal(empty.status, 0);
         assert.match(empty.stdout, /adds no commits outside main/);
@@ -151,9 +160,13 @@ test('action.yml defaults to the bundled CLI and pins npm install with --ignore-
     const releaseWorkflow = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
 
     assert.match(action, /version:\n[\s\S]*?default:\s*''/);
+    assert.match(action, /profile:\n[\s\S]*?default:\s*strict/);
+    assert.match(action, /advisory-reviews:\n[\s\S]*?default:\s*'false'/);
+    assert.match(action, /ADVISORY_REVIEWS:\s*\$\{\{\s*inputs\.advisory-reviews\s*\}\}/);
+    assert.match(action, /if \[ "\$\{ADVISORY_REVIEWS:-false\}" = "true" \]; then\n\s*ADVISORY_FLAG="--advisory-reviews"/);
     assert.match(action, /if:\s*\$\{\{\s*inputs\.version != ''\s*\}\}/);
     assert.match(action, /npm install -g --ignore-scripts @rmyndharis\/aimhooman@"\$AIMHOOMAN_VERSION"/);
-    assert.match(action, /node "\$GITHUB_ACTION_PATH\/bin\/aimhooman\.mjs" check --range/);
+    assert.match(action, /node "\$GITHUB_ACTION_PATH\/bin\/aimhooman\.mjs" check --range "\$BASE\.\.\.\$HEAD" --profile "\$PROFILE" \$\{ADVISORY_FLAG:\+"\$ADVISORY_FLAG"\}/);
     const setupNodePin = /actions\/setup-node@([0-9a-f]{40})/.exec(releaseWorkflow)?.[1];
     assert.ok(setupNodePin);
     assert.equal(/actions\/setup-node@([0-9a-f]{40})/.exec(testsWorkflow)?.[1], setupNodePin);

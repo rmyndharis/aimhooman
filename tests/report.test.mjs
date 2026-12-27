@@ -439,3 +439,48 @@ test('expectedErrorCode maps user/policy errors to 20 and internal TypeErrors to
     assert.equal(expectedErrorCode(new TypeError('Cannot read properties of undefined')), 30);
     assert.equal(expectedErrorCode(new Error('unexpected failure')), 30);
 });
+
+test('exitCode: advisoryCategories waives only findings whose matchedRules are all delegated', () => {
+    const opts = { advisoryCategories: ['ambiguous-instructions', 'policy-config'] };
+    const instReview = {
+        decision: 'review',
+        category: 'ambiguous-instructions',
+        matchedRules: [{ ruleId: 'generic.agent-instructions', category: 'ambiguous-instructions' }],
+    };
+    const policyReview = {
+        decision: 'review',
+        category: 'policy-config',
+        matchedRules: [{ ruleId: 'generic.project-policy', category: 'policy-config' }],
+    };
+    const markerReview = {
+        decision: 'review',
+        category: 'ai-marker',
+        matchedRules: [{ ruleId: 'marker.corner-cut', category: 'ai-marker' }],
+    };
+    const mixedMultiRule = {
+        decision: 'block',
+        category: 'ambiguous-instructions',
+        matchedRules: [
+            { ruleId: 'generic.agent-instructions', category: 'ambiguous-instructions' },
+            { ruleId: 'local.custom-marker', category: 'ai-marker' },
+        ],
+    };
+
+    assert.equal(exitCode([instReview, policyReview], 'compliance', true, opts), 0);
+    assert.equal(exitCode([instReview, policyReview], 'strict', true, opts), 0);
+    assert.equal(exitCode([markerReview], 'compliance', true, opts), 11);
+    assert.equal(exitCode([mixedMultiRule], 'strict', true, opts), 10);
+    const reviewWrappingBlock = {
+        decision: 'review',
+        category: 'ambiguous-instructions',
+        matchedRules: [
+            { ruleId: 'generic.agent-instructions', category: 'ambiguous-instructions', decision: 'review' },
+            { ruleId: 'claude.local-settings', category: 'local-settings', decision: 'block' },
+        ],
+    };
+    assert.equal(exitCode([reviewWrappingBlock], 'compliance', true, opts), 10);
+    assert.equal(exitCode([instReview, secretFinding], 'strict', true, opts), 10);
+    // Existing advisoryReviews flag for hooks stays independent of category delegation.
+    assert.equal(exitCode([markerReview], 'compliance', true, { advisoryReviews: true }), 0);
+    assert.equal(exitCode([markerReview], 'strict', true, { advisoryReviews: true }), 11);
+});

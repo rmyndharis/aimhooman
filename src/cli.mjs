@@ -915,6 +915,7 @@ function cmdCheck(args) {
             profile: { names: ['--profile'], type: 'string', choices: [...PROFILES] },
             commit: { names: ['--commit'], type: 'string' },
             range: { names: ['--range'], type: 'string' },
+            advisoryReviews: { names: ['--advisory-reviews'], type: 'boolean' },
         },
         conflicts: [['staged', 'tracked', 'commit', 'range']],
         maxPositionals: 0,
@@ -981,7 +982,12 @@ function cmdCheck(args) {
         process.stderr.write(human(findings, tone()));
         if (!scan.complete) process.stderr.write(incompleteMessage(scan, { blocking: scan.profile === 'strict' }));
     }
-    return exitCode(findings, scan.profile, scan.complete);
+    return exitCode(
+        findings,
+        scan.profile,
+        scan.complete,
+        o.advisoryReviews ? { advisoryCategories: ['ambiguous-instructions', 'policy-config'] } : undefined,
+    );
 }
 
 function cmdInit(args) {
@@ -2209,9 +2215,9 @@ function usage() {
 Usage:
   aimhooman init [--profile clean|strict|compliance] [--gitignore]
   aimhooman init --global --yes
-  aimhooman check [--staged] [-m <file>|--message <file>] [--profile ...] [--json]
-  aimhooman check --commit <rev> | --range <base>...<head> | --tracked
-  aimhooman audit|scan [--json] [--profile ...]
+  aimhooman check [--staged] [-m <file>|--message <file>] [--profile ...] [--advisory-reviews] [--json]
+  aimhooman check --commit <rev> | --range <base>...<head> | --tracked [--profile ...] [--advisory-reviews] [--json]
+  aimhooman audit|scan [--json] [--profile ...] [--advisory-reviews]
   aimhooman status
   aimhooman explain <rule-id>
   aimhooman allow <path|rule-id> [--scope path|rule] [--reason "..."]

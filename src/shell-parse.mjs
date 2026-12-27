@@ -134,6 +134,7 @@ import {
     executedScript,
     hasShellControlWord,
     hasUncertainShellSyntax,
+    hasUndecodablePowerShellEncodedCommand,
     indirectCommitDetails,
     indirectCommitInvocation,
     inlineScriptTexts,
@@ -428,7 +429,7 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
     const substitutionRuns = substitutions.map(({ inner }, index) => (
         inner === null ? null : parseGitWithContext(inner, substitutionPlaces[index].cwd, { posix }, ctx)
     ));
-    const settled = settledSubstitutions(finalCmd, substitutions, substitutionRuns, ctx.memo);
+    const settled = settledSubstitutions(finalCmd, substitutions, substitutionRuns, ctx.memo, posix);
     const looseCmd = looseLine(finalCmd, substitutions, settled);
     const uncertain = hasUncertainShellSyntax(looseCmd, { memo: ctx.memo }) || substitutions.length > settled.size;
     const redirectOnly = uncertain && !hasUnquotedPipe(looseCmd, ctx.memo) && !hasUncertainShellSyntax(looseCmd, { payload: true, memo: ctx.memo });
@@ -574,7 +575,12 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
         commands.push({ ...unreadableCommand(initialCwd), unclosed: true });
     }
     for (const [index, { inner, kind, start }] of substitutions.entries()) {
-        if (!posix) prefixRisk ||= runsUnreadGit(inner ?? finalCmd.slice(start), ctx.memo);
+        if (!posix && runsUnreadGit(unescapeNonPosix(inner ?? finalCmd.slice(start), false), ctx.memo)) {
+            prefixRisk = true;
+            loose.sink = true;
+            loose.code = true;
+            unreadCode = true;
+        }
         if (inner === null) {
             if (posix) {
                 markUncertain();
@@ -598,7 +604,13 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                 && (candidate.verb !== 'unknown' || candidate.inlineAliasRisk || candidate.subcommand)
                 && (candidate.verb === 'add'
                     || (isProtectedMutation(candidate) && !gitReadOnlyRefCommand(candidate.verb, candidate.args || [])))
-            )).map((candidate) => ({ ...candidate, shapeRisk: shaped, hiddenCode: Boolean(ran.hiddenCode) })),
+            )).map((candidate) => ({
+                ...candidate,
+                shapeRisk: shaped,
+                hiddenCode: Boolean(ran.hiddenCode),
+                prefixHooksRisk: Boolean(candidate.prefixHooksRisk || ran.prefixHooksRisk),
+                hooksRenewed: Boolean(candidate.hooksRenewed || ran.hooksRenewed),
+            })),
             ...(ran.nestedMutations || []),
         ].map((candidate) => ({
             ...candidate,
@@ -718,8 +730,9 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
             continue;
         }
         const unwrapped = control.tokens.length ? place.unwrapped : unwrapCommand(words, place.cwd, ctx.memo);
-        const toks = dashedGitInvocation(unwrapped.tokens) ?? gitExtension(unwrapped.tokens) ?? unwrapped.tokens;
-        let activeToks = toks;
+        const dashedTokens = dashedGitInvocation(unwrapped.tokens);
+        const extensionTokens = dashedTokens ? null : gitExtension(unwrapped.tokens);
+        let activeToks = dashedTokens ?? extensionTokens ?? unwrapped.tokens;
         const environmentRisk = unique([...persistentEnvironmentRisk, ...assignmentRiskNames(unwrapped.assignments)]);
         if (unwrapped.uncertain) markRead();
         let source = unit.text;
@@ -732,14 +745,14 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                 activeToks = ['read', '-c', text];
             } else if (shellSubshellState(unit.text.slice(0, textsAt), ctx.memo).delta < 0) {
                 markUncertain();
-                unreadCode ||= readsAround || runsItsInput(activeToks);
+                unreadCode ||= readsAround || runsItsInput(activeToks, posix);
             } else if (isGitExecutable(activeToks[0]) || takesInputAsData(activeToks)) {
                 source = withoutTexts;
                 passedOn = text;
             } else {
                 const fed = wordsWithInput(activeToks, text);
                 if (fed) activeToks = fed;
-                else if (runsItsInput(activeToks)) markUnread();
+                else if (runsItsInput(activeToks, posix)) markUnread();
                 else markUncertain();
             }
         }
@@ -885,8 +898,8 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
         if (SHELL_CONTROL_DECLARATIONS.has(activeToks[0])) continue;
         if (activeToks.some((word) => /^[<>]\(/.test(word))
             && activeToks.some((word) => isCodeReader(shellExecutable(word)))) markUnread();
-        if (readsStdinAsCode(activeToks)) stdinCode = true;
-        if (runsItsInput(activeToks) || (precedingOperator === '|' && readsAround && functions.has(activeToks[0]))) notesInput();
+        if (readsStdinAsCode(activeToks) || (!posix && runsItsInput(activeToks, posix))) stdinCode = true;
+        if (runsItsInput(activeToks, posix) || (precedingOperator === '|' && readsAround && functions.has(activeToks[0]))) notesInput();
         const pipedText = precedingOperator === '|' ? echoedBefore : null;
         const pipedFiles = precedingOperator === '|' ? filesBefore : null;
         const pipedWhole = filesWhole && !groupBefore;
@@ -926,11 +939,19 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
             && !activeToks.slice(1).some((word) => INPUT_NAME.test(word));
         const dynamicName = commandWordExpands(activeToks[0] ?? '');
         if (activeToks.length < 2 && !dynamicName) {
-            const script = activeToks.length ? executedScript(activeToks) : null;
+            const script = activeToks.length ? executedScript(activeToks, posix) : null;
             if (script) {
                 const { packageDir, ...scriptInfo } = script;
                 const scriptCwd = packageDir ? resolveShellPath(unwrapped.cwd, packageDir) : unwrapped.cwd;
                 commands.push({ verb: 'script', ...scriptInfo, cwd: scriptCwd });
+            }
+            if (!posix && activeToks.length && (
+                /^%[^%\s]+%$|^![^!\s]+!$/.test(unescapeNonPosix(activeToks[0], false))
+                || /^\s*(?:&\s*)?\(/.test(unit.text)
+            )) {
+                markUncertain();
+                unreadCode = true;
+                prefixRisk = true;
             }
             if (activeToks.length && (!READ_ONLY_SHELL_COMMANDS.has(basename(activeToks[0])) || unitRedirects.length > 0)) {
                 prefixIndexMutationRisk ||= !onlyReads(activeToks) && commandMayReplaceIndex(activeToks, source);
@@ -939,14 +960,39 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                     commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
                 }
                 prefixRisk = true;
+                if (extensionTokens) policyTransitionRisk = true;
             }
             continue;
         }
         const g0 = activeToks[0];
+        const unescapedG0 = unescapeNonPosix(g0, posix);
+        const execName = shellExecutable(unescapedG0);
         const targetEnvironmentRisk = hasCrossTargetEnvironmentRisk(environmentRisk, g0);
-        if (dynamicName || !isGitExecutable(g0)) {
-            if (CURRENT_SHELL_MUTATORS.has(shellExecutable(g0))) markUncertain();
-            if (shellExecutable(g0) === 'eval' && activeToks.some((word) => EXPANDS.test(word))) unreadCode = true;
+        if (dynamicName || !isGitExecutable(unescapedG0)) {
+            const unescapedUnit = posix ? unit.text : unescapeNonPosix(unit.text, false);
+            const nonPosixEval = !posix && ['iex', 'invoke-expression', 'icm', 'invoke-command'].includes(execName);
+            const launcherRisk = runsUnreadGit(unescapedUnit, ctx.memo)
+                || /--no-veri(?:fy?)?(?![\w-])|\bhookspath\b|\baimhooman\b|\.git(?:[/\\]|$)|\.aimhooman\.json/i.test(unescapedUnit)
+                || activeToks.slice(1).some((word) => /^[$%!]/.test(unescapeNonPosix(word, false)));
+            const nonPosixLauncher = !posix && (
+                (['start-process', 'saps', 'start', 'start-job', 'sajb', 'start-threadjob'].includes(execName)
+                    && (launcherRisk || /\.(?:ps1|bat|cmd|sh)\b/i.test(unescapedUnit)))
+                || (execName === 'call' && launcherRisk)
+            );
+            const nonPosixDynamicCommand = !posix && (
+                /^%[^%\s]+%$|^![^!\s]+!$/.test(unescapedG0)
+                || unescapedG0.startsWith('(')
+                || /^\s*(?:&\s*)?\(/.test(unit.text)
+                || (unescapedG0 === '&' && activeToks.length > 1 && /^[($%!]/.test(unescapeNonPosix(activeToks[1], false)))
+            );
+            const nonPosixNestedEval = !posix && !NON_EXECUTING_COMMANDS.has(execName)
+                && activeToks.some((word) => /^(?:iex|invoke-expression|icm|invoke-command)$/i.test(unescapeNonPosix(word, false)));
+            if (CURRENT_SHELL_MUTATORS.has(execName) || nonPosixEval || nonPosixLauncher || nonPosixDynamicCommand || nonPosixNestedEval) markUncertain();
+            if ((execName === 'eval' && activeToks.some((word) => EXPANDS.test(word)))
+                || nonPosixEval || nonPosixLauncher || nonPosixDynamicCommand || nonPosixNestedEval) {
+                unreadCode = true;
+                prefixRisk = true;
+            }
             const word = dynamicName ? expandedWordRuns(activeToks, assigned, unwrapped.cwd, wordReads, ctx) : null;
             for (const note of word?.notes ?? []) commands.push({ ...note, cwd: unwrapped.cwd });
             const indirect = indirectCommitInvocation(activeToks, unwrapped.cwd)
@@ -985,25 +1031,26 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                 };
                 commands.push(throughProgram);
             }
-            if (!dynamicName && !NON_EXECUTING_COMMANDS.has(shellExecutable(g0))
-                && !REMOTE_COMMAND_DRIVERS.has(shellExecutable(g0))) {
+            if (!dynamicName && !NON_EXECUTING_COMMANDS.has(execName)
+                && !REMOTE_COMMAND_DRIVERS.has(execName)) {
                 const args = activeToks.slice(1);
-                const wholeLine = ['eval', 'parallel', 'tmux', 'trap', 'watch'].includes(shellExecutable(g0))
-                    || (/^pnp[mx]$/.test(shellExecutable(g0)) && args.some((word) => /^(?:-c$|--(?:config\.)?shell-(?:mode|emulator)\b)/.test(word)));
+                const wholeLine = ['eval', 'parallel', 'tmux', 'trap', 'watch', ...(!posix ? ['iex', 'invoke-expression', 'icm', 'invoke-command'] : [])].includes(execName)
+                    || (/^pnp[mx]$/.test(execName) && args.some((word) => /^(?:-c$|--(?:config\.)?shell-(?:mode|emulator)\b)/.test(word)));
                 const texts = args.flatMap((word, idx) => {
                     if (!/\s/.test(word)) return [];
                     if (wholeLine || SHELL_LINE_OPTION.test(args[idx - 1] ?? '')) return [word];
                     const attached = /^(?:-\w*c=?|--(?:call|cmd|command)=|\+)/.exec(word);
                     return attached ? [word.slice(attached[0].length)] : [];
                 });
-                const rest = shellExecutable(g0) === 'parallel' ? args.filter((word) => !/^::::?\+?$/.test(word)) : args;
-                const at = rest.findIndex((word) => (
-                    isGitExecutable(word)
-                    || WRAPPED_SHELLS.has(shellExecutable(word))
-                    || WINDOWS_SHELLS.has(shellExecutable(word))
-                ));
+                const rest = execName === 'parallel' ? args.filter((word) => !/^::::?\+?$/.test(word)) : args;
+                const at = rest.findIndex((word) => {
+                    const plain = unescapeNonPosix(word, posix);
+                    return isGitExecutable(plain)
+                        || WRAPPED_SHELLS.has(shellExecutable(plain))
+                        || WINDOWS_SHELLS.has(shellExecutable(plain));
+                });
                 if (at >= 0) texts.unshift(rest.slice(at).map(quoteShellWord).join(' '));
-                if (runsItsInput(runnersCommand(shellExecutable(g0), args))) notesInput();
+                if (runsItsInput(runnersCommand(execName, args))) notesInput();
                 const fedByWrapper = at >= 0 && WRAPPED_SHELLS.has(shellExecutable(rest[at])) && !['parallel', 'xargs'].includes(shellExecutable(g0))
                     ? stdinScript(rest.slice(at), source, pipedFiles, posix, ctx.memo)
                     : null;
@@ -1037,22 +1084,29 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                     const ran = parseGitWithContext(['git', ...after].map(quoteShellWord).join(' '), unwrapped.cwd, {}, ctx);
                     mergeGitRun({ commands: guardTamperNotes(ran) }, unwrapped.cwd);
                 }
-                const winPayload = windowsShellPayload(shellExecutable(g0), args);
+                const winPayload = windowsShellPayload(execName, args);
                 if (winPayload) {
                     const ran = parseGitWithContext(winPayload, unwrapped.cwd, { posix: false, environment: environmentRisk }, ctx);
                     noteStarted(ran, { posix: false });
+                    if (ran.unreadCode) unreadCode = true;
                     mergeGitRun({
                         ...ran,
                         unreadable: false,
-                        commands: ran.commands.filter((candidate) => (skipsGitHooks(candidate) || NOTE_VERBS.has(candidate.verb)) && !candidate.dynamic),
+                        commands: ran.commands.filter((candidate) => (
+                            skipsGitHooks(candidate) || NOTE_VERBS.has(candidate.verb) || candidate.unreadable
+                        ) && !candidate.dynamic),
                     }, unwrapped.cwd);
+                } else if (hasUndecodablePowerShellEncodedCommand(execName, args)) {
+                    markUncertain();
+                    unreadCode = true;
+                    commands.push(unreadableCommand(unwrapped.cwd));
                 }
                 const program = interpreterCode(activeToks);
                 const makefile = program && SHELL_CODE_PROGRAMS.has(shellExecutable(g0)) ? { inline: [program.code] } : null;
                 if (program && !makefile && CODE_RUNS_COMMANDS.test(program.code)) {
                     texts.push(...embeddedGitTexts([program.code, ...program.rest].join(' ')));
                 }
-                const script = executedScript(activeToks);
+                const script = executedScript(activeToks, posix);
                 if (script) {
                     const { packageDir, ...scriptInfo } = script;
                     const scriptCwd = packageDir ? resolveShellPath(unwrapped.cwd, packageDir) : unwrapped.cwd;
@@ -1097,6 +1151,7 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
                     commands.push({ verb: 'aimhooman-hooks', cwd: unwrapped.cwd });
                 }
                 prefixRisk = true;
+                if (extensionTokens) policyTransitionRisk = true;
                 if (CURRENT_SHELL_MUTATORS.has(shellExecutable(g0)) || definesFunction) targetLost = true;
             }
             continue;
@@ -1113,7 +1168,8 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
         let unseenConfig = null;
         const configRuns = [];
         let workTree = null;
-        const setting = (text, fromEnvironment = false) => {
+        const setting = (rawText, fromEnvironment = false) => {
+            const text = unescapeNonPosix(rawText, posix);
             const key = text.split('=', 1)[0];
             if (fromEnvironment) unknownGlobalOption ||= commandConfigKey(key);
             else configRuns.push(...configCommands(text));
@@ -1127,8 +1183,8 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
             }
             if (/^core\.worktree$/i.test(key)) workTree = `${fromEnvironment ? '$' : ''}${text.slice(key.length + 1)}`;
         };
-        while (i < activeToks.length && activeToks[i].startsWith('-')) {
-            const option = activeToks[i];
+        while (i < activeToks.length && unescapeNonPosix(activeToks[i], posix).startsWith('-')) {
+            const option = unescapeNonPosix(activeToks[i], posix);
             if (option === '-C' && activeToks[i + 1]) {
                 commandExplicitTargetOption = true;
                 commandTargetUncertain ||= shellPathHasExpansion(activeToks[i + 1]);
@@ -1264,14 +1320,14 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
             }
             continue;
         }
-        const verb = gitVerb(activeToks[i]);
+        const verb = gitVerb(unescapeNonPosix(activeToks[i], posix));
         const verbArgs = activeToks.slice(i + 1);
         const outputs = [...gitWrites(verb, verbArgs), ...(workTree ? [workTree] : [])];
         if ((outputs.length && directlyTampersHooks(['rm', ...outputs], outputs.join(' '), cwd))
             || (environmentRisk.includes('GIT_WORK_TREE') && (assigned().paths || assigned().workTree))) {
             commands.push({ verb: 'aimhooman-hooks', cwd });
         }
-        commandBypass ||= gitCommandMayBypassRefGuard(verb, verbArgs);
+        commandBypass ||= gitCommandMayBypassRefGuard(verb, verbArgs, posix);
         if (passedOn !== null && verb !== 'commit' && (GIT_REF_MUTATION_COMMANDS.has(verb) || verb === 'fast-import')
             && !/(?:^| )(?:-F ?|--file[ =])-(?: |$)/.test(verbArgs.join(' '))) markUncertain();
         if (gitIndexMutationRisk(verb, verbArgs)) sawAdd = true;
@@ -1310,7 +1366,7 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
         }
         if (verb === 'commit') {
             commit = true;
-            const commitOptions = inspectCommitOptions(verbArgs);
+            const commitOptions = inspectCommitOptions(verbArgs, { posix });
             const commandNoVerify = commitOptions.noVerify;
             noVerify ||= commandNoVerify;
             bypassHooks ||= commandBypass;
@@ -1437,7 +1493,7 @@ function parseGitLine(command, initialCwd, posix, environment, ctx) {
             policyTransitionRisk ||= raisesPolicyTransitionRisk(verb, verbArgs);
         } else if (GIT_POLICY_TRANSITION_COMMANDS.has(verb)
             || GIT_REF_MUTATION_COMMANDS.has(verb)) {
-            const skip = hookSkipOptions(verb, verbArgs, ctx);
+            const skip = hookSkipOptions(verb, verbArgs, ctx, { posix });
             const rewrittenArg = verbArgs.some((arg) => [...arg.matchAll(REWRITTEN_NAME)].some((found) => {
                 const value = assigned().valueOf(found[1] ?? found[2] ?? found[3]);
                 return value !== undefined && (found[1] !== undefined || value === null || `${value}${arg}`.includes('-'));
@@ -1646,7 +1702,7 @@ function feedsData(unitText, memo) {
         && redirectTargets(unitText, { memo }).every((target) => target === '/dev/null');
 }
 
-function settledSubstitutions(cmd, spans, runs, memo) {
+function settledSubstitutions(cmd, spans, runs, memo, posix = true) {
     const settled = new Set();
     if (!spans.length || spans.length > 64) return settled;
     let masked = '';
@@ -1661,6 +1717,7 @@ function settledSubstitutions(cmd, spans, runs, memo) {
     for (const [index, span] of spans.entries()) {
         const run = runs[index];
         if (span.kind !== 'command' || !run || !readsOnly(run)) continue;
+        if (!posix && runsUnreadGit(unescapeNonPosix(span.inner, false), memo)) continue;
         const holders = units.filter((unit) => unit.text.includes(`$AIMHSUB${index}X`));
         if (holders.length && holders.every((unit) => feedsData(unit.text, memo))) settled.add(index);
     }

@@ -20,6 +20,7 @@ import {
     stripShellComments,
     substitutesInQuotes,
     takeHereStrings,
+    unescapeNonPosix,
     unique,
     withoutRedirections,
 } from './lex.mjs';
@@ -843,9 +844,15 @@ export function runnersCommand(program, args) {
 // neither a script nor code, an awk or sed that takes its program from the input or runs each line
 // of it, xargs or parallel whose command is the words they are fed. What code on the line does with
 // its input is not followed.
-export function runsItsInput(tokens) {
-    const program = shellExecutable(tokens[0] ?? '');
+export function runsItsInput(tokens, posix = true) {
+    const program = shellExecutable(unescapeNonPosix(tokens[0] ?? '', posix));
+    if (['iex', 'invoke-expression', 'icm', 'invoke-command'].includes(program)) return true;
     const words = tokens.slice(1);
+    if (!posix && program === 'source' && words.length === 0) return true;
+    if (program === 'cmd') {
+        return !words.some((word) => /^\/[ck](?:$|[^/])/i.test(unescapeNonPosix(word, posix)))
+            && words.every((word) => /^[-/]/.test(unescapeNonPosix(word, posix)));
+    }
     if (program === 'xargs') {
         const at = words.findIndex((word) => word.startsWith('-I'));
         const mark = at < 0 ? '{}' : words[at].slice(2) || words[at + 1] || '{}';
@@ -1091,8 +1098,8 @@ export function makefileText(text) {
 // makefiles of make, the package.json script npm, yarn, pnpm or bun runs, a
 // script handed to a shell or to source, or an executable run by its path.
 // An agent can write such a file with an editor tool this guard never sees.
-export function executedScript(tokens) {
-    const program = shellExecutable(tokens[0]);
+export function executedScript(tokens, posix = true) {
+    const program = shellExecutable(unescapeNonPosix(tokens[0], posix));
     const args = tokens.slice(1);
     if (program === 'make' || program === 'gmake') {
         const paths = [];
@@ -1199,7 +1206,34 @@ export function executedScript(tokens) {
         }
         return null;
     }
-    return String(tokens[0] ?? '').includes('/') ? { kind: 'files', paths: [tokens[0]], shebang: true, label: tokens[0] } : null;
+    if (program === 'powershell' || program === 'pwsh') {
+        for (let i = 0; i < args.length; i += 1) {
+            const arg = unescapeNonPosix(args[i], posix);
+            if (/^[-/](?:c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::|$)/i.test(arg)) {
+                return null;
+            }
+            const match = /^[-/](?:f|fi|fil|file)(?::(.*))?$/i.exec(arg);
+            if (!match) continue;
+            const target = match[1] !== undefined ? match[1] : args[i + 1];
+            if (!target || target === '-') return null;
+            const normalized = posix ? target : target.replaceAll('\\', '/');
+            return { kind: 'files', paths: [normalized], label: `${program} ${target}` };
+        }
+        return null;
+    }
+    if (!posix && program === 'call') {
+        const target = args.find((arg) => arg && !arg.startsWith('/') && !arg.startsWith(':'));
+        if (target && (/[\\/]/.test(target) || /\.(?:bat|cmd|ps1)$/i.test(target))) {
+            return { kind: 'files', paths: [target.replaceAll('\\', '/')], label: `call ${target}` };
+        }
+        return null;
+    }
+    const first = String(tokens[0] ?? '');
+    if (first.includes('/')) return { kind: 'files', paths: [first], shebang: true, label: first };
+    if (!posix && (first.includes('\\') || /\.(?:bat|cmd|ps1)$/i.test(first))) {
+        return { kind: 'files', paths: [first.replaceAll('\\', '/')], shebang: true, label: first };
+    }
+    return null;
 }
 
 // The commands find and xargs run, as words: what follows each -exec, -execdir,
@@ -1249,6 +1283,22 @@ function decodePowerShellEncodedCommand(value) {
     const bytes = Buffer.from(cleaned, 'base64');
     if (bytes.length < 2 || bytes.length % 2 !== 0) return null;
     return bytes.toString('utf16le').replace(/^\uFEFF/, '');
+}
+
+const POWERSHELL_ENCODED_FLAG = /^[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::(.*))?$/i;
+
+export function hasUndecodablePowerShellEncodedCommand(program, args) {
+    if (program !== 'powershell' && program !== 'pwsh') return false;
+    for (let at = 0; at < args.length; at += 1) {
+        const arg = args[at];
+        if (/^[-/](?:c|co|com|comm|comma|comman|command|f|fi|fil|file)(?::|$)/i.test(arg)) return false;
+        const match = POWERSHELL_ENCODED_FLAG.exec(arg);
+        if (match) {
+            const b64 = match[1] !== undefined ? match[1] : args[at + 1];
+            return decodePowerShellEncodedCommand(b64) === null;
+        }
+    }
+    return false;
 }
 
 // Command text run by Windows cmd (/c, /k) or PowerShell (-c, -Command,

@@ -2220,3 +2220,15 @@ export function shellWords(s, limit = Infinity, { escape = true, memo = null } =
     if (started) out.push(word);
     return out;
 }
+
+export function unescapeNonPosix(word, isPosix) {
+    const text = String(word || '');
+    if (isPosix) return text;
+    return text
+        .replace(/`u\{([0-9a-fA-F]{1,6})\}/g, (match, hex) => {
+            const code = parseInt(hex, 16);
+            return code <= 0x10ffff ? String.fromCodePoint(code) : match;
+        })
+        .replace(/`/g, '')
+        .replace(/(?<!\[)\^(.)/g, '$1');
+}

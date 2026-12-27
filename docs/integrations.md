@@ -91,6 +91,40 @@ it. Under `clean` those changes are notices and the check passes; under
 from its owner through CI scripts that the npm package does not carry and the
 action never runs ([docs/policy.md](policy.md#owner-authorization-in-ci)).
 
+### Delegating instruction and policy reviews to CODEOWNERS
+
+If your team enforces approval on `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/**`,
+and `.aimhooman.json` with GitHub `CODEOWNERS` and branch-protection required
+reviewers, set `advisory-reviews: true` (or pass `--advisory-reviews` to
+`aimhooman check`):
+
+```yaml
+      - uses: rmyndharis/aimhooman@v0.8.0
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          advisory-reviews: true
+```
+
+```text
+# .github/CODEOWNERS
+/AGENTS.md                      @your-org/platform-owners
+/CLAUDE.md                      @your-org/platform-owners
+/.aimhooman.json                @your-org/platform-owners
+/.cursor/rules/                 @your-org/platform-owners
+/.github/copilot-instructions.md @your-org/platform-owners
+```
+
+With `advisory-reviews: true`, findings whose matched rules are all in
+`ambiguous-instructions` or `policy-config` still appear in CI logs and `--json`
+output, while returning exit `0` so GitHub branch protection gates the merge on
+the `CODEOWNERS` approval. Findings in `ephemeral-state`, `local-settings`,
+`ai-attribution`, and `ai-marker` (including any multi-rule finding that mixes a
+hard block with an instruction or policy path) still fail the check with exit
+`10`. Without `advisory-reviews: true` (the default `false`), `action.yml`
+keeps `profile: strict` and `aimhooman check --profile compliance` still exits
+`11` on review findings.
+
 Pinning the action tag (`@v0.8.0`) pins both the action and the CLI: the action
 runs the bundled zero-dependency CLI directly with no network install. Set
 `version:` under `with:` (for example `version: 0.8.0`) only when you want a
