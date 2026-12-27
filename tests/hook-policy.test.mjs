@@ -691,10 +691,12 @@ function timed(work) {
     return Math.min(performance.now() - clock, (user + system) / 1000 + PROCESSOR_STEP);
 }
 
-// How many pieces of the reference work a row may take. The rows take up to 21. One written for
-// a slowness took 54 or more in the code that had it, one of them only with coverage, which is
-// how CI runs them.
-const ROW_LIMIT = 34;
+// How many pieces of the reference work a row may take. The rows take up to 27 on Linux and
+// macOS and up to 31 on Windows, where the machines differ more. One written for a slowness
+// took 54 or more in the code that had it, one of them only with coverage, which is how CI runs
+// them. A row over the limit is not timed again: the engine has compiled the code by then, and
+// a slow row can pass.
+const ROW_LIMIT = process.platform === 'win32' ? 44 : 34;
 
 test('large commands are decided in time proportional to their length', async (t) => {
     const slow = [];
