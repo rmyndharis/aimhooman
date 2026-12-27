@@ -87,7 +87,7 @@ test('non-shell pre-tool-use skips heavy parser modules in isolated process and 
     assert.equal(cliChild.stdout, '');
 });
 
-test('non-shell hook pre-tool-use fast-path latency stays under 25ms', async () => {
+test('non-shell hook pre-tool-use fast-path latency stays under 25ms', async (t) => {
     const payload = JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'README.md' } });
     const inProcSamples = [];
     for (let i = 0; i < 7; i++) {
@@ -100,23 +100,35 @@ test('non-shell hook pre-tool-use fast-path latency stays under 25ms', async () 
     }
     assert.ok(median(inProcSamples) < 25, `in-process median ${median(inProcSamples)}ms >= 25ms`);
 
-    // Measure subprocess overhead relative to bare `node -e ""` to exclude OS spawn baseline jitter.
+    // Strip NODE_V8_COVERAGE so subprocess timing measures production startup rather than
+    // V8 coverage JSON serialization (tests 1 and 4 still cover bin/aimhooman.mjs and hook-entry.mjs).
+    const benchEnv = { ...process.env };
+    delete benchEnv.NODE_V8_COVERAGE;
+
+    // Measure subprocess overhead relative to bare ESM node with symmetric stdin pipe setup.
     const measureSpawn = (args, input) => {
         const start = performance.now();
-        const res = spawnSync(process.execPath, args, { input, encoding: 'utf8' });
+        const res = spawnSync(process.execPath, args, { input, encoding: 'utf8', env: benchEnv });
         const elapsed = performance.now() - start;
         assert.equal(res.status, 0, res.stderr);
         return elapsed;
     };
+    const bareArgs = ['--input-type=module', '-e', ''];
+    const hookArgs = [CLI, 'hook', 'pre-tool-use'];
+    measureSpawn(bareArgs, '');
+    measureSpawn(hookArgs, payload);
+
     const bareSamples = [];
     const hookSamples = [];
     for (let i = 0; i < 7; i++) {
-        bareSamples.push(measureSpawn(['-e', ''], undefined));
-        hookSamples.push(measureSpawn([CLI, 'hook', 'pre-tool-use'], payload));
+        bareSamples.push(measureSpawn(bareArgs, ''));
+        hookSamples.push(measureSpawn(hookArgs, payload));
     }
-    const delta = median(hookSamples) - median(bareSamples);
-    // Windows runners add ~10-20ms of extra ESM/stat overhead under V8 coverage on Node 22;
-    // eager loading of shell-parse.mjs + cli.mjs adds 60-120ms+, so 50ms still catches regressions.
+    // Use the fastest sample of each to exclude transient OS scheduling spikes under parallel CI runs.
+    const bareMin = Math.min(...bareSamples);
+    const hookMin = Math.min(...hookSamples);
+    const delta = hookMin - bareMin;
+    t.diagnostic(`fast-path subprocess min: hook=${hookMin.toFixed(2)}ms bare=${bareMin.toFixed(2)}ms delta=${delta.toFixed(2)}ms`);
     const deltaLimit = process.platform === 'win32' ? 50 : 25;
     assert.ok(delta < deltaLimit, `subprocess delta over bare node was ${delta.toFixed(2)}ms (>= ${deltaLimit}ms)`);
 });
