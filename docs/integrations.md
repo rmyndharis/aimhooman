@@ -14,7 +14,7 @@ aimhooman straight from Git. Add this to `.pre-commit-config.yaml` and run
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
   - repo: https://github.com/rmyndharis/aimhooman
-    rev: v0.7.3
+    rev: v0.8.0
     hooks:
       - id: aimhooman
         stages: [pre-commit]
@@ -29,9 +29,8 @@ Attribution lives in the message, so without `aimhooman-message` and the
 `commit-msg` hook type a `Co-authored-by:` line for an AI tool goes through. The
 check does not edit the message: it refuses the commit and names the line.
 
-`aimhooman-message` ships in the releases after 0.7.3. With `rev` at 0.7.3 or
-older, leave that entry out: pre-commit refuses a hook id the pinned revision
-does not have.
+`aimhooman-message` needs 0.8.0 or later. With `rev` at an older tag, leave
+that entry out: pre-commit refuses a hook id the pinned revision does not have.
 
 Any non-zero exit fails a hook: 10 for a policy violation, 11 for a
 review-required finding on a non-clean profile, 20 for a usage or configuration
@@ -65,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: rmyndharis/aimhooman@v0.7.3
+      - uses: rmyndharis/aimhooman@v0.8.0
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
@@ -92,9 +91,9 @@ it. Under `clean` those changes are notices and the check passes; under
 from its owner through CI scripts that the npm package does not carry and the
 action never runs ([docs/policy.md](policy.md#owner-authorization-in-ci)).
 
-Pinning the action tag (`@v0.7.3`) pins both the action and the CLI: the action
+Pinning the action tag (`@v0.8.0`) pins both the action and the CLI: the action
 runs the bundled zero-dependency CLI directly with no network install. Set
-`version:` under `with:` (for example `version: 0.7.3`) only when you want a
+`version:` under `with:` (for example `version: 0.8.0`) only when you want a
 specific npm version installed instead.
 
 For `push` events, use `base: ${{ github.event.before }}` and
