@@ -181,7 +181,7 @@
     {
         "id": "crush.session-state",
         "version": 1,
-        "provider": "generic",
+        "provider": "crush",
         "category": "ephemeral-state",
         "confidence": "high",
         "kind": "path",

@@ -21,6 +21,7 @@ const providerTerms = new Map([
     ['copilot', '.copilot'],
     ['cursor', '.cursor'],
     ['aider', 'aider'],
+    ['crush', '.crush'],
     ['specstory', '.specstory'],
     ['continue', '.continue'],
     ['playwright-mcp', '.playwright-mcp'],
@@ -74,7 +75,7 @@ test('host registry paths exist and the generated support table is current', () 
         ids.add(host.id);
         assert.match(host.spec, /^https:\/\//);
         assert.ok(host.files.length > 0);
-        assert.equal(host.check_level, 'static');
+        assert.ok(['static', 'live'].includes(host.check_level), `${host.id}: unexpected check_level ${host.check_level}`);
         assert.match(host.last_checked, /^\d{4}-\d{2}-\d{2}$/);
         assert.equal(typeof host.version_checked, 'string');
         assert.ok(host.version_checked.length > 0);

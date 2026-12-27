@@ -1,14 +1,14 @@
 {
     "schema_version": 1,
-    "last_checked": "2026-07-15",
+    "last_checked": "2026-12-27",
     "hosts": [
         {
             "id": "claude-code",
             "name": "Claude Code",
             "tier": "plugin",
-            "version_checked": "web spec (unversioned)",
-            "check_level": "static",
-            "last_checked": "2026-07-15",
+            "version_checked": "2.1.358 (claude plugin validate)",
+            "check_level": "live",
+            "last_checked": "2026-12-27",
             "files": [
                 ".claude-plugin/plugin.json",
                 ".claude-plugin/marketplace.json",
