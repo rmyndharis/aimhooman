@@ -5,6 +5,42 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- When `strict` is active, managed Git hooks fail closed with exit `20` if the pinned `$AIMHOOMAN_NODE` binary is missing, regardless of `PATH`; `clean` and `compliance` still fall back to `node` on `PATH`. The hook shim also strips trailing `\r` from `MERGE_HEAD` lines and checks the `version: 2` plus 64-hex fingerprint header on the installed guard.
+- The `PreToolUse` agent guard tracks every Git target directory (`cd`, `git -C`, and nested scripts) so configured risky Git settings are checked for every target repository, and blocks `GIT_DIR`, `GIT_CONFIG*`, `-c include.path`, and `-c includeIf.*` even on read-only Git verbs like `git status` and `git log`.
+- Script inspection in the `PreToolUse` guard tracks visited files to stop recursion cycles, follows nested script calls up to depth 4, and fails closed on `strict` when a script exceeds the size or depth limit.
+- `.aimhooman.json` policy-change checks handle lexical pathspecs (`:(icase)`, exclude-only pathspecs, wildcards followed by `/../`, trailing slashes on regular files, and symlinks), inspect `rm`, `mv`, `update-index`, `apply --cached/--index`, `checkout <rev> --`, `restore --staged --source`, and `reset <rev> --` using exact long-option prefix tables, and detect `shutil.*`, `fs.cpSync`, `fs.linkSync`, positional `patch`, and `ex` writes without relying on raw `of=` matches.
+- Non-POSIX shell commands (`powershell`, `pwsh`, `cmd`, `fish`) unescape cmd carets (`^`) and PowerShell backticks (`` ` ``) before classifying Git flags, block dynamic launchers (`iex`, `icm`, `Start-Process`, `call`, `%VAR%`, `!VAR!`), fail closed on undecodable PowerShell `-EncodedCommand` payloads, and inspect `.ps1`, `.bat`, and `.cmd` scripts referenced directly or via `-File`.
+- Merge and index scans evaluate pairwise `merge-base --all` across merge parents (with fallbacks for unrelated histories and shallow clones), align staged `MERGE_HEAD` scans including `--ours` conflict resolutions and strict policies on `MERGE_HEAD`, and report `missing-object` and `unexpected-object` failures instead of skipping silently.
+- `precommit-clean.json` digests include `HEAD`, `overrides.json`, and local rule packs so cached clean markers invalidate when rules or overrides change; `reviews-shown.json` clears only when the tree matches, and `refused-commits` is capped at 1,000 entries.
+- Per-parse shell analysis state lives inside a per-call `ParseContext` instead of module globals, so a `vm.Script` timeout cannot leak partial state into subsequent checks.
+
+### Added
+
+- `aimhooman check --advisory-reviews` and the `advisory-reviews: true` input on `action.yml` (default `'false'`) keep findings whose matched rules are all in `ambiguous-instructions` or `policy-config` in stderr and `--json` output while exiting `0`, for teams gating `AGENTS.md`, `CLAUDE.md`, and `.aimhooman.json` through `CODEOWNERS` and required reviewers. Findings in `ephemeral-state`, `local-settings`, `ai-attribution`, and `ai-marker` (and mixed-rule findings) still exit `10`.
+- Dot-prefixed editor rule paths in `rules/paths.json` match case-insensitively and cover `.agents/rules/**`, `.devin/rules/**`, and `.gemini/settings.json` without affecting docs paths such as `docs/claude.md` or `website/content/blog/agents.md`.
+- Expanded `attribution.generated-with`, `attribution.copilot-coauthor`, `attribution.tool-trailer`, and `attribution.ai-noreply` in `rules/attribution.json` (including trailing punctuation after parenthesized URLs and hyphenated model suffixes), and updated `MESSAGE_ANCHOR_ERE` to match.
+
+### Changed
+
+- `bin/aimhooman.mjs` routes `hook` events through `src/hook-entry.mjs` with bounded stdin reads and host deadline timeouts (`AIMHOOMAN_HOOK_SECONDS || 60`), so non-shell `PreToolUse` calls (`Read`, `Edit`, `Write`, `Grep`, `Glob`) exit without loading `src/cli.mjs`, `src/hook.mjs`, or the shell parser.
+- On `clean` and `compliance`, the `PreToolUse` agent guard allows ordinary non-Git commands (`ls`, `dir`, `Get-ChildItem`, `npm test`) and safe pipelines in `powershell`, `pwsh`, `cmd`, and `fish`, and allows plain `npm test && git push origin main` chains when managed ref hooks are active and no hook, config, or policy-transition risk applies. `strict` keeps failing closed on non-POSIX shells and prefix chains before ref mutations.
+- `marker.corner-cut` and `marker.ai-authored` in `rules/markers.json` anchor to code comments while keeping `out/**` and `target/**` root-only so paths like `src/out/json.js` stay scanned.
+- Split `src/shell-parse.mjs` into `src/shell/lex.mjs`, `src/shell/expand.mjs`, `src/shell/git-classify.mjs`, `src/shell/tamper.mjs`, and `src/shell/interpreters.mjs` with zero circular imports and unchanged public exports.
+- Mode-only diffs (such as `chmod +x`) skip full-file content re-scans while still running path rules.
+- Assigned `crush.session-state` its own `crush` provider in `rules/paths.json`, added `.crush/` examples to the synced host ruleset copies, and recorded live `claude plugin validate` verification in `docs/hosts.json`.
+- Scoped `npm test` and `npm run test:coverage` to `tests/*.test.mjs`, enforced per-file coverage thresholds on the five release scripts, added `scripts/sync-hosts.mjs --check` to `npm run check`, and checked packaged tarball paths in `scripts/package-manifest.mjs` using the built-in `Engine` path rules.
+
+### Fixed
+
+- `init` preserves a local `strict` profile floor when validating local rule packs, restores `.legacy` hooks on local rollback without clobbering pre-existing `config.json`, and avoids writing `[include]`-inherited `core.hooksPath` values into `~/.gitconfig` on global rollback.
+- `uninstall --purge-state` keeps state directories, message backups, and temp indexes intact when a restore fails; `doctor` compares `newMode` when checking duplicate review overrides; `fix` checks UTF-8 validity on `strict` preview, restores pre-existing `.aimhooman-bak` files on write failure, and forwards `overrideHead`; `override remove --scope` filters by scope and `override list` prints scope and `oldObjectId`; `pushcheck` and `refcheck` split CRLF input lines cleanly.
+- Lock acquisition and cleanup handle Windows `EPERM` pending-delete races in `src/atomic-write.mjs` and record host and PID-namespace metadata for safe `ESRCH` reclaim before `staleMs`.
+- `.git/info/exclude` writes preserve existing CRLF line endings and emit intermediate `!` directories for nested `except` rules; `src/git-path.mjs` normalizes `a//b` and `a/./b`; `src/state.mjs` accepts UTC `23:59:60` leap seconds; `src/scan-session.mjs` decodes odd-byte UTF-16LE/BE files without throwing; `parseHistoryRange()` rejects malformed 4-dot ranges like `a....b`; `emitAdvisory()` includes top-level `additionalContext` alongside `hookSpecificOutput`.
+
 ## [0.8.0] - 2026-12-27
 
 ### Security
