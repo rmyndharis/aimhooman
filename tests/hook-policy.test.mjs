@@ -676,6 +676,11 @@ function referenceWork() {
     return text.replace(/[a-z]+/g, 'x').length + words.join(' ').toUpperCase().length;
 }
 
+// Windows counts processor time in steps of 15.6 ms, and one step is added to it there. Without
+// it a piece of the reference work that takes 28 ms can read as 16, and the rows beside it get
+// half their limit.
+const PROCESSOR_STEP = process.platform === 'win32' ? 16 : 0;
+
 // The lesser of the clock and the processor time: on a busy machine the clock also counts
 // the wait for a core, and the processor time the threads that work beside the parser.
 function timed(work) {
@@ -683,7 +688,7 @@ function timed(work) {
     const started = process.cpuUsage();
     work();
     const { user, system } = process.cpuUsage(started);
-    return Math.min(performance.now() - clock, (user + system) / 1000);
+    return Math.min(performance.now() - clock, (user + system) / 1000 + PROCESSOR_STEP);
 }
 
 // How many pieces of the reference work a row may take. The rows take up to 21. One written for
@@ -703,9 +708,10 @@ test('large commands are decided in time proportional to their length', async (t
         const ms = timed(() => read(command));
         // The reference work on either side of the row, and the slower of the two.
         const after = reference();
-        const share = ms / (room * ROW_LIMIT * Math.max(before, after));
+        const piece = Math.max(before, after);
+        const share = ms / (room * ROW_LIMIT * piece);
         before = after;
-        const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit`;
+        const told = `${JSON.stringify(command.slice(0, 12))} x ${command.length} took ${Math.round(ms)} ms, ${share.toFixed(2)} of its limit, with ${Math.round(piece)} ms for a piece of the reference work`;
         if (share > worst.share) worst = { share, told };
         if (share >= 1) slow.push(told);
     };
