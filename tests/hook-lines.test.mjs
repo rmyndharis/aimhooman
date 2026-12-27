@@ -629,8 +629,9 @@ test('a find from a directory above the one it runs in reaches its .git, and one
 test('what aimhooman keeps in its state directory is one of the names a find can reach', async () => {
     // Every name the sources join to the state directory, but a lock that lives for a moment.
     const names = new Set();
-    for (const file of readdirSync(join(process.cwd(), 'src'))) {
-        for (const [, name] of readFileSync(join(process.cwd(), 'src', file), 'utf8').matchAll(/stateDir, '([^']+)'/g)) {
+    for (const entry of readdirSync(join(process.cwd(), 'src'), { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
+        for (const [, name] of readFileSync(join(entry.parentPath, entry.name), 'utf8').matchAll(/stateDir, '([^']+)'/g)) {
             if (!name.endsWith('.lock')) names.add(name);
         }
     }
