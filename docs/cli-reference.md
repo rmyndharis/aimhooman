@@ -92,7 +92,13 @@ through, and `strict` stops it until the guard is reinstalled or removed.
 ## Commands
 
 `check` accepts one Git target (`--staged`, `--tracked`, `--commit <rev>`, or
-`--range <base>...<head>`), plus `--message <file>`, `--profile`, and `--json`.
+`--range <base>...<head>`), plus `--message <file>`, `--profile`, `--advisory-reviews`,
+and `--json`. With `--advisory-reviews`, findings whose matched rules are all in
+`ambiguous-instructions` or `policy-config` still appear in stderr and `--json` output
+while returning exit `0` — intended for CI workflows that gate `AGENTS.md`, `CLAUDE.md`,
+and `.aimhooman.json` via `CODEOWNERS` and required reviewers. Findings in
+`ephemeral-state`, `local-settings`, `ai-attribution`, and `ai-marker` (and any finding
+mixing a hard block with an instruction or policy rule) still fail with exit `10`.
 Commit and range targets read commit messages from Git automatically. A range scans each
 introduced commit, so a bad file added and deleted before the endpoint is still reported.
 Use an all-zero object ID as the base when there is no prior commit; this includes the root

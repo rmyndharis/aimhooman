@@ -119,6 +119,14 @@ Claude Code runs the plugin hook every session; Codex after you trust the hooks 
 `/hooks`; Copilot's repository hook needs `aimhooman` on `PATH`. None replaces the Git
 guard from `aimhooman init` — full matrix: [docs/design/agent-portability.md](docs/design/agent-portability.md).
 
+The `PreToolUse` agent guard models POSIX shells (`bash`, `sh`, `zsh`) in full. For
+non-POSIX executors (`powershell`, `pwsh`, `cmd`, `fish`), `clean` and `compliance`
+allow ordinary non-Git commands (`ls`, `dir`, `Get-ChildItem`, `npm test`) while still
+blocking `--no-verify`, `core.hooksPath`, hook/state tampering, configured risky Git
+settings, and risky or unverified Git operations; `strict` fails closed on non-POSIX
+executors because it cannot prove shell safety across non-POSIX syntax (details in
+[docs/faq.md](docs/faq.md)).
+
 | Host | File |
 | --- | --- |
 | Claude Code / Codex | `.claude-plugin/` / `.codex-plugin/` + `hooks/hooks.json` |

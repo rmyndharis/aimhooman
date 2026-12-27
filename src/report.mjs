@@ -111,12 +111,28 @@ export function exitCode(findings, profile, complete = true, {
     failClosedIncomplete = false,
     incompleteReasons = [],
     advisoryReviews = false,
+    advisoryCategories = null,
 } = {}) {
+    const delegated = advisoryCategories ? new Set(advisoryCategories) : null;
+    const isDelegated = (finding) => {
+        if (!delegated || !delegated.size) return false;
+        const categories = finding?.matchedRules?.length
+            ? finding.matchedRules.map((match) => match?.category)
+            : finding?.category ? [finding.category] : [];
+        return categories.length > 0 && categories.every((category) => category && delegated.has(category));
+    };
     let block = false;
     let review = false;
+    const blockingReviews = [];
     for (const f of findings) {
-        if (f.decision === 'block') block = true;
-        else if (f.decision === 'review') review = true;
+        if (isDelegated(f)) continue;
+        const hasBlock = f.decision === 'block'
+            || (delegated && Array.isArray(f.matchedRules) && f.matchedRules.some((m) => m?.decision === 'block'));
+        if (hasBlock) block = true;
+        else if (f.decision === 'review') {
+            review = true;
+            blockingReviews.push(f);
+        }
     }
     if (block) return 10;
     if (!complete && (profile === 'strict' || failClosedIncomplete)) {
@@ -127,7 +143,7 @@ export function exitCode(findings, profile, complete = true, {
     // `check` reports a review off clean as 11. The commit hooks pass
     // advisoryReviews: there a review stops only on strict, as pre-commit does.
     const stops = (scanProfile) => (advisoryReviews ? scanProfile === 'strict' : scanProfile !== 'clean');
-    if (review && findings.some((finding) => stops(finding.scanProfile || profile))) return 11;
+    if (review && blockingReviews.some((finding) => stops(finding.scanProfile || profile))) return 11;
     return 0;
 }
 

@@ -11,6 +11,10 @@ inputs:
     description: policy profile to enforce; strict works in any repository, while clean or compliance must match the profile committed in .aimhooman.json (clean when none is committed)
     required: false
     default: strict
+  advisory-reviews:
+    description: treat findings whose rules are all in ambiguous-instructions or policy-config as advisory (exit 0 while keeping them in stderr/JSON output), for teams gating those paths via CODEOWNERS and required reviewers; ephemeral-state, local-settings, ai-attribution, and ai-marker still fail the check
+    required: false
+    default: 'false'
   version:
     description: optional aimhooman npm version to install instead of running the CLI bundled with this action tag
     required: false
@@ -51,16 +55,24 @@ runs:
           echo "aimhooman: $HEAD adds no commits outside $DEFAULT_BRANCH"
           exit 0
         fi
+        ADVISORY_FLAG=""
+        if [ "${ADVISORY_REVIEWS:-false}" = "true" ]; then
+          ADVISORY_FLAG="--advisory-reviews"
+        elif [ "${ADVISORY_REVIEWS:-false}" != "false" ]; then
+          echo "aimhooman: advisory-reviews must be 'true' or 'false' (got '${ADVISORY_REVIEWS}')" >&2
+          exit 20
+        fi
         if [ -n "${AIMHOOMAN_VERSION:-}" ]; then
-          aimhooman check --range "$BASE...$HEAD" --profile "$PROFILE"
+          aimhooman check --range "$BASE...$HEAD" --profile "$PROFILE" ${ADVISORY_FLAG:+"$ADVISORY_FLAG"}
         else
-          node "$GITHUB_ACTION_PATH/bin/aimhooman.mjs" check --range "$BASE...$HEAD" --profile "$PROFILE"
+          node "$GITHUB_ACTION_PATH/bin/aimhooman.mjs" check --range "$BASE...$HEAD" --profile "$PROFILE" ${ADVISORY_FLAG:+"$ADVISORY_FLAG"}
         fi
       shell: bash
       env:
         BASE: ${{ inputs.base }}
         HEAD: ${{ inputs.head }}
         PROFILE: ${{ inputs.profile }}
+        ADVISORY_REVIEWS: ${{ inputs.advisory-reviews }}
         AIMHOOMAN_VERSION: ${{ inputs.version }}
         REF_NAME: ${{ github.ref_name }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
