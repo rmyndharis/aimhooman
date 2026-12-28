@@ -620,3 +620,35 @@ test('normalizeGitPath collapses repeated slashes and dot segments', () => {
     assert.equal(normalizeGitPath('a/.'), 'a');
     assert.equal(normalizeOverrideTarget('./src//nested/./file.txt/.'), 'src/nested/file.txt');
 });
+
+test('saveOverrides rejects explicit undefined required binding fields', () => {
+    const root = mkdtempSync(join(tmpdir(), 'aim-state-undef-binding-'));
+    const state = join(root, 'state');
+    try {
+        assert.throws(() => saveOverrides(state, {
+            allow: [{
+                target: 'AGENTS.md',
+                scope: 'reviewed-instruction',
+                head: undefined,
+                transition: 'staged',
+                newObjectId: 'a'.repeat(40),
+                newMode: '100644',
+            }],
+            deny: [],
+        }), /head is required/);
+        assert.throws(() => saveOverrides(state, {
+            allow: [{
+                target: '.aimhooman.json',
+                scope: 'policy-migration',
+                head: 'a'.repeat(40),
+                transition: 'staged',
+                oldObjectId: undefined,
+                newObjectId: 'b'.repeat(40),
+                newMode: '100644',
+            }],
+            deny: [],
+        }), /oldObjectId is required/);
+    } finally {
+        rmSync(root, { recursive: true, force: true });
+    }
+});

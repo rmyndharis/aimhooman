@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWrite } from './atomic-write.mjs';
+import { atomicWrite, withLock } from './atomic-write.mjs';
 import { gitEnvironment, childLimit } from './git-environment.mjs';
 import {
     GitRevisionError,
@@ -232,28 +232,30 @@ function refusedCommits(repo) {
 }
 function recordRefusedCommit(repo, revision) {
     try {
-        const existing = readRefusedCommitsList(repo);
-        if (existing.length > 0
-            && existing[existing.length - 1] === revision
-            && existing.length <= MAX_REFUSED_COMMITS
-            && new Set(existing).size === existing.length) {
-            return;
-        }
-        const unique = [];
-        const seen = new Set();
-        for (let index = existing.length - 1; index >= 0; index -= 1) {
-            const item = existing[index];
-            if (item === revision || seen.has(item)) continue;
-            seen.add(item);
-            unique.push(item);
-        }
-        unique.reverse();
-        unique.push(revision);
-        const capped = unique.length > MAX_REFUSED_COMMITS
-            ? unique.slice(unique.length - MAX_REFUSED_COMMITS)
-            : unique;
         mkdirSync(repo.stateDir, { recursive: true });
-        atomicWrite(join(repo.stateDir, 'refused-commits'), `${capped.join('\n')}\n`);
+        withLock(join(repo.stateDir, 'refused-commits.lock'), () => {
+            const existing = readRefusedCommitsList(repo);
+            if (existing.length > 0
+                && existing[existing.length - 1] === revision
+                && existing.length <= MAX_REFUSED_COMMITS
+                && new Set(existing).size === existing.length) {
+                return;
+            }
+            const unique = [];
+            const seen = new Set();
+            for (let index = existing.length - 1; index >= 0; index -= 1) {
+                const item = existing[index];
+                if (item === revision || seen.has(item)) continue;
+                seen.add(item);
+                unique.push(item);
+            }
+            unique.reverse();
+            unique.push(revision);
+            const capped = unique.length > MAX_REFUSED_COMMITS
+                ? unique.slice(unique.length - MAX_REFUSED_COMMITS)
+                : unique;
+            atomicWrite(join(repo.stateDir, 'refused-commits'), `${capped.join('\n')}\n`);
+        });
     } catch {
         // best effort; the committer check in authoredHere still applies
     }

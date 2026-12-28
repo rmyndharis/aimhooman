@@ -18,7 +18,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
-import { atomicWrite, precedes, removeTransient, withLock } from '../src/atomic-write.mjs';
+import { atomicWrite, precedes, removeTransient, transient, withLock } from '../src/atomic-write.mjs';
 
 test('atomicWrite preserves the original and removes its temp after ENOSPC', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aim-atomic-enospc-'));
@@ -653,7 +653,7 @@ test('the bakery tiebreak orders equal tickets by code unit, not locale collatio
     assert.equal(precedes(self, { ...self }), false);
 });
 
-test('ESRCH fast-reclaims before staleMs only when host and PID namespace match', () => {
+test('ESRCH fast-reclaims before staleMs only when host, platform, and PID namespace match', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aim-lock-fast-reclaim-'));
     const lock = join(dir, 'state.lock');
     const queue = `${lock}.queue`;
@@ -661,6 +661,9 @@ test('ESRCH fast-reclaims before staleMs only when host and PID namespace match'
     const candidatePath = join(queue, `${token}.json`);
     const host = hostname();
     const pidNamespace = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : null;
+    const bootId = process.platform === 'linux'
+        ? (() => { try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; } })()
+        : null;
     const baseCandidate = {
         version: 1,
         pid: 2147483646,
@@ -672,8 +675,21 @@ test('ESRCH fast-reclaims before staleMs only when host and PID namespace match'
     try {
         mkdirSync(queue, { recursive: true });
 
-        // Legacy candidate without host/pidNamespace waits for staleMs.
+        // Legacy candidate without host/platform/pidNamespace waits for staleMs.
         writeFileSync(candidatePath, JSON.stringify(baseCandidate));
+        assert.throws(
+            () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
+            /cannot acquire state lock/,
+        );
+
+        // Candidate missing platform (or from another OS sharing hostname, e.g. Windows/WSL2) waits for staleMs.
+        writeFileSync(candidatePath, JSON.stringify({
+            ...baseCandidate,
+            host,
+            platform: process.platform === 'win32' ? 'linux' : 'win32',
+            ...(pidNamespace ? { pidNamespace } : {}),
+            ...(bootId ? { bootId } : {}),
+        }));
         assert.throws(
             () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
             /cannot acquire state lock/,
@@ -683,7 +699,9 @@ test('ESRCH fast-reclaims before staleMs only when host and PID namespace match'
         writeFileSync(candidatePath, JSON.stringify({
             ...baseCandidate,
             host: `${host}.other`,
+            platform: process.platform,
             ...(pidNamespace ? { pidNamespace } : {}),
+            ...(bootId ? { bootId } : {}),
         }));
         assert.throws(
             () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
@@ -694,7 +712,9 @@ test('ESRCH fast-reclaims before staleMs only when host and PID namespace match'
             writeFileSync(candidatePath, JSON.stringify({
                 ...baseCandidate,
                 host,
+                platform: process.platform,
                 pidNamespace: 'pid:[0]',
+                ...(bootId ? { bootId } : {}),
             }));
             assert.throws(
                 () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
@@ -702,16 +722,83 @@ test('ESRCH fast-reclaims before staleMs only when host and PID namespace match'
             );
         }
 
-        // Same host (and same PID namespace on Linux) with dead PID reclaims immediately before staleMs.
+        if (bootId) {
+            writeFileSync(candidatePath, JSON.stringify({
+                ...baseCandidate,
+                host,
+                platform: process.platform,
+                pidNamespace,
+                bootId: '00000000-0000-0000-0000-000000000000',
+            }));
+            assert.throws(
+                () => withLock(lock, () => 'acquired', { retries: 2, staleMs: 600_000, retryDelayMs: 1 }),
+                /cannot acquire state lock/,
+            );
+        }
+
+        // Same host, platform, and (on Linux) PID namespace + bootId with dead PID reclaims immediately before staleMs.
         writeFileSync(candidatePath, JSON.stringify({
             ...baseCandidate,
             host,
+            platform: process.platform,
             ...(pidNamespace ? { pidNamespace } : {}),
+            ...(bootId ? { bootId } : {}),
         }));
         assert.equal(
             withLock(lock, () => 'reclaimed', { retries: 1, staleMs: 600_000, retryDelayMs: 1 }),
             'reclaimed',
         );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('removeTransient closes leaked file descriptors before unlinking after vm timeout', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-transient-fd-'));
+    const target = join(dir, 'state.json');
+    const closed = [];
+    try {
+        globalThis.aimCutOffAtomic = () => atomicWrite(target, 'payload\n', {
+            operations: {
+                open: () => 999991,
+                write: () => { for (;;); },
+                close: (fd) => closed.push(fd),
+            },
+        });
+        assert.throws(
+            () => new Script('aimCutOffAtomic()').runInThisContext({ timeout: 50 }),
+            { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' },
+        );
+        removeTransient();
+        assert.deepEqual(closed, [999991]);
+        assert.equal(transient.size, 0);
+    } finally {
+        delete globalThis.aimCutOffAtomic;
+        removeTransient();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('withLock retries transient Windows EPERM on release unlink and cleans transient on mkdir failure', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-lock-retry-unlink-'));
+    try {
+        let attempts = 0;
+        const result = onWin32(() => withLock(join(dir, 'retry.lock'), () => 'ok', {
+            unlinkCandidate(path) {
+                attempts += 1;
+                if (attempts < 3) throw Object.assign(new Error('AV busy'), { code: 'EPERM' });
+                fs.unlinkSync(path);
+            },
+        }));
+        assert.equal(result, 'ok');
+        assert.equal(attempts, 3);
+
+        // Blocking queueDir with a regular file forces mkdirSync to throw EEXIST; transient must stay clean.
+        const blockedLock = join(dir, 'blocked.lock');
+        writeFileSync(`${blockedLock}.queue`, 'not-a-dir');
+        const beforeSize = transient.size;
+        assert.throws(() => withLock(blockedLock, () => 'never'));
+        assert.equal(transient.size, beforeSize);
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }

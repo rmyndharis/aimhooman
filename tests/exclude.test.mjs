@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { execFileSync, spawn } from 'node:child_process';
 import { defaultPatterns, applyExclude, inspectExclude, managedPatterns, patternsForRules, removeExclude } from '../src/exclude.mjs';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -284,6 +284,25 @@ withLock(lock, () => {
         });
     } finally {
         if (child.exitCode === null) child.kill();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('removeExclude is a no-op when no managed block is present', {
+    skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-exclude-noop-'));
+    const file = join(dir, 'exclude');
+    try {
+        writeFileSync(file, '# user entries\n*.log\n');
+        chmodSync(file, 0o444);
+        chmodSync(dir, 0o555);
+        // Would fail with EACCES if removeExclude attempted an atomic rewrite.
+        assert.doesNotThrow(() => removeExclude(file));
+        assert.equal(readFileSync(file, 'utf8'), '# user entries\n*.log\n');
+    } finally {
+        chmodSync(dir, 0o755);
+        chmodSync(file, 0o644);
         rmSync(dir, { recursive: true, force: true });
     }
 });

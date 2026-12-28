@@ -33,6 +33,7 @@ import {
     uninstallHooks,
 } from '../src/githooks.mjs';
 import { openRepo } from '../src/gitx.mjs';
+import { saveConfig } from '../src/state.mjs';
 
 const CLI = join(process.cwd(), 'bin/aimhooman.mjs');
 
@@ -4374,6 +4375,84 @@ test('pre-commit skips fast-exit and aimhooman_strict fails closed when MERGE_HE
             });
             assert.equal(crlfRes.status, 20, crlfRes.stderr);
             assert.match(crlfRes.stderr, /strict/);
+        });
+    } finally {
+        rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test('commit-msg yields fast path on dotfile or non-directory local rules, and non-regular hook paths are refused cleanly', () => {
+    const base = mkdtempSync(join(tmpdir(), 'aim-hooks-fastpath-hardening-'));
+    try {
+        isolatedGitConfig(base, () => {
+            const root = makeRepo(base);
+            const repo = openRepo(root);
+            const hooks = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks']);
+            // Directory at a hook path must decline with a warning rather than throwing EISDIR.
+            mkdirSync(join(hooks, 'pre-commit'), { recursive: true });
+            const refusedDir = installHooks(repo, CLI);
+            assert.deepEqual(refusedDir.installed, []);
+            assert.match(refusedDir.warnings.join('\n'), /not a regular file/);
+            rmSync(join(hooks, 'pre-commit'), { recursive: true, force: true });
+
+            // Same for global hooks directory.
+            const globalDir = join(base, 'global-hooks');
+            mkdirSync(join(globalDir, 'pre-commit'), { recursive: true });
+            const refusedGlobal = installGlobalHooks(CLI, { dir: globalDir });
+            assert.deepEqual(refusedGlobal.installed, []);
+            assert.match(refusedGlobal.warnings.join('\n'), /not a regular file/);
+            const uninstallGlobal = uninstallGlobalHooks({ dir: globalDir });
+            assert.match(uninstallGlobal.warnings.join('\n'), /not a regular file/);
+            rmSync(globalDir, { recursive: true, force: true });
+
+            // Dotfile local rule pack (.hidden.json) must prevent commit-msg fast-exit 0.
+            saveConfig(repo.stateDir, { profile: 'strict' });
+            installHooks(repo, CLI);
+            const rulesDir = join(repo.stateDir, 'rules');
+            mkdirSync(rulesDir, { recursive: true });
+            writeFileSync(join(rulesDir, '.hidden.json'), JSON.stringify([{
+                id: 'local.hidden-msg',
+                version: 1,
+                provider: 'local',
+                category: 'ai-attribution',
+                confidence: 'high',
+                kind: 'message',
+                match: { content: ['FORBIDDEN_MARKER_TOKEN'] },
+                actions: { clean: 'block', strict: 'block', compliance: 'block' },
+                reason: 'Blocked local marker.',
+            }]));
+            const msgFile = join(root, 'COMMIT_MSG');
+            writeFileSync(msgFile, 'feat: ordinary title\n\nFORBIDDEN_MARKER_TOKEN\n');
+            const msgRes = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'commit-msg')), shellArgumentPath(msgFile)], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.equal(msgRes.status, 10, msgRes.stderr);
+            assert.match(msgRes.stderr, /local\.hidden-msg/);
+
+            // Non-directory file at aimhooman/rules must also yield fast path and surface the rule error on strict.
+            rmSync(rulesDir, { recursive: true, force: true });
+            writeFileSync(rulesDir, 'not-a-directory');
+            writeFileSync(msgFile, 'feat: clean message\n');
+            const brokenRulesRes = spawnSync(HOOK_SHELL, [shellArgumentPath(join(hooks, 'commit-msg')), shellArgumentPath(msgFile)], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.notEqual(brokenRulesRes.status, 0, 'unreadable rules path must not fast-exit 0 on strict');
+            rmSync(rulesDir, { force: true });
+
+            // Stale pinned AIMHOOMAN_PATH without git still detects strict via caller PATH fallback.
+            const scriptPath = join(hooks, 'pre-commit');
+            const patched = readFileSync(scriptPath, 'utf8')
+                .replace(/^AIMHOOMAN_CLI=.*/m, `AIMHOOMAN_CLI=${JSON.stringify(join(base, 'missing-cli.mjs'))}`)
+                .replace(/^AIMHOOMAN_PATH=.*/m, "AIMHOOMAN_PATH='/nonexistent-aimhooman-path'");
+            writeFileSync(scriptPath, patched, { mode: 0o755 });
+            const stalePathRes = spawnSync(HOOK_SHELL, [shellArgumentPath(scriptPath)], {
+                cwd: root,
+                encoding: 'utf8',
+            });
+            assert.equal(stalePathRes.status, 20, stalePathRes.stderr);
+            assert.match(stalePathRes.stderr, /strict/);
         });
     } finally {
         rmSync(base, { recursive: true, force: true });
