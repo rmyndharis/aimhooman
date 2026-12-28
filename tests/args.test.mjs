@@ -25,4 +25,5 @@ test('argument parser rejects unknown, repeated, missing, and conflicting option
     assert.throws(() => parseArguments(['--profile', 'weak'], definition), /invalid value/);
     assert.throws(() => parseArguments(['one', 'two'], definition), /unexpected argument/);
     assert.throws(() => parseArguments(['--json', '--profile', '--json'], definition), /missing value/);
+    assert.throws(() => parseArguments(['--message', '--profile=strict'], definition), /missing value/);
 });

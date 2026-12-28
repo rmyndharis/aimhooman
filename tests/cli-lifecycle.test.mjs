@@ -2106,15 +2106,18 @@ test('init rollback leaves pre-existing config.json untouched on hook decline an
         const configPath = join(state, 'config.json');
         writeFileSync(configPath, rawConfig);
 
-        // Replace .git/info/exclude with a directory so applyExclude fails after installHooks and saveConfig run.
+        // Corrupt managed markers in regular .git/info/exclude so snapshotFile, installHooks,
+        // saveConfig, and .gitignore all succeed before applyExclude(repo.excludeFile) throws.
         const exclude = gitPath(rollbackRepo, 'info/exclude');
-        rmSync(exclude, { recursive: true, force: true });
-        mkdirSync(exclude, { recursive: true });
+        mkdirSync(join(rollbackRepo.root, '.git', 'info'), { recursive: true });
+        const brokenExclude = '# >>> aimhooman managed excludes (do not edit by hand)\n.claude.json\n';
+        writeFileSync(exclude, brokenExclude);
 
         const failed = run(rollbackRepo, ['init', '--profile', 'strict']);
         assert.equal(failed.status, 30, failed.stdout + failed.stderr);
         assert.match(failed.stderr, /prior files were restored/);
         assert.equal(readFileSync(configPath, 'utf8'), rawConfig);
+        assert.equal(readFileSync(exclude, 'utf8'), brokenExclude);
         assert.equal(readFileSync(hookLegacy, 'utf8'), rawHookLegacy);
         assert.equal(readFileSync(chainedLegacy, 'utf8'), rawChainedLegacy);
     } finally {
@@ -2133,12 +2136,14 @@ test('init --global rollback reads raw global config without writing included ho
         const rawGitconfig = `[include]\n\tpath = ${included.replace(/\\/g, '/')}\n`;
         writeFileSync(globalConfig, rawGitconfig);
 
-        // Make ~/.aimhooman/hooks/pre-commit a directory so installGlobalHooks fails before git config runs.
-        mkdirSync(join(globalAimHooks, 'pre-commit'), { recursive: true });
+        // Pre-create a stale lock file next to ~/.gitconfig so installGlobalHooks writes all 5
+        // dispatchers and then `git config --global` fails, exercising the post-install rollback.
+        writeFileSync(`${globalConfig}.lock`, 'held\n');
         const failed = run(repo, ['init', '--global', '--yes']);
         assert.equal(failed.status, 30, failed.stdout + failed.stderr);
         assert.doesNotMatch(failed.stderr, /rollback incomplete/);
         assert.equal(readFileSync(globalConfig, 'utf8'), rawGitconfig);
+        assert.equal(existsSync(join(globalAimHooks, 'pre-commit')), false, 'global hooks rolled back');
     } finally {
         cleanup(repo);
     }

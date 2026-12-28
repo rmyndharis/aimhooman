@@ -40,8 +40,12 @@ export function parseArguments(args, definition = {}) {
             if (value === undefined) {
                 value = args[++index];
                 // Only treat the next token as a missing value when it is itself a
-                // registered flag; otherwise accept it (e.g. --reason "- rotated key").
-                if (value === undefined || (value.startsWith('-') && byName.has(value))) {
+                // registered flag (including --flag=value form); otherwise accept it
+                // (e.g. --reason "- rotated key").
+                const nextFlag = value?.startsWith('-')
+                    ? (value.includes('=') ? value.slice(0, value.indexOf('=')) : value)
+                    : null;
+                if (value === undefined || (nextFlag && byName.has(nextFlag))) {
                     throw new ArgumentError(`missing value for ${name}`);
                 }
             }

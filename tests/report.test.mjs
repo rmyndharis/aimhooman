@@ -480,6 +480,29 @@ test('exitCode: advisoryCategories waives only findings whose matchedRules are a
     };
     assert.equal(exitCode([reviewWrappingBlock], 'compliance', true, opts), 10);
     assert.equal(exitCode([instReview, secretFinding], 'strict', true, opts), 10);
+    // An allowed non-delegated rule does not break delegation of an instruction block.
+    const allowedPlusDelegated = {
+        decision: 'block',
+        category: 'ambiguous-instructions',
+        matchedRules: [
+            { ruleId: 'claude.session-state', category: 'ephemeral-state', decision: 'allow' },
+            { ruleId: 'generic.agent-instructions', category: 'ambiguous-instructions', decision: 'block' },
+        ],
+    };
+    assert.equal(exitCode([allowedPlusDelegated], 'strict', true, opts), 0);
+    // A delegated block does not escalate a non-delegated review to exit 10.
+    const delegatedBlockPlusReview = {
+        decision: 'block',
+        category: 'ambiguous-instructions',
+        matchedRules: [
+            { ruleId: 'generic.agent-instructions', category: 'ambiguous-instructions', decision: 'block' },
+            { ruleId: 'local.docs-check', category: 'docs', decision: 'review' },
+        ],
+    };
+    assert.equal(exitCode([delegatedBlockPlusReview], 'strict', true, opts), 11);
+    assert.equal(exitCode([delegatedBlockPlusReview], 'clean', true, opts), 0);
+    // Empty advisoryCategories behaves identically to no delegation.
+    assert.equal(exitCode([instReview], 'compliance', true, { advisoryCategories: [] }), 11);
     // Existing advisoryReviews flag for hooks stays independent of category delegation.
     assert.equal(exitCode([markerReview], 'compliance', true, { advisoryReviews: true }), 0);
     assert.equal(exitCode([markerReview], 'strict', true, { advisoryReviews: true }), 11);

@@ -2821,3 +2821,72 @@ test('check --advisory-reviews delegates ambiguous-instructions and policy-confi
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('commitmsg drops findings from removed folded continuation lines and refcheck accepts symref-to-direct updates', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cli-folded-symref-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, 'README.md'), 'init\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+        run('init', ['--profile', 'clean'], dir);
+
+        const msgFile = join(dir, 'FOLDED_MSG');
+        writeFileSync(msgFile, 'Fix bug\n\nCo-authored-by: Claude\n  Signed-off-by: Claude <noreply@anthropic.com>\n');
+        const cleaned = result('commitmsg', [msgFile], dir);
+        assert.equal(cleaned.status, 0, cleaned.stderr);
+        assert.doesNotMatch(cleaned.stderr, /REVIEW/, 'stripped continuation line must not leave stale review findings');
+        assert.equal(readFileSync(msgFile, 'utf8').trim(), 'Fix bug');
+
+        // symref -> direct ref transition on a clean commit must pass refcheck rather than failing as malformed.
+        const headOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const refRes = spawnSync(process.execPath, [CLI, 'refcheck', 'prepared'], {
+            cwd: dir,
+            encoding: 'utf8',
+            input: `ref:refs/heads/main ${headOid} refs/heads/alias\n`,
+        });
+        assert.equal(refRes.status, 0, refRes.stderr);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('precommit on clean stops instead of falsely claiming unstage on --ours merge conflict', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cli-merge-ours-'));
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    try {
+        git('init', '-q');
+        git('config', 'user.email', 't@t');
+        git('config', 'user.name', 't');
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":0}\n');
+        git('add', '-f', '.claude/settings.local.json');
+        git('commit', '-q', '-m', 'base');
+        const main = git('branch', '--show-current');
+
+        git('checkout', '-q', '-b', 'side');
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":2}\n');
+        writeFileSync(join(dir, 'app.txt'), 'side\n');
+        git('add', '-f', '.claude/settings.local.json', 'app.txt');
+        git('commit', '-q', '-m', 'side');
+
+        git('checkout', '-q', main);
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":1}\n');
+        git('add', '-f', '.claude/settings.local.json');
+        git('commit', '-q', '-m', 'main');
+
+        run('init', ['--profile', 'clean'], dir);
+        assert.throws(() => git('merge', '--no-commit', 'side'));
+        git('checkout', '--ours', '.claude/settings.local.json');
+        git('add', '-f', '.claude/settings.local.json');
+
+        const pre = result('precommit', [], dir);
+        assert.equal(pre.status, 10, pre.stderr);
+        assert.doesNotMatch(pre.stderr, /unstaged 1 file/);
+        assert.match(pre.stderr, /cannot unstage.*matches HEAD/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

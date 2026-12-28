@@ -114,21 +114,26 @@ export function exitCode(findings, profile, complete = true, {
     advisoryCategories = null,
 } = {}) {
     const delegated = advisoryCategories ? new Set(advisoryCategories) : null;
-    const isDelegated = (finding) => {
-        if (!delegated || !delegated.size) return false;
-        const categories = finding?.matchedRules?.length
-            ? finding.matchedRules.map((match) => match?.category)
-            : finding?.category ? [finding.category] : [];
-        return categories.length > 0 && categories.every((category) => category && delegated.has(category));
-    };
+    const hasDelegated = Boolean(delegated && delegated.size > 0);
     let block = false;
     let review = false;
     const blockingReviews = [];
     for (const f of findings) {
-        if (isDelegated(f)) continue;
-        const hasBlock = f.decision === 'block'
-            || (delegated && Array.isArray(f.matchedRules) && f.matchedRules.some((m) => m?.decision === 'block'));
-        if (hasBlock) block = true;
+        if (hasDelegated && Array.isArray(f?.matchedRules) && f.matchedRules.length) {
+            const active = f.matchedRules.filter(
+                (m) => m?.decision !== 'allow' && !(m?.category && delegated.has(m.category)),
+            );
+            if (!active.length) continue;
+            const decisions = active.map((m) => m?.decision ?? f.decision);
+            if (decisions.includes('block')) block = true;
+            else if (decisions.includes('review')) {
+                review = true;
+                blockingReviews.push(f);
+            }
+            continue;
+        }
+        if (hasDelegated && f?.category && delegated.has(f.category)) continue;
+        if (f.decision === 'block') block = true;
         else if (f.decision === 'review') {
             review = true;
             blockingReviews.push(f);
