@@ -331,8 +331,10 @@ export function parentsDivergedOnPaths(repo, matchParent, diffParent, paths, cac
         baseDiffs.push({ changedInMatch, changedInDiff });
     }
     return paths.some((path) => (
-        baseDiffs.every(({ changedInDiff }) => changedInDiff.has(path))
-        && baseDiffs.some(({ changedInMatch }) => changedInMatch.has(path))
+        (baseDiffs.every(({ changedInDiff }) => changedInDiff.has(path))
+            && baseDiffs.some(({ changedInMatch }) => changedInMatch.has(path)))
+        || (baseDiffs.some(({ changedInDiff, changedInMatch }) => changedInDiff.has(path) && !changedInMatch.has(path))
+            && baseDiffs.some(({ changedInDiff, changedInMatch }) => changedInMatch.has(path) && !changedInDiff.has(path)))
     ));
 }
 

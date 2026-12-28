@@ -73,8 +73,9 @@ export class Engine {
                     && entry.newObjectId === context.objectId
                     && entry.newMode === context.mode;
             }
-            // Live-file review: exact in strict; path-anchored in clean/compliance.
-            return !strictReview
+            // Live-file review: exact in strict; path-anchored for live files in clean/compliance
+            // (never waives deleting the file).
+            return (!strictReview && context.objectId !== null)
                 || (entry.transition === context.transition
                     && entry.newObjectId === context.objectId
                     && entry.newMode === context.mode);

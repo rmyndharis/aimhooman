@@ -110,7 +110,6 @@ export function scanEntries(repo, engine, entries, options = {}) {
     const objectIds = [...new Set(candidates.map((entry) => entry.oid))];
     const batch = readObjects(repo, objectIds, selectedBytes);
     stats.objects_read = batch.objects.size;
-    for (const failure of batch.failures) increment(stats.skipped, failure.reason);
 
     // Precompute changed-line ranges for all text candidates in ONE batched
     // diff per (commit, parent) pair. A missing path key means
@@ -120,9 +119,12 @@ export function scanEntries(repo, engine, entries, options = {}) {
     const findings = [];
     for (const entry of candidates) {
         const blob = batch.objects.get(entry.oid);
-        // A missing blob is already counted in batch.failures above (with a more
-        // specific reason); just skip it here.
-        if (!blob) continue;
+        if (!blob) {
+            const reason = batch.failures.get(entry.oid) || 'missing-object';
+            increment(stats.skipped, reason);
+            appendPath(stats.skippedPaths, reason, entry.path, entry.size);
+            continue;
+        }
         // Binary detection still reads the blob. Count every examined byte so
         // later commits cannot reset the total budget merely by using NUL data.
         stats.bytes_scanned += blob.length;
@@ -184,24 +186,27 @@ function catFileBatch(repo, oids, expectedBytes) {
 
 function readObjects(repo, objectIds, expectedBytes = 0) {
     const unique = [...new Set(objectIds.filter(Boolean))];
-    if (!unique.length) return { objects: new Map(), failures: [] };
+    if (!unique.length) return { objects: new Map(), failures: new Map() };
     const output = catFileBatch(repo, unique, expectedBytes);
     const objects = new Map();
-    const failures = [];
+    const failures = new Map();
     let offset = 0;
-    for (const requested of unique) {
+    for (let index = 0; index < unique.length; index += 1) {
+        const requested = unique[index];
         const newline = output.indexOf(0x0a, offset);
         if (newline < 0) throw new Error('unexpected truncated output from git cat-file --batch');
         const header = output.subarray(offset, newline).toString('utf8');
         offset = newline + 1;
         const fields = header.split(' ');
         if (fields[1] === 'missing') {
-            failures.push({ oid: requested, reason: 'missing-object' });
+            failures.set(requested, 'missing-object');
             continue;
         }
         if (fields.length !== 3 || !/^\d+$/.test(fields[2])) {
-            failures.push({ oid: requested, reason: 'unexpected-object' });
-            continue;
+            for (let rest = index; rest < unique.length; rest += 1) {
+                failures.set(unique[rest], 'unexpected-object');
+            }
+            break;
         }
         const size = Number(fields[2]);
         const end = offset + size;
@@ -209,7 +214,7 @@ function readObjects(repo, objectIds, expectedBytes = 0) {
             throw new Error('unexpected object framing from git cat-file --batch');
         }
         if (fields[1] !== 'blob') {
-            failures.push({ oid: requested, reason: 'unexpected-object' });
+            failures.set(requested, 'unexpected-object');
             offset = end + 1;
             continue;
         }
@@ -329,21 +334,22 @@ function decodeUtf16(buffer) {
 // the whole blob" — the safe side is to scan MORE, not less, so a failure to
 // compute hunks falls back to the pre-W4 behaviour.
 function collectLineRanges(repo, entries) {
-    // Group text-candidate entries by their first parent to batch the diffs.
-    // Key by `${commit}\0${parent}` so a merge with multiple parents produces
-    // one diff per distinct (commit, parent) pair.
+    // Group text-candidate entries by every (commit, parent) pair so merge
+    // commits accumulate changed hunks relative to all differing parents.
     const groups = new Map();
     for (const entry of entries) {
         if (entry.type === 'blob' && !entry.commit) continue; // staged/snapshot: no diff
-        const parent = entry.parents?.[0];
-        if (!entry.commit || !parent) continue; // root commit or no parent: whole-blob
-        const key = `${entry.commit}\0${parent}`;
-        let group = groups.get(key);
-        if (!group) {
-            group = { commit: entry.commit, parent, paths: new Set() };
-            groups.set(key, group);
+        if (!entry.commit || !entry.parents?.length) continue; // root commit or no parent: whole-blob
+        for (const parent of entry.parents) {
+            if (!parent) continue;
+            const key = `${entry.commit}\0${parent}`;
+            let group = groups.get(key);
+            if (!group) {
+                group = { commit: entry.commit, parent, paths: new Set() };
+                groups.set(key, group);
+            }
+            group.paths.add(entry.path);
         }
-        group.paths.add(entry.path);
     }
     const byPath = new Map();
     const failedPaths = new Set();

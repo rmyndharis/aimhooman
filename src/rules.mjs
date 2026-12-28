@@ -321,7 +321,9 @@ function validateRule(rule, index, context) {
             }
         }
         if (rule.kind === 'code') {
-            const paths = validateStringArray(rule.match.paths, 'match.paths', label, false);
+            const paths = rule.match.paths === undefined
+                ? []
+                : validateStringArray(rule.match.paths, 'match.paths', label, true);
             const except = validateStringArray(rule.match.except, 'match.except', label, false);
             validatePathCase(rule.match.path_case, label);
             if (context.source === 'local') validateLocalPathPatterns(paths, except, label);

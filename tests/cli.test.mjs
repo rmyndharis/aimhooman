@@ -2821,3 +2821,249 @@ test('check --advisory-reviews delegates ambiguous-instructions and policy-confi
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('commitmsg drops findings from removed folded continuation lines and refcheck accepts symref-to-direct updates', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cli-folded-symref-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+        writeFileSync(join(dir, 'README.md'), 'init\n');
+        execFileSync('git', ['add', 'README.md'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+        run('init', ['--profile', 'clean'], dir);
+
+        const msgFile = join(dir, 'FOLDED_MSG');
+        writeFileSync(msgFile, 'Fix bug\n\nCo-authored-by: Claude\n  Signed-off-by: Claude <noreply@anthropic.com>\n');
+        const cleaned = result('commitmsg', [msgFile], dir);
+        assert.equal(cleaned.status, 0, cleaned.stderr);
+        assert.doesNotMatch(cleaned.stderr, /REVIEW/, 'stripped continuation line must not leave stale review findings');
+        assert.equal(readFileSync(msgFile, 'utf8').trim(), 'Fix bug');
+
+        // symref -> direct ref transition on a clean commit must pass refcheck rather than failing as malformed.
+        const headOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const refRes = spawnSync(process.execPath, [CLI, 'refcheck', 'prepared'], {
+            cwd: dir,
+            encoding: 'utf8',
+            input: `ref:refs/heads/main ${headOid} refs/heads/alias\n`,
+        });
+        assert.equal(refRes.status, 0, refRes.stderr);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('precommit on clean stops instead of falsely claiming unstage on --ours merge conflict', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-cli-merge-ours-'));
+    const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
+    try {
+        git('init', '-q');
+        git('config', 'user.email', 't@t');
+        git('config', 'user.name', 't');
+        mkdirSync(join(dir, '.claude'), { recursive: true });
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":0}\n');
+        git('add', '-f', '.claude/settings.local.json');
+        git('commit', '-q', '-m', 'base');
+        const main = git('branch', '--show-current');
+
+        git('checkout', '-q', '-b', 'side');
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":2}\n');
+        writeFileSync(join(dir, 'app.txt'), 'side\n');
+        git('add', '-f', '.claude/settings.local.json', 'app.txt');
+        git('commit', '-q', '-m', 'side');
+
+        git('checkout', '-q', main);
+        writeFileSync(join(dir, '.claude/settings.local.json'), '{"v":1}\n');
+        git('add', '-f', '.claude/settings.local.json');
+        git('commit', '-q', '-m', 'main');
+
+        run('init', ['--profile', 'clean'], dir);
+        assert.throws(() => git('merge', '--no-commit', 'side'));
+        git('checkout', '--ours', '.claude/settings.local.json');
+        git('add', '-f', '.claude/settings.local.json');
+
+        const pre = result('precommit', [], dir);
+        assert.equal(pre.status, 10, pre.stderr);
+        assert.doesNotMatch(pre.stderr, /unstaged 1 file/);
+        assert.match(pre.stderr, /cannot unstage.*matches HEAD/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('repository commands exit 30 outside a Git repository', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-no-repo-'));
+    try {
+        const msgFile = join(dir, 'MSG');
+        writeFileSync(msgFile, 'hello\n');
+        const oid = 'a'.repeat(40);
+        const zero = '0'.repeat(40);
+
+        for (const [cmd, args, input] of [
+            ['check', ['--staged']],
+            ['init', []],
+            ['status', []],
+            ['allow', ['README.md']],
+            ['override', ['list']],
+            ['review', ['AGENTS.md', '--head', 'HEAD']],
+            ['policy-review', ['--head', 'HEAD', '--staged', '--old', oid, '--new', oid]],
+            ['fix', ['-m', msgFile]],
+            ['doctor', []],
+            ['uninstall', []],
+            ['precommit', []],
+            ['commitmsg', [msgFile]],
+            ['pushcheck', [], `refs/heads/main ${oid} refs/heads/main ${zero}\n`],
+            ['refcheck', ['prepared'], `${zero} ${oid} refs/heads/main\n`],
+        ]) {
+            const out = result(cmd, args, dir, input);
+            assert.equal(out.status, 30, `${cmd} ${args.join(' ')}: ${out.stderr}`);
+            assert.match(out.stderr, /not a git repository/);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('pushcheck and refcheck reject malformed inputs and accept non-introducing updates', () => {
+    const dir = makeRepo('clean');
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const zero = '0'.repeat(40);
+
+        assert.equal(result('pushcheck', [], dir, 'malformed-line\n').status, 30);
+        assert.equal(result('pushcheck', [], dir, `refs/heads/main not-an-oid refs/heads/main ${zero}\n`).status, 30);
+        assert.equal(result('pushcheck', [], dir, `refs/heads/main ${zero} refs/heads/main ${head}\n`).status, 0);
+
+        assert.equal(result('refcheck', ['bogus'], dir).status, 20);
+        assert.equal(result('refcheck', ['preparing'], dir).status, 0);
+        assert.equal(result('refcheck', ['committed'], dir).status, 0);
+        assert.equal(result('refcheck', ['aborted'], dir).status, 0);
+        assert.equal(result('refcheck', ['prepared'], dir, 'malformed-line\n').status, 30);
+        assert.equal(result('refcheck', ['prepared'], dir, `bad-oid ${head} refs/heads/main\n`).status, 30);
+        assert.equal(result('refcheck', ['prepared'], dir, `${head} ${zero} refs/heads/main\n`).status, 0);
+        assert.equal(result('refcheck', ['prepared'], dir, `${zero} ${head} HEAD\n`).status, 0);
+        assert.equal(result('refcheck', ['prepared'], dir, `${zero} ${head} refs/tags/v1\n`).status, 0);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('review, policy-review, override, explain, init, check, and fix validate arguments and error paths', () => {
+    const dir = makeRepo('strict');
+    try {
+        const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+        const fakeOid = '1'.repeat(40);
+
+        // init flag guards
+        assert.equal(result('init', ['--global'], dir).status, 20);
+        assert.equal(result('init', ['--yes'], dir).status, 20);
+
+        // check argument & missing file guards
+        assert.equal(result('check', ['-m', join(dir, 'NO_SUCH_FILE'), '--commit', 'HEAD'], dir).status, 20);
+        assert.equal(result('check', ['-m', join(dir, 'NO_SUCH_FILE')], dir).status, 30);
+
+        // explain unknown and known rule
+        assert.equal(result('explain', ['no.such.rule'], dir).status, 20);
+        const explained = result('explain', ['generic.agent-instructions'], dir);
+        assert.equal(explained.status, 0, explained.stderr);
+        assert.match(explained.stdout, /Rule:\s+generic\.agent-instructions/);
+
+        // override / allow validation and reset variants
+        assert.equal(result('override', [], dir).status, 20);
+        assert.equal(result('override', ['bogus'], dir).status, 20);
+        assert.equal(result('override', ['remove', 'nonexistent.txt'], dir).status, 20);
+        assert.equal(result('allow', [''], dir).status, 20);
+        assert.equal(result('allow', ['no.such.rule', '--scope', 'rule'], dir).status, 20);
+        assert.equal(result('allow', ['../escape.txt'], dir).status, 20);
+        assert.equal(result('allow', ['docs/note.md'], dir).status, 0);
+        assert.equal(result('deny', ['docs/bad.md'], dir).status, 0);
+        assert.equal(result('override', ['reset', '--allow'], dir).status, 0);
+        assert.equal(result('override', ['reset', '--deny'], dir).status, 0);
+        assert.equal(result('override', ['reset', '--all'], dir).status, 0);
+
+        // review validation & deletion tombstone
+        assert.equal(result('review', ['AGENTS.md'], dir).status, 20);
+        assert.equal(result('review', ['', '--head', 'HEAD'], dir).status, 20);
+        assert.equal(result('review', ['README.md', '--head', 'HEAD'], dir).status, 20);
+        assert.equal(result('review', ['AGENTS.md', '--head', 'HEAD'], dir).status, 20);
+
+        writeFileSync(join(dir, 'AGENTS.md'), '# Rules\n');
+        execFileSync('git', ['add', 'AGENTS.md'], { cwd: dir });
+        assert.equal(result('review', ['AGENTS.md', '--head', head], dir).status, 0);
+        execFileSync('git', ['commit', '-q', '-m', 'add agents'], { cwd: dir });
+        execFileSync('git', ['rm', '-q', 'AGENTS.md'], { cwd: dir });
+        const delReview = result('review', ['AGENTS.md', '--head', 'HEAD'], dir);
+        assert.equal(delReview.status, 0, delReview.stderr);
+        assert.match(delReview.stdout, /deletion, staged/);
+        execFileSync('git', ['reset', '-q', '--hard', 'HEAD'], { cwd: dir });
+
+        // policy-review validation branches
+        assert.equal(result('policy-review', ['--staged', '--old', fakeOid, '--new', fakeOid], dir).status, 20);
+        assert.equal(result('policy-review', ['--head', 'HEAD', '--old', fakeOid, '--new', fakeOid], dir).status, 20);
+        assert.equal(result('policy-review', ['--head', 'HEAD', '--staged', '--old', 'not-sha', '--new', 'missing'], dir).status, 20);
+        assert.equal(result('policy-review', ['--head', 'HEAD', '--staged', '--old', fakeOid, '--new', 'missing'], dir).status, 20);
+
+        // Commit a strict .aimhooman.json so we can verify --new mismatch and strict-to-strict rejection.
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"strict"}\n');
+        execFileSync('git', ['add', '.aimhooman.json'], { cwd: dir });
+        assert.equal(result('review', ['.aimhooman.json', '--head', 'HEAD'], dir).status, 0);
+        execFileSync('git', ['commit', '-q', '-m', 'strict policy'], { cwd: dir });
+        const policyOid = execFileSync('git', ['rev-parse', 'HEAD:.aimhooman.json'], { cwd: dir, encoding: 'utf8' }).trim();
+        assert.equal(result('policy-review', ['--head', 'HEAD', '--staged', '--old', policyOid, '--new', fakeOid], dir).status, 20);
+        assert.equal(result('policy-review', ['--head', 'HEAD', '--staged', '--old', policyOid, '--new', policyOid], dir).status, 20);
+
+        // fix argument & profile guards
+        assert.equal(result('fix', [], dir).status, 20);
+        assert.equal(result('fix', ['-m', join(dir, 'MISSING_MSG')], dir).status, 30);
+        const cleanMsg = join(dir, 'CLEAN_MSG');
+        writeFileSync(cleanMsg, 'Plain human commit\n');
+        assert.equal(result('fix', ['-m', cleanMsg], dir).status, 0);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('doctor reports unborn HEAD, corrupt policy, missing excludes, and override conflicts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aim-doctor-edges-'));
+    try {
+        execFileSync('git', ['init', '-q'], { cwd: dir });
+        execFileSync('git', ['config', 'user.email', 't@t'], { cwd: dir });
+        execFileSync('git', ['config', 'user.name', 't'], { cwd: dir });
+
+        // Unborn HEAD, no excludes, no hooks yet.
+        const unborn = result('doctor', [], dir);
+        assert.equal(unborn.status, 20);
+        assert.match(unborn.stdout, /HEAD=unborn/);
+        assert.match(unborn.stdout, /managed excludes missing/);
+        assert.match(unborn.stdout, /hooks incomplete/);
+
+        // Initialize, then seed allow/deny conflict and corrupt .aimhooman.json.
+        assert.equal(result('init', ['--profile', 'clean'], dir).status, 0);
+        writeFileSync(join(dir, '.git', 'aimhooman', 'overrides.json'), JSON.stringify({
+            schema_version: 1,
+            allow: [{ target: 'docs/x.md', scope: 'path', reason: 'a' }],
+            deny: [{ target: 'docs/x.md', scope: 'path', reason: 'd' }],
+        }));
+        writeFileSync(join(dir, '.aimhooman.json'), '{not-json\n');
+        const conflicted = result('doctor', [], dir);
+        assert.equal(conflicted.status, 20);
+        assert.match(conflicted.stdout, /x project policy:/);
+        assert.match(conflicted.stdout, /allow\/deny conflict "docs\/x\.md"/);
+
+        // Duplicate entry inside allow list.
+        rmSync(join(dir, '.aimhooman.json'), { force: true });
+        writeFileSync(join(dir, '.git', 'aimhooman', 'overrides.json'), JSON.stringify({
+            schema_version: 1,
+            allow: [
+                { target: 'docs/dup.md', scope: 'path', reason: 'first' },
+                { target: 'docs/dup.md', scope: 'path', reason: 'second' },
+            ],
+            deny: [],
+        }));
+        const dup = result('doctor', [], dir);
+        assert.equal(dup.status, 20);
+        assert.match(dup.stdout, /duplicate "docs\/dup\.md"/);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

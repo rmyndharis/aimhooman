@@ -37,6 +37,7 @@ import {
     readStagedPath,
     fetchHeadObjects,
     refObjectId,
+    stagedPaths,
     stagedTreeSha,
     symbolicHead,
     unbornHead,
@@ -383,6 +384,7 @@ function cmdPrecommit(args) {
             warnIncompleteOnce(repo, warnTreeSha, scan);
             return 0;
         }
+        if (profile === 'strict' && reviews.length) return 11;
         // Marker dedup: record that this staged tree scanned clean so the
         // upcoming commit-msg hook can skip its duplicate tree scan. The tree
         // sha is the same value the commit-msg dispatcher computes via
@@ -391,7 +393,7 @@ function cmdPrecommit(args) {
         // fall back to the full scan, so this is purely an optimization.
         recordPrecommitClean(repo, profile);
         noticeIgnoredArtifacts(repo);
-        return profile === 'strict' && reviews.length ? 11 : 0;
+        return 0;
     }
     if (profile === 'strict') {
         process.stderr.write(human(allFindings, tone()));
@@ -411,6 +413,19 @@ function cmdPrecommit(args) {
         return 10;
     }
     const paths = [...new Set(blocks.map((f) => f.path).filter(Boolean))];
+    if (mergeHeads(repo).length) {
+        const diffFromHead = new Set(stagedPaths(repo));
+        const unstageable = paths.filter((path) => !diffFromHead.has(path));
+        if (unstageable.length) {
+            process.stderr.write(human(allFindings, tone()));
+            if (!scan.complete) process.stderr.write(incompleteMessage(scan, { blocking: false }));
+            process.stderr.write(
+                `aimhooman: cannot unstage ${unstageable.map(visible).join(', ')} during a merge because the index matches HEAD; `
+                + "remove it with 'git rm --cached <path>' or run 'git merge --abort'\n",
+            );
+            return 10;
+        }
+    }
     let emptied = false;
     try {
         const repair = repairStagedBlocks(repo, blocks, paths);
@@ -581,13 +596,13 @@ function cmdCommitmsg(args) {
         }
         process.stderr.write(`aimhooman: stripped ${removed.length} AI attribution line(s); backup at ${file}.aimhooman-bak\n`);
     }
-    const removedLines = new Set(removed.map((finding) => finding.line));
-    const remaining = findings.filter((finding) => !removedLines.has(finding.line));
+    const remaining = removed.length ? (scan.remaining ?? []) : findings;
+    const blocked = remaining.some((finding) => finding.decision === 'block');
     if (remaining.length) {
         process.stderr.write(human(remaining, tone()));
-        if (treeOid) recordReviewsShown(repo, treeOid);
+        if (!blocked && treeOid) recordReviewsShown(repo, treeOid);
     }
-    return remaining.some((finding) => finding.decision === 'block') ? 10 : 0;
+    return blocked ? 10 : 0;
 }
 
 // The part of a message file that reaches the commit, and where in the file it ends.
@@ -601,6 +616,11 @@ function keptMessage(repo, bytes) {
 // text where a link to it leads: a rename would put a file in the place of the link.
 function writeRepaired(file, bytes, cleaned, cut) {
     const backup = `${file}.aimhooman-bak`;
+    let backupStat = null;
+    try { backupStat = lstatSync(backup); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    if (backupStat?.isSymbolicLink()) {
+        throw new Error(`refusing to replace symlink backup "${backup}"`);
+    }
     const priorBackup = snapshotFile(backup);
     atomicWrite(backup, bytes, { mode: statSync(file).mode & 0o777 });
     try {
@@ -801,8 +821,10 @@ function cmdRefcheck(args) {
         // moved. Pointing one elsewhere, or deleting it, introduces nothing; turning
         // one into a direct ref (update-ref --no-deref) does, and is not skipped.
         if (newObjectId.startsWith('ref:') || (oldObjectId.startsWith('ref:') && /^0+$/.test(newObjectId))) continue;
-        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oldObjectId)
-            || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(newObjectId)) {
+        const validNew = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(newObjectId);
+        const symrefConverted = oldObjectId.startsWith('ref:') && validNew;
+        const effectiveOld = symrefConverted ? '0'.repeat(newObjectId.length) : oldObjectId;
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(effectiveOld) || !validNew) {
             console.error('aimhooman: malformed object ID in reference transaction; update stopped');
             return 30;
         }
@@ -817,7 +839,7 @@ function cmdRefcheck(args) {
         // A commit minted by plumbing can hide here only until it touches a
         // branch or a push, where the other guards still scan it.
         if (ref === 'HEAD' && /^0+$/.test(oldObjectId)) continue;
-        updates.push({ oldObjectId, newObjectId, ref });
+        updates.push({ oldObjectId: effectiveOld, newObjectId, ref });
     }
 
     if (!repo) {
@@ -1044,7 +1066,7 @@ function cmdInit(args) {
             const hookSnapshots = MANAGED_HOOKS
                 .map((name) => snapshotFile(join(aimDir, name)));
             let rep;
-            let globalConfigWritten = false;
+            let globalConfigTouched = false;
             try {
                 rep = installGlobalHooks(CLI_PATH);
                 if (rep.skipped?.length) {
@@ -1053,7 +1075,11 @@ function cmdInit(args) {
                     return 20;
                 }
                 execFileSync('git', ['config', '--global', 'core.hooksPath', rep.dir], { ...childLimit() });
-                globalConfigWritten = true;
+                globalConfigTouched = true;
+                const verified = globalHooksPath();
+                if (!verified || !isGlobalHooksDir(verified)) {
+                    throw new Error('post-install verification could not confirm global core.hooksPath');
+                }
             } catch (error) {
                 const rollbackFailures = [];
                 for (const snapshot of hookSnapshots.reverse()) {
@@ -1062,7 +1088,7 @@ function cmdInit(args) {
                         rollbackFailures.push(`${snapshot.path}: ${rollbackError.message}`);
                     }
                 }
-                if (globalConfigWritten) {
+                if (globalConfigTouched) {
                     try {
                         if (existing) execFileSync('git', ['config', '--global', 'core.hooksPath', existing], { ...childLimit() });
                         else execFileSync('git', ['config', '--global', '--unset', 'core.hooksPath'], { stdio: 'ignore', ...childLimit() });
@@ -1168,7 +1194,9 @@ function cmdInit(args) {
         const gitignoreWanted = Boolean(options.gitignore) || Boolean(previousGitignore?.enabled);
         let snapshots = [];
         let rep;
-        let configWritten = false;
+        let configTouched = false;
+        let gitignoreTouched = false;
+        let excludeTouched = false;
         try {
             snapshots = [configPath, repo.excludeFile, ...hookFiles]
                 .concat(gitignoreWanted ? [gitignoreFile] : [])
@@ -1202,11 +1230,15 @@ function cmdInit(args) {
             const gitignore = gitignoreWanted
                 ? { enabled: true, created: Boolean(previousGitignore?.created) || !existsSync(gitignoreFile) }
                 : undefined;
+            configTouched = true;
             saveConfig(repo.stateDir, gitignore ? { profile: kept ?? profile, gitignore } : { profile: kept ?? profile });
-            configWritten = true;
             // The opt-in worktree file goes first, so every later failure —
             // including the core exclude write — rolls it back with the rest.
-            if (gitignore) applyExclude(gitignoreFile, patterns);
+            if (gitignore) {
+                gitignoreTouched = true;
+                applyExclude(gitignoreFile, patterns);
+            }
+            excludeTouched = true;
             applyExclude(repo.excludeFile, patterns);
             const saved = loadConfig(repo.stateDir);
             const excludes = inspectExclude(repo.excludeFile, patterns);
@@ -1231,7 +1263,9 @@ function cmdInit(args) {
             }
             for (const snapshot of snapshots.reverse()) {
                 if (!restoreHooks && hookSet.has(snapshot.path)) continue;
-                if (!configWritten && snapshot.path === configPath) continue;
+                if (!configTouched && snapshot.path === configPath) continue;
+                if (!gitignoreTouched && snapshot.path === gitignoreFile) continue;
+                if (!excludeTouched && snapshot.path === repo.excludeFile) continue;
                 try { restoreSnapshot(snapshot); }
                 catch (rollbackError) {
                     rollbackFailures.push(`${snapshot.path}: ${rollbackError.message}`);

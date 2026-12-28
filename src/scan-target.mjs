@@ -66,6 +66,10 @@ export function scanMessage(repo, text, options = {}) {
     accumulator.addSkipped(loaded.skipped);
     accumulator.add(loaded.engine.checkMessage(text).map((finding) => decorate(finding, null, policy)));
     accumulator.addSkipped(loaded.engine.takeSkipped());
+    const repair = loaded.engine.fixMessage(text);
+    const remaining = repair.removed.length
+        ? loaded.engine.checkMessage(repair.cleaned).map((finding) => decorate(finding, null, policy))
+        : null;
     return {
         ...result({
         target: 'message',
@@ -74,7 +78,8 @@ export function scanMessage(repo, text, options = {}) {
         diagnostics: loaded.diagnostics,
         messageScanned: true,
         }),
-        repair: loaded.engine.fixMessage(text),
+        repair,
+        ...(remaining ? { remaining } : {}),
     };
 }
 
@@ -95,9 +100,9 @@ function scanIndex(repo, options) {
     if (kind === 'staged' && policy.profile !== 'strict') entries = withoutMergeInherited(repo, entries, head);
     // A conflict resolved by picking HEAD (--ours, or git merge -s ours) leaves
     // the path absent from git diff --cached HEAD even though both parents
-    // diverged from their merge base; include those paths so pre-merge-commit
-    // matches commitChanges.
-    if (kind === 'staged') entries = entries.concat(mergeDivergedOursEntries(repo, stagedHeadPaths, head));
+    // diverged from their merge base; include those paths (and clear modeOnly
+    // when a merge head differs in content) so pre-merge-commit matches commitChanges.
+    if (kind === 'staged') entries = entries.concat(mergeDivergedOursEntries(repo, entries, stagedHeadPaths, head));
     const conflicts = unmergedPaths(repo);
     const diagnostics = [...policyDiagnostics, ...loaded.diagnostics];
 
@@ -163,18 +168,20 @@ function withoutMergeInherited(repo, entries, head) {
     const caches = { mergeBaseCache: new Map(), baseDiffCache: new Map() };
     return entries.filter((entry) => {
         const matchingHeads = [];
+        const differingParents = hasHeadCommit ? [head] : [];
         for (let i = 0; i < heads.length; i += 1) {
             if (!differing[i].has(entry.path)) matchingHeads.push(heads[i]);
+            else differingParents.push(heads[i]);
         }
         if (!matchingHeads.length) return true;
-        if (!hasHeadCommit) return false;
+        if (!differingParents.length) return false;
         const pathsToCheck = entry.status === 'R' && entry.sourcePath
             ? [entry.path, entry.sourcePath]
             : [entry.path];
         try {
-            return matchingHeads.every((mergeHead) => (
-                parentsDivergedOnPaths(repo, mergeHead, head, pathsToCheck, caches)
-            ));
+            return matchingHeads.every((mergeHead) => differingParents.some((diffParent) => (
+                parentsDivergedOnPaths(repo, mergeHead, diffParent, pathsToCheck, caches)
+            )));
         } catch {
             return true;
         }
@@ -183,8 +190,10 @@ function withoutMergeInherited(repo, entries, head) {
 
 // mergeDivergedOursEntries recovers staged merge resolutions that match HEAD
 // (absent from `git diff --cached HEAD`) when both HEAD and a differing
-// MERGE_HEAD diverged from their merge base on that path.
-function mergeDivergedOursEntries(repo, stagedHeadPaths, head) {
+// MERGE_HEAD diverged from their merge base on that path. It also clears
+// modeOnly on existing staged entries whenever a merge head differs in content,
+// and recovers rename-away sources even when the destination is already staged.
+function mergeDivergedOursEntries(repo, existingEntries, stagedHeadPaths, head) {
     const heads = mergeHeads(repo);
     if (!heads.length || typeof head !== 'string' || /^0+$/.test(head)) return [];
     let differingByHead;
@@ -199,13 +208,40 @@ function mergeDivergedOursEntries(repo, stagedHeadPaths, head) {
     } catch {
         return [];
     }
-    const candidatePaths = new Set();
-    for (const byPath of differingByHead) {
-        for (const path of byPath.keys()) {
-            if (!stagedHeadPaths.has(path)) candidatePaths.add(path);
+    // Clear modeOnly on staged entries when any merge parent differs in content
+    // (e.g., --ours conflict resolution combined with chmod +x).
+    for (const entry of existingEntries) {
+        if (!entry.modeOnly) continue;
+        for (const byPath of differingByHead) {
+            const mergeEntry = byPath.get(entry.path);
+            if (mergeEntry && !mergeEntry.modeOnly) {
+                delete entry.modeOnly;
+                break;
+            }
         }
     }
-    if (!candidatePaths.size) return [];
+    const coveredSources = new Set();
+    for (const entry of existingEntries) {
+        if (entry.status === 'D') coveredSources.add(entry.path);
+        else if (entry.status === 'R' && entry.sourcePath) coveredSources.add(entry.sourcePath);
+    }
+    const candidatePaths = new Set();
+    const renameAwayCandidates = [];
+    const seenRenameAway = new Set();
+    for (let i = 0; i < differingByHead.length; i += 1) {
+        for (const [path, entry] of differingByHead[i].entries()) {
+            if (!stagedHeadPaths.has(path)) {
+                candidatePaths.add(path);
+            } else if (entry.status === 'R' && entry.sourcePath && !coveredSources.has(entry.sourcePath)) {
+                const key = `${path}\0${entry.sourcePath}`;
+                if (!seenRenameAway.has(key)) {
+                    seenRenameAway.add(key);
+                    renameAwayCandidates.push({ path, sourcePath: entry.sourcePath, entry });
+                }
+            }
+        }
+    }
+    if (!candidatePaths.size && !renameAwayCandidates.length) return [];
     const caches = { mergeBaseCache: new Map(), baseDiffCache: new Map() };
     const recovered = [];
     for (const path of [...candidatePaths].sort()) {
@@ -233,6 +269,26 @@ function mergeDivergedOursEntries(repo, stagedHeadPaths, head) {
             if (keep) recovered.push(chosen);
         } catch {
             recovered.push(chosen);
+        }
+    }
+    for (const { path, sourcePath, entry } of renameAwayCandidates) {
+        const matchingParents = [head];
+        const differingParents = [];
+        for (let i = 0; i < heads.length; i += 1) {
+            const mergeEntry = differingByHead[i].get(path);
+            if (mergeEntry && mergeEntry.status === 'R' && mergeEntry.sourcePath === sourcePath) {
+                differingParents.push(heads[i]);
+            } else {
+                matchingParents.push(heads[i]);
+            }
+        }
+        try {
+            const keep = matchingParents.every((matchParent) => differingParents.some((diffParent) => (
+                parentsDivergedOnPaths(repo, matchParent, diffParent, [path, sourcePath], caches)
+            )));
+            if (keep) recovered.push({ ...entry });
+        } catch {
+            recovered.push({ ...entry });
         }
     }
     return recovered;

@@ -42,7 +42,7 @@
                 "**/*_spec.*"
             ],
             "content": [
-                "(?i)(?:^\\s*\\*+|(?:^|[\\s;)}])(?://+!?|/\\*+!?)|(?:^|\\s)(?:#+|--+|;+|<!--))\\s*(?:ponytail|caveman|yagni-oneliner):"
+                "(?i)(?:^\\s*\\*+|(?:^|[\\s;){}])(?://+!?|/\\*+!?)|(?:^|\\s)(?:#+|--+|;+|<!--))\\s*(?:ponytail|caveman|yagni-oneliner):"
             ]
         },
         "actions": {
@@ -98,7 +98,7 @@
                 "**/*_spec.*"
             ],
             "content": [
-                "(?i)(?:^\\s*\\*+|(?:^|[\\s;)}])(?://+!?|/\\*+!?)|(?:^|\\s)(?:#+|--+|;+|<!--))\\s*(?:auto[- ])?generated\\s+(?:by|with)\\s+(?:(?:github|openai|google|anthropic|sourcegraph)[\\s-]+)?(?:ai|copilot|claude|chatgpt(?:v?[0-9]+)?|gpt(?:-[0-9]+(?:\\.[0-9]+)?[a-z]*)?|codex|cursor|gemini|aider|amp|crush|qwen(?:[0-9]+(?:\\.[0-9]+)?)?|opencode|windsurf|cline|devin|kiro|llm)\\b"
+                "(?i)(?:^\\s*\\*+|(?:^|[\\s;){}])(?://+!?|/\\*+!?)|(?:^|\\s)(?:#+|--+|;+|<!--))\\s*(?:auto[- ])?generated\\s+(?:by|with)\\s+(?:(?:github|openai|google|anthropic|sourcegraph)[\\s-]+)?(?:ai|copilot|claude|chatgpt(?:v?[0-9]+)?|gpt(?:-[0-9]+(?:\\.[0-9]+)?[a-z]*)?|codex|cursor|gemini|aider|amp|crush|qwen(?:[0-9]+(?:\\.[0-9]+)?)?|opencode|windsurf|cline|devin|kiro|llm)\\b"
             ]
         },
         "actions": {
