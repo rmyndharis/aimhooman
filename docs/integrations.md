@@ -14,7 +14,7 @@ aimhooman straight from Git. Add this to `.pre-commit-config.yaml` and run
 default_install_hook_types: [pre-commit, commit-msg]
 repos:
   - repo: https://github.com/rmyndharis/aimhooman
-    rev: v0.8.0
+    rev: v0.9.0
     hooks:
       - id: aimhooman
         stages: [pre-commit]
@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: rmyndharis/aimhooman@v0.8.0
+      - uses: rmyndharis/aimhooman@v0.9.0
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
@@ -99,7 +99,7 @@ reviewers, set `advisory-reviews: true` (or pass `--advisory-reviews` to
 `aimhooman check`):
 
 ```yaml
-      - uses: rmyndharis/aimhooman@v0.8.0
+      - uses: rmyndharis/aimhooman@v0.9.0
         with:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
@@ -125,9 +125,9 @@ hard block with an instruction or policy path) still fail the check with exit
 keeps `profile: strict` and `aimhooman check --profile compliance` still exits
 `11` on review findings.
 
-Pinning the action tag (`@v0.8.0`) pins both the action and the CLI: the action
+Pinning the action tag (`@v0.9.0`) pins both the action and the CLI: the action
 runs the bundled zero-dependency CLI directly with no network install. Set
-`version:` under `with:` (for example `version: 0.8.0`) only when you want a
+`version:` under `with:` (for example `version: 0.9.0`) only when you want a
 specific npm version installed instead.
 
 For `push` events, use `base: ${{ github.event.before }}` and
