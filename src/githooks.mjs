@@ -69,7 +69,7 @@ function hooksDir(repo) {
     const trackedByGit = inside && trackedPath(repo, dir);
     const tracked = trackedByGit || worktreeContent;
     const repositoryOwned = inside && !tracked;
-    const shared = !repositoryOwned || resolve(dir) === resolve(globalHooksDir());
+    const shared = !repositoryOwned || isGlobalHooksDir(dir);
     if (shared) {
         const where = scope ? `${scope} scope` : 'a non-local scope';
         let reason = where;
@@ -305,6 +305,9 @@ export function installGlobalHooks(cliPath, options = {}) {
         if (current?.isSymbolicLink()) {
             skipped.push(name);
             warnings.push(symlinkWarning(name));
+        } else if (current && !current.isFile()) {
+            skipped.push(name);
+            warnings.push(`${name} exists and is not a regular file; refusing to overwrite it`);
         } else if (current && !ownedHook(readFileSync(dest, 'utf8'), name)) {
             skipped.push(name);
             warnings.push(`${name} already exists and is not managed by aimhooman; refusing to overwrite it`);
@@ -345,6 +348,10 @@ export function uninstallGlobalHooks(options = {}) {
         }
         const current = entry(dest);
         if (!current) continue;
+        if (!current.isFile()) {
+            warnings.push(`${name} is not a regular file; leaving it in place`);
+            continue;
+        }
         if (ownedHook(readHook(dest, 'utf8'), name)) {
             unlinkHook(dest);
             removed.push(name);
@@ -377,8 +384,19 @@ function installHooksLocked(repo, cliPath, options, dir, warnings) {
             unsafe = true;
             continue;
         }
-        if (entry(chainedPath)?.isSymbolicLink()) {
+        if (current && !current.isFile()) {
+            warnings.push(`${name} is not a regular file; refusing to overwrite it`);
+            unsafe = true;
+            continue;
+        }
+        const chainedStat = entry(chainedPath);
+        if (chainedStat?.isSymbolicLink()) {
             warnings.push(`${name} chained backup is a symlink; refusing to use it`);
+            unsafe = true;
+            continue;
+        }
+        if (chainedStat && !chainedStat.isFile()) {
+            warnings.push(`${name} chained backup is not a regular file; refusing to use it`);
             unsafe = true;
             continue;
         }
@@ -935,11 +953,17 @@ for AIMHOOMAN_GUARD in ${guardList}; do
   [ -x "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" ] && aimhooman_guard_ok "$AIMHOOMAN_HOOKS/$AIMHOOMAN_GUARD" "$AIMHOOMAN_GUARD" || { AIMHOOMAN_GUARDS_OK=; break; }
 done
 AIMHOOMAN_COMMON=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-common-dir 2>/dev/null) || AIMHOOMAN_COMMON=
-if [ -z "$AIMHOOMAN_GUARDS_OK" ] || [ -n "$AIMHOOMAN_RAN_CHAINED" ]; then
-  :
-elif [ -n "$AIMHOOMAN_COMMON" ] && PATH="$AIMHOOMAN_PATH" ls "$AIMHOOMAN_COMMON/aimhooman/rules/"*.json >/dev/null 2>&1; then
-  :
-else
+AIMHOOMAN_FAST_MSG=1
+if [ -z "$AIMHOOMAN_GUARDS_OK" ] || [ -n "$AIMHOOMAN_RAN_CHAINED" ] || [ -z "$AIMHOOMAN_COMMON" ]; then
+  AIMHOOMAN_FAST_MSG=
+elif [ -e "$AIMHOOMAN_COMMON/aimhooman/rules" ] || [ -L "$AIMHOOMAN_COMMON/aimhooman/rules" ]; then
+  if [ ! -d "$AIMHOOMAN_COMMON/aimhooman/rules" ] || [ ! -r "$AIMHOOMAN_COMMON/aimhooman/rules" ]; then
+    AIMHOOMAN_FAST_MSG=
+  elif PATH="$AIMHOOMAN_PATH" ls -A "$AIMHOOMAN_COMMON/aimhooman/rules" 2>/dev/null | PATH="$AIMHOOMAN_PATH" grep -q '\\.json$'; then
+    AIMHOOMAN_FAST_MSG=
+  fi
+fi
+if [ -n "$AIMHOOMAN_FAST_MSG" ]; then
   LC_ALL=C PATH="$AIMHOOMAN_PATH" grep -Eiq -- ${shq(MESSAGE_ANCHOR_ERE)} "$1" 2>/dev/null
   case $? in
     1) exit 0 ;;
@@ -955,7 +979,7 @@ done
 if [ -n "$AIMHOOMAN_GUARDS_OK" ] && [ -z "$AIMHOOMAN_RAN_CHAINED" ]; then
   AIMHOOMAN_MERGE_HEAD=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-path MERGE_HEAD 2>/dev/null) || AIMHOOMAN_MERGE_HEAD=
   if [ -n "$AIMHOOMAN_MERGE_HEAD" ] && [ ! -e "$AIMHOOMAN_MERGE_HEAD" ]; then
-    PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
+    GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0 PATH="$AIMHOOMAN_PATH" git diff --cached --quiet --no-ext-diff ${SHOW_SUBMODULES}
     case $? in
       0) exit 0 ;;
     esac
@@ -1160,20 +1184,22 @@ AIMHOOMAN_NODE=${shq(nodePath)}
 AIMHOOMAN_PATH=${shq(shellPathValue)}
 AIMHOOMAN_COMPILE_CACHE=${shq(compileCacheDir)}
 ${captureTree}${captureTransaction}${guardHelper}aimhooman_policy_strict() {
-  AIMHOOMAN_POLICY=$(PATH="$AIMHOOMAN_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "$1" 2>/dev/null) || return 1
-  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' && return 0
-  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' || return 0
+  AIMHOOMAN_TOOL_PATH="$AIMHOOMAN_PATH\${PATH:+:\$PATH}"
+  AIMHOOMAN_POLICY=$(PATH="$AIMHOOMAN_TOOL_PATH" GIT_NO_REPLACE_OBJECTS=1 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "$1" 2>/dev/null) || return 1
+  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_TOOL_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' && return 0
+  printf '%s\\n' "$AIMHOOMAN_POLICY" | PATH="$AIMHOOMAN_TOOL_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' || return 0
   return 1
 }
 aimhooman_strict() {
-  if [ "$(PATH="$AIMHOOMAN_PATH" git rev-parse --is-bare-repository 2>/dev/null)" = "true" ]; then
-    AIMHOOMAN_ABS_GIT=$(PATH="$AIMHOOMAN_PATH" git rev-parse --absolute-git-dir 2>/dev/null) || return 1
-    [ "$(PATH="$AIMHOOMAN_PATH" basename "$AIMHOOMAN_ABS_GIT" 2>/dev/null)" = ".git" ] || return 1
+  AIMHOOMAN_TOOL_PATH="$AIMHOOMAN_PATH\${PATH:+:\$PATH}"
+  if [ "$(PATH="$AIMHOOMAN_TOOL_PATH" git rev-parse --is-bare-repository 2>/dev/null)" = "true" ]; then
+    AIMHOOMAN_ABS_GIT=$(PATH="$AIMHOOMAN_TOOL_PATH" git rev-parse --absolute-git-dir 2>/dev/null) || return 1
+    [ "$(PATH="$AIMHOOMAN_TOOL_PATH" basename "$AIMHOOMAN_ABS_GIT" 2>/dev/null)" = ".git" ] || return 1
   fi
-  AIMHOOMAN_COMMON_DIR=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-common-dir 2>/dev/null) || return 1
+  AIMHOOMAN_COMMON_DIR=$(PATH="$AIMHOOMAN_TOOL_PATH" git rev-parse --git-common-dir 2>/dev/null) || return 1
   if [ -e "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" ] || [ -L "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" ]; then
-    PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null && return 0
-    PATH="$AIMHOOMAN_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null || return 0
+    PATH="$AIMHOOMAN_TOOL_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"strict"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null && return 0
+    PATH="$AIMHOOMAN_TOOL_PATH" grep -Eq '"profile"[[:space:]]*:[[:space:]]*"(clean|compliance)"' "$AIMHOOMAN_COMMON_DIR/aimhooman/config.json" 2>/dev/null || return 0
   fi
   if [ -n "\${AIMHOOMAN_COMMIT_TREE:-}" ]; then
     aimhooman_policy_strict "\$AIMHOOMAN_COMMIT_TREE:.aimhooman.json" && return 0
@@ -1181,7 +1207,7 @@ aimhooman_strict() {
   for AIMHOOMAN_SPEC in ":.aimhooman.json" "HEAD:.aimhooman.json"; do
     aimhooman_policy_strict "$AIMHOOMAN_SPEC" && return 0
   done
-  AIMHOOMAN_MERGE_HEAD=$(PATH="$AIMHOOMAN_PATH" git rev-parse --git-path MERGE_HEAD 2>/dev/null) || AIMHOOMAN_MERGE_HEAD=
+  AIMHOOMAN_MERGE_HEAD=$(PATH="$AIMHOOMAN_TOOL_PATH" git rev-parse --git-path MERGE_HEAD 2>/dev/null) || AIMHOOMAN_MERGE_HEAD=
   if [ -n "$AIMHOOMAN_MERGE_HEAD" ] && [ -f "$AIMHOOMAN_MERGE_HEAD" ]; then
     AIMHOOMAN_CR=$(printf '\\r')
     while IFS= read -r AIMHOOMAN_MH || [ -n "$AIMHOOMAN_MH" ]; do

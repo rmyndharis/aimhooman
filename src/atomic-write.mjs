@@ -27,8 +27,13 @@ import { childLimit } from './git-environment.mjs';
 // timeout ends the hook's check without its finally blocks, and the hook then removes what
 // is still noted: a place left in a queue keeps its lock from every other caller for a minute.
 export const transient = new Map();
+const transientDescriptors = new Map();
 
 export function removeTransient() {
+    for (const [descriptor, close] of transientDescriptors.entries()) {
+        try { close(descriptor); } catch { /* closed or invalid */ }
+    }
+    transientDescriptors.clear();
     for (const path of transient.keys()) {
         try { unlinkSync(path); } catch { /* renamed or removed by its call */ }
     }
@@ -58,14 +63,20 @@ export function atomicWrite(file, data, options = {}) {
     transient.set(temporary);
     try {
         descriptor = operations.open(temporary, 'wx', mode ?? 0o666);
+        transientDescriptors.set(descriptor, operations.close);
         // The umask decides the mode of a new file, not of one that is replaced.
         if (mode !== null && process.platform !== 'win32' && (fstatSync(descriptor).mode & 0o777) !== mode) {
             fchmodSync(descriptor, mode);
         }
         operations.write(descriptor, data);
         operations.sync(descriptor);
-        operations.close(descriptor);
+        const fdToClose = descriptor;
         descriptor = undefined;
+        try {
+            operations.close(fdToClose);
+        } finally {
+            transientDescriptors.delete(fdToClose);
+        }
         renameWithRetry(operations, temporary, file, options.renameRetries);
         try {
             syncDirectory(directory, operations);
@@ -78,6 +89,7 @@ export function atomicWrite(file, data, options = {}) {
     } catch (error) {
         if (descriptor !== undefined) {
             try { operations.close(descriptor); } catch { /* keep the write error */ }
+            finally { transientDescriptors.delete(descriptor); }
         }
         try { operations.remove(temporary, { force: true }); } catch { /* keep the write error */ }
         throw error;
@@ -110,6 +122,21 @@ function renameWithRetry(operations, temporary, file, retries = 20) {
     }
 }
 
+function unlinkWithRetry(unlinkFn, path, retries = 10) {
+    for (let attempt = 0; ; attempt += 1) {
+        try {
+            unlinkFn(path);
+            return;
+        } catch (error) {
+            const retryable = process.platform === 'win32'
+                && TRANSIENT_RENAME_CODES.has(error?.code)
+                && attempt + 1 < retries;
+            if (!retryable) throw error;
+            waitForLock(5);
+        }
+    }
+}
+
 function existingMode(file) {
     try {
         return statSync(file).mode & 0o777;
@@ -124,6 +151,7 @@ function syncDirectory(directory, operations) {
     let failure = null;
     try {
         descriptor = operations.openDirectory(directory, 'r');
+        transientDescriptors.set(descriptor, operations.closeDirectory);
         operations.syncDirectory(descriptor);
     } catch (error) {
         failure = error;
@@ -132,6 +160,7 @@ function syncDirectory(directory, operations) {
     if (descriptor !== undefined) {
         try { operations.closeDirectory(descriptor); }
         catch (error) { closeFailure = error; }
+        finally { transientDescriptors.delete(descriptor); }
     }
     if (failure && !['EINVAL', 'ENOTSUP', 'EISDIR', 'EBADF', 'EPERM'].includes(failure.code)) {
         throw failure;
@@ -202,6 +231,15 @@ function currentPidNamespace() {
     }
 }
 
+function currentBootId() {
+    if (process.platform !== 'linux') return null;
+    try {
+        return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
+    } catch {
+        return null;
+    }
+}
+
 function pidAlive(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;
     try {
@@ -215,11 +253,16 @@ function pidAlive(pid) {
 function sameExecutionNamespace(candidate) {
     const host = currentHost();
     if (!host || typeof candidate.host !== 'string' || candidate.host !== host) return false;
+    if (typeof candidate.platform !== 'string' || candidate.platform !== process.platform) return false;
     if (process.platform === 'linux') {
         const pidNamespace = currentPidNamespace();
         if (!pidNamespace || typeof candidate.pidNamespace !== 'string' || candidate.pidNamespace !== pidNamespace) {
             return false;
         }
+        const bootId = currentBootId();
+        if (bootId && candidate.bootId !== bootId) return false;
+    } else if (candidate.pidNamespace != null) {
+        return false;
     }
     return true;
 }
@@ -261,7 +304,9 @@ function readCandidate(path, token) {
         && (candidate.processIdentity === null || typeof candidate.processIdentity === 'string')
         && (candidate.identity === undefined || candidate.identity === null || typeof candidate.identity === 'string')
         && (candidate.host === undefined || candidate.host === null || typeof candidate.host === 'string')
+        && (candidate.platform === undefined || candidate.platform === null || typeof candidate.platform === 'string')
         && (candidate.pidNamespace === undefined || candidate.pidNamespace === null || typeof candidate.pidNamespace === 'string')
+        && (candidate.bootId === undefined || candidate.bootId === null || typeof candidate.bootId === 'string')
         && typeof candidate.choosing === 'boolean'
         && (candidate.choosing
             ? candidate.ticket === null
@@ -334,7 +379,7 @@ function publishCandidate(path, candidate, operations) {
 // UUID path, so stale cleanup and release only unlink that contender's path;
 // neither operation can remove a replacement lock at a shared pathname.
 export function withLock(lockPath, fn, options = {}) {
-    const retries = options.retries ?? 50;
+    const retries = options.retries ?? 500;
     const staleMs = options.staleMs ?? 60000;
     const retryDelayMs = options.retryDelayMs ?? 10;
     mkdirSync(dirname(lockPath), { recursive: true });
@@ -342,47 +387,50 @@ export function withLock(lockPath, fn, options = {}) {
     const token = randomUUID();
     const candidatePath = join(queueDir, `${token}.json`);
     transient.set(candidatePath, queueDir);
-    mkdirSync(queueDir, { recursive: true });
-    const identity = processIdentity(process.pid);
-    const host = currentHost();
-    const pidNamespace = currentPidNamespace();
-    const candidate = {
-        version: 1,
-        pid: process.pid,
-        token,
-        // 0.7.3 reads this one and compares it with what ps tells it in its own locale and
-        // time zone. It gets the number of Linux, which reads the same to both, or nothing:
-        // with nothing to compare it keeps the holder while the PID lives.
-        processIdentity: identity?.startsWith('linux:') ? identity : null,
-        identity,
-        ...(host ? { host } : {}),
-        ...(pidNamespace ? { pidNamespace } : {}),
-        choosing: true,
-        ticket: null,
-    };
     let held = false;
     let published = false;
     let primaryError = null;
-    // Between the mkdir above and the first publication below this contender owns
-    // no file in the queue, so a concurrent cleanup that removes empty queue
-    // directories — every release sweeps its own, and `aimhooman uninstall`
-    // sweeps the rest — can delete it out from under us. The gap is wide enough
-    // to lose: building the candidate probes the process identity, which spawns
-    // `ps` on macOS and BSD. Recreate and retry a few times rather than failing
-    // the caller with a bare ENOENT. Once a candidate is published the directory
-    // is no longer empty, so no cleanup can remove it.
-    const publish = () => {
-        for (let attempt = 0; ; attempt += 1) {
-            try {
-                publishCandidate(candidatePath, candidate, options.candidateOperations);
-                return;
-            } catch (error) {
-                if (error?.code !== 'ENOENT' || attempt >= 4) throw error;
-                mkdirSync(queueDir, { recursive: true });
-            }
-        }
-    };
     try {
+        mkdirSync(queueDir, { recursive: true });
+        const identity = processIdentity(process.pid);
+        const host = currentHost();
+        const pidNamespace = currentPidNamespace();
+        const bootId = currentBootId();
+        const candidate = {
+            version: 1,
+            pid: process.pid,
+            token,
+            // 0.7.3 reads this one and compares it with what ps tells it in its own locale and
+            // time zone. It gets the number of Linux, which reads the same to both, or nothing:
+            // with nothing to compare it keeps the holder while the PID lives.
+            processIdentity: identity?.startsWith('linux:') ? identity : null,
+            identity,
+            ...(host ? { host } : {}),
+            platform: process.platform,
+            ...(pidNamespace ? { pidNamespace } : {}),
+            ...(bootId ? { bootId } : {}),
+            choosing: true,
+            ticket: null,
+        };
+        // Between the mkdir above and the first publication below this contender owns
+        // no file in the queue, so a concurrent cleanup that removes empty queue
+        // directories — every release sweeps its own, and `aimhooman uninstall`
+        // sweeps the rest — can delete it out from under us. The gap is wide enough
+        // to lose: building the candidate probes the process identity, which spawns
+        // `ps` on macOS and BSD. Recreate and retry a few times rather than failing
+        // the caller with a bare ENOENT. Once a candidate is published the directory
+        // is no longer empty, so no cleanup can remove it.
+        const publish = () => {
+            for (let attempt = 0; ; attempt += 1) {
+                try {
+                    publishCandidate(candidatePath, candidate, options.candidateOperations);
+                    return;
+                } catch (error) {
+                    if (error?.code !== 'ENOENT' || attempt >= 4) throw error;
+                    mkdirSync(queueDir, { recursive: true });
+                }
+            }
+        };
         // Own the UUID pathname before publication begins. If the rename lands
         // but its directory fsync fails, finally still removes the candidate;
         // unlinking ENOENT is harmless when publication failed earlier.
@@ -431,7 +479,7 @@ export function withLock(lockPath, fn, options = {}) {
         throw error;
     } finally {
         if (published) {
-            try { (options.unlinkCandidate || unlinkSync)(candidatePath); }
+            try { unlinkWithRetry(options.unlinkCandidate || unlinkSync, candidatePath); }
             catch (error) {
                 if (!candidateGone(error)) {
                     if (primaryError) {

@@ -96,10 +96,14 @@ export function applyExclude(file, patterns) {
 
 // removeExclude strips the managed block, keeping other excludes.
 export function removeExclude(file) {
+    const present = readExclude(file, null);
+    if (present === null || stripBlock(present) === present) return;
     return withLock(`${file}.aimhooman.lock`, () => {
         const existing = readExclude(file, null);
         if (existing === null) return;
-        writeExclude(file, stripBlock(existing));
+        const stripped = stripBlock(existing);
+        if (stripped === existing) return;
+        writeExclude(file, stripped);
     });
 }
 

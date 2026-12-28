@@ -391,7 +391,7 @@ function validateOverrideBinding(entry, key, index, file) {
 
     if (scope === 'reviewed-instruction' || scope === 'reviewed-policy-file') {
         for (const field of ['head', 'transition', 'newObjectId', 'newMode']) {
-            if (!has(field)) {
+            if (entry[field] === undefined) {
                 throw new LocalOverridesError(file, `${label}.${field} is required for ${scope}`);
             }
         }
@@ -429,7 +429,7 @@ function validateOverrideBinding(entry, key, index, file) {
             throw new LocalOverridesError(file, `${label}.target must be .aimhooman.json for policy-migration`);
         }
         for (const field of ['head', 'transition', 'oldObjectId', 'newObjectId', 'newMode']) {
-            if (!has(field)) {
+            if (entry[field] === undefined) {
                 throw new LocalOverridesError(file, `${label}.${field} is required for policy-migration`);
             }
         }
