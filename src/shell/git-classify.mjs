@@ -215,10 +215,11 @@ const GIT_INDEX_MUTATION_COMMANDS = new Set([
     'add', 'checkout', 'mergetool', 'mv', 'read-tree', 'reset', 'rm', 'switch', 'update-index',
 ]);
 
-export function gitIndexMutationRisk(verb, args = []) {
+export function gitIndexMutationRisk(verb, args = [], posix = true) {
     if (GIT_INDEX_MUTATION_COMMANDS.has(verb)) return true;
+    const cleanArgs = posix ? args : args.map((arg) => unescapeNonPosix(arg, false));
     if (verb === 'apply') {
-        return args.some((arg) => {
+        return cleanArgs.some((arg) => {
             if (['--3way', '-3', '--cached', '--index', '--intent-to-add', '-N'].includes(arg)) return true;
             if (arg.startsWith('--')) {
                 const name = arg.split('=', 1)[0];
@@ -237,15 +238,15 @@ export function gitIndexMutationRisk(verb, args = []) {
         });
     }
     if (verb === 'restore') {
-        return args.some((arg) => arg === '--staged' || arg === '-S'
+        return cleanArgs.some((arg) => arg === '--staged' || arg === '-S'
             || (/^-[^-]/.test(arg) && arg.slice(1).includes('S')));
     }
     if (verb === 'stash') {
-        const subcommand = args.find((arg) => !arg.startsWith('-')) || 'push';
+        const subcommand = cleanArgs.find((arg) => !arg.startsWith('-')) || 'push';
         return !['list', 'show'].includes(subcommand);
     }
     if (verb === 'submodule') {
-        return args.find((arg) => !arg.startsWith('-')) === 'add';
+        return cleanArgs.find((arg) => !arg.startsWith('-')) === 'add';
     }
     return false;
 }
@@ -277,7 +278,8 @@ function gitConfigValueFlag(arg) {
         || gitConfigMatchesFlag(arg, '--comment', 4);
 }
 
-export function parseGitConfigArgs(args) {
+export function parseGitConfigArgs(rawArgs, posix = true) {
+    const args = posix ? rawArgs : rawArgs.map((arg) => unescapeNonPosix(arg, false));
     const positionals = [];
     const fileTargets = [];
     let subcommand = null;
@@ -412,8 +414,8 @@ export function extractGitConfigArgs(tokens) {
     return tokens[i] === 'config' ? tokens.slice(i + 1) : null;
 }
 
-export function gitConfigMayMutate(args) {
-    const parsed = parseGitConfigArgs(args);
+export function gitConfigMayMutate(args, posix = true) {
+    const parsed = parseGitConfigArgs(args, posix);
     if (parsed.mutatingFlag) return true;
     if (parsed.leadingReadOnlyFlag) return false;
     if (GIT_CONFIG_MUTATING_SUBCOMMANDS.has(parsed.subcommand)) return true;
@@ -527,8 +529,8 @@ function extensionOnPath(name) {
 // a dash ({--no-verify,}). @{u}, HEAD@{1} and {x} in a message cannot. A glob
 // becomes the names of matching files, and --no-ver*, -* or * can match one
 // named --no-verify; after --name= it only matches more of the same option.
-export function mayExpandToOption(word) {
-    return /[$`]/.test(word) || globOrBraceMayBeOption(word);
+export function mayExpandToOption(word, posix = true) {
+    return (posix ? /[$`]/ : /\$/).test(word) || globOrBraceMayBeOption(word);
 }
 
 function globOrBraceMayBeOption(word) {
@@ -551,7 +553,7 @@ export const REWRITTEN_NAME = /\$\{(?:!([A-Za-z_]\w*)|\([^)]*\)([A-Za-z_]\w*)|([
 
 export function hookSkipOptions(verb, args, ctxOrOptions = null, options = null) {
     if (!['push', 'merge', 'pull'].includes(verb)) return { noVerify: false, uncertain: false, expanded: false, guessed: false };
-    const isCtx = ctxOrOptions && ('writtenOut' in ctxOrOptions || 'memo' in ctxOrOptions);
+    const isCtx = Boolean(ctxOrOptions && typeof ctxOrOptions === 'object' && ('writtenOut' in ctxOrOptions || 'memo' in ctxOrOptions));
     const ctx = isCtx ? ctxOrOptions : null;
     const { posix = true } = options ?? (isCtx ? {} : (ctxOrOptions ?? {}));
     let noVerify = false;
@@ -594,11 +596,12 @@ const HOOK_SKIP_VALUE_OPTIONS = new Set([
 // and [[ are the test commands and a lone { opens a brace group, so neither
 // counts. A literal last path segment names the program whatever the
 // directories before it expand to: "$VENV/bin/python" runs python.
-export function commandWordExpands(word) {
+export function commandWordExpands(word, posix = true) {
     if (/^[A-Za-z_][A-Za-z0-9_]*\[[^\]$`]*\]\+?=/.test(word)) return false;
     const slash = word.lastIndexOf('/');
     if (slash >= 0 && !/[$`*?[\]{}()=\\]/.test(word.slice(slash + 1))) return false;
-    return /^=|[$`*?]/.test(word) || inOrder(word, [/\[/, /\]/]) || inOrder(word, [/\{/, /,|\.\./, /\}/]);
+    const dynamicPattern = posix ? /^=|[$`*?]/.test(word) : /^=|[$*?]/.test(word);
+    return dynamicPattern || inOrder(word, [/\[/, /\]/]) || inOrder(word, [/\{/, /,|\.\./, /\}/]);
 }
 
 export function skipsGitHooks(candidate) {
@@ -785,7 +788,7 @@ export function inspectCommitOptions(args, { posix = true } = {}) {
                 futureIndex: futureIndex || i + 1 < args.length,
                 optionIndex,
                 dryRun,
-                paths: [...paths, ...args.slice(i + 1)],
+                paths: [...paths, ...(posix ? args.slice(i + 1) : args.slice(i + 1).map((word) => unescapeNonPosix(word, false)))],
                 editorRisk: editorOverride ?? !messageSource,
                 uncertain,
                 substituted,
@@ -793,9 +796,9 @@ export function inspectCommitOptions(args, { posix = true } = {}) {
         }
         // An option word the shell still expands (--{no-verify,}, --$X) can
         // become --no-verify as well.
-        if (arg.startsWith('-') && mayExpandToOption(raw)) {
+        if (arg.startsWith('-') && mayExpandToOption(arg, posix)) {
             uncertain = true;
-            substituted ||= COMMAND_SUBSTITUTION.test(raw);
+            substituted ||= COMMAND_SUBSTITUTION.test(arg);
         }
         if (arg.startsWith('--')) {
             const separator = arg.indexOf('=');
@@ -833,7 +836,7 @@ export function inspectCommitOptions(args, { posix = true } = {}) {
         }
         // A word the shell still expands ($'...', $VAR, {a,b}, a backtick) can
         // become an option such as --no-verify; read as a pathspec it hid one.
-        uncertain ||= mayExpandToOption(arg);
+        uncertain ||= mayExpandToOption(arg, posix);
         substituted ||= COMMAND_SUBSTITUTION.test(arg);
         futureIndex = true;
         paths.push(arg);
@@ -866,7 +869,8 @@ const GIT_RUN_OPTIONS = {
 
 // Values of an option written -xVALUE, -x VALUE, bundled as -ix VALUE,
 // --name=VALUE or --name VALUE.
-function optionValues(args, [short, long, shortest, attachedOnly = false]) {
+function optionValues(rawArgs, [short, long, shortest, attachedOnly = false], posix = true) {
+    const args = posix ? rawArgs : rawArgs.map((arg) => unescapeNonPosix(arg, false));
     const values = [];
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
@@ -899,13 +903,72 @@ const GIT_WRITE_OPTIONS = {
 };
 
 // The paths Git writes to because the command line names them.
-export function gitWrites(verb, args) {
-    const paths = [['', '--output', 8], GIT_WRITE_OPTIONS[verb]].flatMap((option) => (option ? optionValues(args, option) : []));
+export function gitWrites(verb, rawArgs, posix = true) {
+    const args = posix ? rawArgs : rawArgs.map((arg) => unescapeNonPosix(arg, false));
+    const paths = [['', '--output', 8], GIT_WRITE_OPTIONS[verb]].flatMap((option) => (option ? optionValues(args, option, true) : []));
     const operands = args.filter((arg) => !arg.startsWith('-'));
     if (verb === 'merge-file') paths.push(...operands);
     if (verb === 'bundle' && operands[0] === 'create') paths.push(...operands.slice(1, 2));
     // Outside a work tree, so also inside .git, a patch changes what lies below this directory.
     if (verb === 'apply') paths.push('.');
+    if (verb === 'restore') {
+        let hasSource = false;
+        let staged = false;
+        let worktree = false;
+        let afterDashDash = false;
+        const targets = [];
+        for (let i = 0; i < args.length; i += 1) {
+            const arg = args[i];
+            if (afterDashDash) {
+                targets.push(arg);
+                continue;
+            }
+            if (arg === '--') {
+                afterDashDash = true;
+                continue;
+            }
+            if (arg === '-s' || arg === '--source') {
+                hasSource = true;
+                i += 1;
+            } else if (arg.startsWith('--source=')) {
+                hasSource = true;
+            } else if (arg === '-S' || arg === '--staged') {
+                staged = true;
+            } else if (arg === '-W' || arg === '--worktree') {
+                worktree = true;
+            } else if (arg.startsWith('--')) {
+                const name = arg.split('=', 1)[0];
+                if (name.length >= 4 && '--source'.startsWith(name)) {
+                    hasSource = true;
+                    if (!arg.includes('=')) i += 1;
+                } else if (name.length >= 4 && '--staged'.startsWith(name)) {
+                    staged = true;
+                } else if (name.length >= 4 && '--worktree'.startsWith(name)) {
+                    worktree = true;
+                } else if (!arg.includes('=') && ['--conflict', '--unified', '--inter-hunk-context', '--pathspec-from-file'].includes(name)) {
+                    i += 1;
+                }
+            } else if (arg.startsWith('-') && arg.length > 1) {
+                const chars = arg.slice(1);
+                for (let j = 0; j < chars.length; j += 1) {
+                    const ch = chars[j];
+                    if (ch === 'S') staged = true;
+                    else if (ch === 'W') worktree = true;
+                    else if (ch === 's') {
+                        hasSource = true;
+                        if (j === chars.length - 1) i += 1;
+                        break;
+                    } else if (ch === 'U') {
+                        if (j === chars.length - 1) i += 1;
+                        break;
+                    }
+                }
+            } else {
+                targets.push(arg);
+            }
+        }
+        if (hasSource && (!staged || worktree)) paths.push(...targets);
+    }
     return paths;
 }
 
@@ -922,18 +985,19 @@ export function gitSubcommandAt(args) {
 // above, the rest of `submodule foreach` and `bisect run` (Git hands the first
 // word to the shell and the others to it as arguments), what `git config`
 // stores under a command-valued key, and the command of an ext:: URL.
-export function gitRunPayload(verb, args) {
+export function gitRunPayload(verb, rawArgs, posix = true) {
+    const args = posix ? rawArgs : rawArgs.map((arg) => unescapeNonPosix(arg, false));
     const runs = URL_VERBS.has(verb)
         ? args.filter((arg) => arg.startsWith('ext::')).flatMap(extCommands)
         : [];
     for (const spec of GIT_RUN_OPTIONS[verb] ?? []) {
-        for (const value of optionValues(args, spec)) runs.push(value);
+        for (const value of optionValues(args, spec, true)) runs.push(value);
     }
     if (verb === 'clone') {
-        for (const value of optionValues(args, ['c', '--config', 3]).flatMap(configCommands)) runs.push(value);
+        for (const value of optionValues(args, ['c', '--config', 3], true).flatMap(configCommands)) runs.push(value);
     }
     if (verb === 'config') {
-        const positionals = parseGitConfigArgs(args).positionals;
+        const positionals = parseGitConfigArgs(args, true).positionals;
         const at = positionals.findIndex(commandConfigKey);
         if (at >= 0 && positionals[at + 1] !== undefined) runs.push(helperCommand(positionals[at + 1]));
     }
@@ -1020,10 +1084,14 @@ export function environmentCommands(assignments) {
     });
 }
 
-export function updatePersistentEnvironment(words, risks, ifsCopy) {
+export function updatePersistentEnvironment(words, risks, ifsCopy, posix = true, outAssignments = null) {
     if (!words.length) return true;
+    const record = (assignments) => {
+        if (outAssignments) outAssignments.push(...assignments);
+        for (const name of assignmentRiskNames(assignments, ifsCopy)) risks.add(name);
+    };
     if (words.every(isAssignment)) {
-        for (const name of assignmentRiskNames(words, ifsCopy)) risks.add(name);
+        record(words);
         return true;
     }
     if (['declare', 'export', 'local', 'readonly', 'typeset'].includes(words[0])) {
@@ -1032,7 +1100,7 @@ export function updatePersistentEnvironment(words, risks, ifsCopy) {
             if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return [`${word}=<declared>`];
             return [];
         });
-        for (const name of assignmentRiskNames(declarations, ifsCopy)) risks.add(name);
+        record(declarations);
         return true;
     }
     if (words[0] === 'unset') {
@@ -1043,6 +1111,85 @@ export function updatePersistentEnvironment(words, risks, ifsCopy) {
             if (name === 'PATH' || gitConfigEnvName(name)) risks.add(name);
         }
         return true;
+    }
+    if (!posix) {
+        const clean = words.map((word) => unescapeNonPosix(word, false));
+        const head = clean[0] ?? '';
+        const lowerHead = head.toLowerCase();
+        // PowerShell: $env:NAME = VALUE or $env:NAME=VALUE
+        const psEnv = /^\$env:([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$/i.exec(head);
+        if (psEnv) {
+            const val = psEnv[2] !== undefined
+                ? psEnv[2]
+                : (clean[1] === '=' ? clean.slice(2).join(' ') : '<declared>');
+            record([`${psEnv[1]}=${val}`]);
+            return true;
+        }
+        // PowerShell: Set-Item / si / New-Item / ni Env:NAME VALUE
+        if (['set-item', 'si', 'new-item', 'ni'].includes(lowerHead)) {
+            let envName = null;
+            let envVal = null;
+            for (let i = 1; i < clean.length; i += 1) {
+                const token = clean[i];
+                const envTarget = /^(?:env:|env:\\)([A-Za-z_][A-Za-z0-9_]*)$/i.exec(token);
+                if (envTarget) {
+                    envName = envTarget[1];
+                } else if (/^-(?:p|pa|pat|path|li|lit|literalpath):(?:env:|env:\\)([A-Za-z_][A-Za-z0-9_]*)$/i.test(token)) {
+                    envName = token.slice(token.indexOf(':') + 1).replace(/^env:\\?/i, '');
+                } else if (/^-(?:v|va|val|valu|value):(.*)$/i.test(token)) {
+                    envVal = token.slice(token.indexOf(':') + 1);
+                } else if (/^-(?:v|va|val|valu|value)$/i.test(token) && clean[i + 1] !== undefined) {
+                    envVal = clean[++i];
+                } else if (envName && envVal === null && !token.startsWith('-')) {
+                    envVal = token;
+                }
+            }
+            if (envName) {
+                record([`${envName}=${envVal ?? '<declared>'}`]);
+                return true;
+            }
+        }
+        // cmd: set [/a|/p] NAME=VALUE, or fish: set -x / -gx / --export NAME VALUE
+        if (lowerHead === 'set' && clean.length >= 2) {
+            let idx = 1;
+            let fishExport = false;
+            while (idx < clean.length && /^[-/]/.test(clean[idx])) {
+                const flag = clean[idx].toLowerCase();
+                if (flag === '/a' || flag === '/p') {
+                    idx += 1;
+                    continue;
+                }
+                if (flag === '--export' || (flag.startsWith('-') && !flag.startsWith('--') && flag.includes('x'))) {
+                    fishExport = true;
+                }
+                idx += 1;
+            }
+            const rest = clean.slice(idx);
+            if (rest.length && isAssignment(rest[0])) {
+                const eq = rest[0].indexOf('=');
+                const val = [rest[0].slice(eq + 1), ...rest.slice(1)].join(' ');
+                record([`${rest[0].slice(0, eq)}=${val}`]);
+                return true;
+            }
+            if (fishExport && rest.length >= 1 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(rest[0])) {
+                record([`${rest[0]}=${rest.slice(1).join(' ') || '<declared>'}`]);
+                return true;
+            }
+        }
+        // cmd: setx NAME VALUE
+        if (lowerHead === 'setx' && clean.length >= 2) {
+            const positionals = [];
+            for (let i = 1; i < clean.length; i += 1) {
+                const tok = clean[i];
+                if (/^\/[sup]$/i.test(tok)) { i += 1; continue; }
+                if (/^\/[mfk]$/i.test(tok)) continue;
+                positionals.push(tok);
+            }
+            if (positionals.length >= 1 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(positionals[0])) {
+                record([`${positionals[0]}=${positionals[1] ?? '<declared>'}`]);
+                return true;
+            }
+        }
     }
     return false;
 }

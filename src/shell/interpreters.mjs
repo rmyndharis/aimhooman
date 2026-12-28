@@ -282,10 +282,82 @@ const POWERSHELL_BOOL_FLAGS = new Set([
     'noprofile', 'nop', 'nologo', 'nol', 'noninteractive', 'noni', 'noexit', 'noe',
     'sta', 'mta', 'login', 'l', 'interactive', 'i', 'version', 'v', 'help', 'h', '?',
 ]);
+const POWERSHELL_BOOL_FULL = [
+    'noprofile', 'nologo', 'noninteractive', 'noexit', 'login', 'interactive',
+];
 const POWERSHELL_VALUE_FLAGS = new Set([
     'executionpolicy', 'ep', 'windowstyle', 'w', 'inputformat', 'if', 'outputformat', 'of',
     'workingdirectory', 'wd', 'configurationname', 'settingsfile', 'custompipename',
 ]);
+const POWERSHELL_VALUE_FULL = [
+    'executionpolicy', 'windowstyle', 'inputformat', 'outputformat',
+    'workingdirectory', 'configurationname', 'settingsfile', 'custompipename',
+];
+
+function isPowerShellBoolFlag(flag) {
+    if (POWERSHELL_BOOL_FLAGS.has(flag)) return true;
+    return flag.length >= 4 && POWERSHELL_BOOL_FULL.filter((full) => full.startsWith(flag)).length === 1;
+}
+
+function isPowerShellValueFlag(flag) {
+    if (POWERSHELL_VALUE_FLAGS.has(flag)) return true;
+    return flag.length >= 3 && POWERSHELL_VALUE_FULL.filter((full) => full.startsWith(flag)).length === 1;
+}
+
+function joinShellWords(words) {
+    return words.map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
+}
+
+function parsePowerShellArgs(args, posix = true) {
+    for (let at = 0; at < args.length; at += 1) {
+        const raw = args[at];
+        const arg = unescapeNonPosix(raw, posix);
+        const cmdMatch = /^[-/](?:c|co|com|comm|comma|comman|command)(?::(.*))?$/i.exec(arg);
+        if (cmdMatch) {
+            if (cmdMatch[1] !== undefined) {
+                const payload = [cmdMatch[1], ...args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word))]
+                    .filter(Boolean).join(' ');
+                if (!payload || payload === '-') return { kind: 'stdin' };
+                return { kind: 'command', payload };
+            }
+            if (at + 1 >= args.length) return { kind: 'stdin' };
+            if (at + 2 === args.length) {
+                const single = args[at + 1];
+                return unescapeNonPosix(single, posix) === '-' ? { kind: 'stdin' } : { kind: 'command', payload: single };
+            }
+            return { kind: 'command', payload: joinShellWords(args.slice(at + 1)) };
+        }
+        const encMatch = POWERSHELL_ENCODED_FLAG.exec(arg);
+        if (encMatch) {
+            const b64 = encMatch[1] !== undefined ? encMatch[1] : unescapeNonPosix(args[at + 1] ?? '', posix);
+            const decoded = decodePowerShellEncodedCommand(b64);
+            return decoded !== null ? { kind: 'encoded', payload: decoded } : { kind: 'undecodable' };
+        }
+        const fileMatch = /^[-/](?:f|fi|fil|file)(?::(.*))?$/i.exec(arg);
+        if (fileMatch) {
+            const target = fileMatch[1] !== undefined ? fileMatch[1] : unescapeNonPosix(args[at + 1] ?? '', posix);
+            if (!target || target === '-') return { kind: 'stdin' };
+            return { kind: 'file', file: target };
+        }
+        if (/^[-/]/.test(arg) && arg !== '-') {
+            const colon = arg.indexOf(':');
+            const flag = (colon >= 0 ? arg.slice(1, colon) : arg.slice(1)).toLowerCase();
+            if (/^(?:v|ve|ver|vers|versi|versio|version|h|he|hel|help|\?)$/.test(flag)) {
+                return { kind: 'info' };
+            }
+            if (isPowerShellBoolFlag(flag)) continue;
+            if (isPowerShellValueFlag(flag)) {
+                if (colon < 0) at += 1;
+                continue;
+            }
+            return { kind: 'unknown' };
+        }
+        if (arg === '-') return { kind: 'stdin' };
+        const payload = at + 1 === args.length ? raw : joinShellWords(args.slice(at));
+        return { kind: 'command', payload };
+    }
+    return { kind: 'stdin' };
+}
 
 function isSedLongFlag(name, full, minLength) {
     return name.length >= minLength && full.startsWith(name);
@@ -536,8 +608,9 @@ function scanPosixShellOptions(tokens) {
     };
 }
 
-export function nestedShellPayload(tokens) {
-    if (!tokens.length) return null;
+export function nestedShellPayload(rawTokens, posix = true) {
+    if (!rawTokens.length) return null;
+    const tokens = posix ? rawTokens : rawTokens.map((word) => unescapeNonPosix(word, false));
     const executable = shellExecutable(tokens[0]);
     if (WRAPPED_SHELLS.has(executable)) {
         const scanned = scanPosixShellOptions(tokens);
@@ -559,7 +632,8 @@ export function nestedShellPayload(tokens) {
     return null;
 }
 
-export function nestedShellStartupTargetUncertain(tokens) {
+export function nestedShellStartupTargetUncertain(rawTokens, posix = true) {
+    const tokens = posix ? rawTokens : rawTokens.map((word) => unescapeNonPosix(word, false));
     const executable = shellExecutable(tokens[0]);
     if (['csh', 'elvish', 'fish', 'nu', 'tcsh'].includes(executable)) return true;
     return scanPosixShellOptions(tokens).startupUncertain;
@@ -701,7 +775,8 @@ function awkProgram(words) {
 
 // The code an interpreter runs from its command line, with the words after it,
 // or null. Without guess, only that of an interpreter the tables know.
-export function interpreterCode(words, guess = true) {
+export function interpreterCode(rawWords, guess = true, posix = true) {
+    const words = posix ? rawWords : rawWords.map((word) => unescapeNonPosix(word, false));
     const executable = shellExecutable(words[0] ?? '');
     if (NON_EXECUTING_EVAL_PROGRAMS.has(executable)) return null;
     const found = NON_EXECUTING_COMMANDS.has(executable) || REMOTE_COMMAND_DRIVERS.has(executable) ? null : optionCode(words);
@@ -815,14 +890,14 @@ export function possibleGitCommit(words) {
     return git >= 0 && fragments.slice(git + 1).includes('commit');
 }
 
-export function indirectCommitInvocation(words, initialCwd) {
+export function indirectCommitInvocation(words, initialCwd, posix = true) {
     if (!words.length) return false;
-    const executable = shellExecutable(words[0]);
-    const dynamicExecutable = /[$`]/.test(words[0]);
+    const executable = shellExecutable(unescapeNonPosix(words[0], posix));
+    const dynamicExecutable = /[$`]/.test(unescapeNonPosix(words[0], posix));
     if (!dynamicExecutable && !INDIRECT_EXECUTORS.has(executable)) return null;
     const targetUncertain = UNCERTAIN_TARGET_INDIRECT_EXECUTORS.has(executable)
         || dynamicExecutable;
-    const winPayload = WINDOWS_SHELLS.has(executable) ? windowsShellPayload(executable, words.slice(1)) : null;
+    const winPayload = WINDOWS_SHELLS.has(executable) ? windowsShellPayload(executable, words.slice(1), posix) : null;
     const details = indirectCommitDetails(words, initialCwd, targetUncertain)
         || literalCommitDetails(words.slice(1).join(' '), initialCwd)
         || (winPayload ? literalCommitDetails(winPayload, initialCwd) : null);
@@ -850,8 +925,18 @@ export function runsItsInput(tokens, posix = true) {
     const words = tokens.slice(1);
     if (!posix && program === 'source' && words.length === 0) return true;
     if (program === 'cmd') {
-        return !words.some((word) => /^\/[ck](?:$|[^/])/i.test(unescapeNonPosix(word, posix)))
-            && words.every((word) => /^[-/]/.test(unescapeNonPosix(word, posix)));
+        const clean = words.map((word) => unescapeNonPosix(word, posix));
+        if (clean.some((word) => word === '/?')) return false;
+        const idx = clean.findIndex((word) => /^\/([ck])(?:$|[^/])/i.test(word));
+        if (idx < 0) return true;
+        const flag = clean[idx];
+        const letter = flag[1].toLowerCase();
+        const attached = flag.slice(2).trim();
+        if (letter === 'k' && !attached && idx === clean.length - 1) return true;
+        return false;
+    }
+    if (program === 'powershell' || program === 'pwsh') {
+        return parsePowerShellArgs(words, posix).kind === 'stdin';
     }
     if (program === 'xargs') {
         const at = words.findIndex((word) => word.startsWith('-I'));
@@ -874,7 +959,7 @@ export function runsItsInput(tokens, posix = true) {
     const bare = words.every((word) => word.startsWith('-'));
     if (SCRIPT_RUNNERS.has(program)) return bare;
     // Shells whose options no table here knows, a shell sudo or su opens, and uv run -.
-    if (/^(?:csh|elvish|fish|nu|powershell|pwsh|tcsh)$/.test(program)) return bare && !words.some((word) => /^-\w*c|^--?command/i.test(word));
+    if (/^(?:csh|elvish|fish|nu|tcsh)$/.test(program)) return bare && !words.some((word) => /^-\w*c|^--?command/i.test(word));
     if (program === 'sudo' || program === 'doas') return words.some((word) => /^(?:-\w*[is]|--login|--shell)$/.test(word));
     if (program === 'su') return !words.some((word) => /^-\w*c|^--command/.test(word));
     if (program === 'uv') return words[0] === 'run' && words.at(-1) === '-' && words.slice(1).every((word) => word.startsWith('-'));
@@ -1199,36 +1284,35 @@ export function executedScript(tokens, posix = true) {
     }
     if (program === 'source' || program === '.') {
         for (let i = 0; i < args.length; i += 1) {
-            if (args[i] === '--') return args[i + 1] ? { kind: 'files', paths: [args[i + 1]], label: `${program} ${args[i + 1]}` } : null;
-            if (!args[i].startsWith('-') || args[i] === '-') {
-                return args[i] === '-' ? null : { kind: 'files', paths: [args[i]], label: `${program} ${args[i]}` };
+            const arg = unescapeNonPosix(args[i], posix);
+            if (arg === '--') {
+                const next = args[i + 1] ? unescapeNonPosix(args[i + 1], posix) : '';
+                return next ? { kind: 'files', paths: [posix ? next : next.replaceAll('\\', '/')], label: `${program} ${next}` } : null;
+            }
+            if (!arg.startsWith('-') || arg === '-') {
+                return arg === '-' ? null : { kind: 'files', paths: [posix ? arg : arg.replaceAll('\\', '/')], label: `${program} ${arg}` };
             }
         }
         return null;
     }
     if (program === 'powershell' || program === 'pwsh') {
-        for (let i = 0; i < args.length; i += 1) {
-            const arg = unescapeNonPosix(args[i], posix);
-            if (/^[-/](?:c|co|com|comm|comma|comman|command|e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::|$)/i.test(arg)) {
-                return null;
-            }
-            const match = /^[-/](?:f|fi|fil|file)(?::(.*))?$/i.exec(arg);
-            if (!match) continue;
-            const target = match[1] !== undefined ? match[1] : args[i + 1];
-            if (!target || target === '-') return null;
-            const normalized = posix ? target : target.replaceAll('\\', '/');
-            return { kind: 'files', paths: [normalized], label: `${program} ${target}` };
-        }
-        return null;
+        const parsed = parsePowerShellArgs(args, posix);
+        if (parsed.kind !== 'file') return null;
+        const normalized = posix ? parsed.file : parsed.file.replaceAll('\\', '/');
+        return { kind: 'files', paths: [normalized], label: `${program} ${parsed.file}` };
     }
     if (!posix && program === 'call') {
-        const target = args.find((arg) => arg && !arg.startsWith('/') && !arg.startsWith(':'));
+        const rawTarget = args.find((arg) => {
+            const clean = unescapeNonPosix(arg, false);
+            return clean && !clean.startsWith('/') && !clean.startsWith(':');
+        });
+        const target = rawTarget ? unescapeNonPosix(rawTarget, false) : '';
         if (target && (/[\\/]/.test(target) || /\.(?:bat|cmd|ps1)$/i.test(target))) {
             return { kind: 'files', paths: [target.replaceAll('\\', '/')], label: `call ${target}` };
         }
         return null;
     }
-    const first = String(tokens[0] ?? '');
+    const first = unescapeNonPosix(String(tokens[0] ?? ''), posix);
     if (first.includes('/')) return { kind: 'files', paths: [first], shebang: true, label: first };
     if (!posix && (first.includes('\\') || /\.(?:bat|cmd|ps1)$/i.test(first))) {
         return { kind: 'files', paths: [first.replaceAll('\\', '/')], shebang: true, label: first };
@@ -1287,74 +1371,33 @@ function decodePowerShellEncodedCommand(value) {
 
 const POWERSHELL_ENCODED_FLAG = /^[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::(.*))?$/i;
 
-export function hasUndecodablePowerShellEncodedCommand(program, args) {
+export function hasUndecodablePowerShellEncodedCommand(program, args, posix = true) {
     if (program !== 'powershell' && program !== 'pwsh') return false;
-    for (let at = 0; at < args.length; at += 1) {
-        const arg = args[at];
-        if (/^[-/](?:c|co|com|comm|comma|comman|command|f|fi|fil|file)(?::|$)/i.test(arg)) return false;
-        const match = POWERSHELL_ENCODED_FLAG.exec(arg);
-        if (match) {
-            const b64 = match[1] !== undefined ? match[1] : args[at + 1];
-            return decodePowerShellEncodedCommand(b64) === null;
-        }
-    }
-    return false;
+    return parsePowerShellArgs(args, posix).kind === 'undecodable';
 }
 
 // Command text run by Windows cmd (/c, /k) or PowerShell (-c, -Command,
 // -EncodedCommand, or a positional command). Returned verbatim when passed as
 // one string, or joined when split across unquoted words (cmd /c rd /s /q .git).
-export function windowsShellPayload(program, args) {
+export function windowsShellPayload(program, args, posix = true) {
     if (program === 'cmd') {
-        const at = args.findIndex((arg) => /^\/[ck]$/i.test(arg));
+        const at = args.findIndex((arg) => /^\/[ck]$/i.test(unescapeNonPosix(arg, posix)));
         if (at >= 0) {
             if (at + 1 >= args.length) return null;
             if (at + 2 === args.length) return args[at + 1];
-            return args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
+            return joinShellWords(args.slice(at + 1));
         }
-        const attachedIndex = args.findIndex((arg) => /^\/[ck](?!\/).+/i.test(arg));
+        const attachedIndex = args.findIndex((arg) => /^\/[ck](?!\/).+/i.test(unescapeNonPosix(arg, posix)));
         if (attachedIndex >= 0) {
-            const head = args[attachedIndex].slice(2).trimStart();
+            const head = unescapeNonPosix(args[attachedIndex], posix).slice(2).trimStart();
             const rest = args.slice(attachedIndex + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word));
             return [head, ...rest].filter(Boolean).join(' ') || null;
         }
         return null;
     }
     if (program === 'powershell' || program === 'pwsh') {
-        for (let at = 0; at < args.length; at += 1) {
-            const match = /^[-/](?:c|co|com|comm|comma|comman|command)(?::(.*))?$/i.exec(args[at]);
-            if (match) {
-                if (match[1] !== undefined) {
-                    const rest = args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word));
-                    return [match[1], ...rest].filter(Boolean).join(' ') || null;
-                }
-                if (at + 1 >= args.length) return null;
-                if (at + 2 === args.length) return args[at + 1];
-                return args.slice(at + 1).map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
-            }
-            const encMatch = /^[-/](?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?::(.*))?$/i.exec(args[at]);
-            if (encMatch) {
-                const b64 = encMatch[1] !== undefined ? encMatch[1] : args[at + 1];
-                const decoded = decodePowerShellEncodedCommand(b64);
-                if (decoded) return decoded;
-            }
-        }
-        for (let at = 0; at < args.length; at += 1) {
-            const arg = args[at];
-            if (/^[-/](?:f|fi|fil|file)(?::|$)/i.test(arg)) return null;
-            if (/^[-/]/.test(arg)) {
-                const colon = arg.indexOf(':');
-                const flag = (colon >= 0 ? arg.slice(1, colon) : arg.slice(1)).toLowerCase();
-                if (POWERSHELL_BOOL_FLAGS.has(flag)) continue;
-                if (POWERSHELL_VALUE_FLAGS.has(flag)) {
-                    if (colon < 0) at += 1;
-                    continue;
-                }
-                return null;
-            }
-            if (at + 1 === args.length) return arg;
-            return args.slice(at).map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
-        }
+        const parsed = parsePowerShellArgs(args, posix);
+        return parsed.kind === 'command' || parsed.kind === 'encoded' ? parsed.payload : null;
     }
     return null;
 }

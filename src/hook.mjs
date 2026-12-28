@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -31,6 +31,7 @@ import {
     gitIndexMutationRisk,
     gitReadOnlyRefCommand,
     gitRunPayload,
+    gitSubcommandAt,
     gitVerb,
     gitWrites,
     hasGitCandidate,
@@ -314,10 +315,24 @@ function hookPreToolUse(input) {
     // call is left alone, and so is git config, the way to fix the setting.
     const checkedConfigCwds = new Set();
     const unquoted = (isNonPosix ? unescapeNonPosix(executorCommand, false) : executorCommand).replace(/['"\\]/g, '');
-    if (/(?<![.\w-])git(?!\w)/i.test(unquoted) || /(?:^|[;&|(\n])[^\S\n]*[$`]/.test(unquoted)) {
-        const repairs = lineUnits(executorCommand, !isNonPosix)
-            .every((unit) => /^\s*git\s+config\b/.test(unit.text));
-        const targetCwds = rawParsed.gitCwds?.length ? rawParsed.gitCwds : [process.cwd()];
+    const dynamicCommandWord = /(?:^|[;&|(\n])[^\S\n]*[$`]/.test(unquoted);
+    if (/(?<![.\w-])git(?!\w)/i.test(unquoted) || dynamicCommandWord) {
+        const units = lineUnits(executorCommand, !isNonPosix);
+        const repairs = units.length > 0 && units.every((unit) => {
+            const words = shellWords(unit.text.trim(), Infinity, { escape: !isNonPosix })
+                .map((word) => unescapeNonPosix(word, !isNonPosix));
+            if (shellExecutable(words[0] ?? '') !== 'git') return false;
+            const subAt = 1 + gitSubcommandAt(words.slice(1));
+            if (words[subAt] !== 'config') return false;
+            const cfgArgs = words.slice(subAt + 1);
+            if (cfgArgs.some((word) => /^-(?:l|e|-list|-get|-edit)/.test(word))) return false;
+            return cfgArgs.some((word) => (
+                word === '--unset' || word === '--unset-all' || word === 'unset' || word === '--remove-section'
+            ));
+        });
+        const targetCwds = rawParsed.gitCwds?.length
+            ? (dynamicCommandWord ? unique([...rawParsed.gitCwds, process.cwd()]) : rawParsed.gitCwds)
+            : [process.cwd()];
         for (const targetCwd of targetCwds) {
             if (checkedConfigCwds.has(targetCwd)) continue;
             checkedConfigCwds.add(targetCwd);
@@ -372,6 +387,9 @@ function hookPreToolUse(input) {
         );
     }
     for (const run of scriptsRun(parsed.commands, scripts)) {
+        if (run.parsed.hooksRenewed) parsed.hooksRenewed = true;
+        if (run.parsed.prefixHooksRisk) parsed.prefixHooksRisk = true;
+        if (run.parsed.unreadCode) parsed.unreadCode = true;
         for (const targetCwd of run.parsed.gitCwds ?? []) {
             if (checkedConfigCwds.has(targetCwd)) continue;
             checkedConfigCwds.add(targetCwd);
@@ -396,7 +414,7 @@ function hookPreToolUse(input) {
         // substitution may run, unless the environment or a git config on the line can have made
         // it an alias.
         let nested = found;
-        if (found.verb === 'unknown' && !found.inlineAliasRisk && !parsed.setsAlias && LITERAL_SUBCOMMAND.test(found.subcommand)) {
+        if (found.verb === 'unknown' && !found.inlineAliasRisk && !found.bypassHooks && !parsed.setsAlias && LITERAL_SUBCOMMAND.test(found.subcommand)) {
             if (!found.environmentRisk?.length && readGitAlias(found.cwd, found.subcommand) === null
                 && gitShips(found.subcommand) === false) continue;
             nested = resolveAliasCandidate(found);
@@ -406,7 +424,7 @@ function hookPreToolUse(input) {
         if (nested.pathDialectUncertain) return emitDecision('deny', AMBIGUOUS_PATH_REASON);
         if (nested.targetEnvironmentRisk) return emitDecision('deny', targetEnvironmentReason(nested));
         if (nested.targetUncertain) return emitDecision('deny', UNCERTAIN_TARGET_REASON);
-        if (nested.verb === 'add') continue;
+        if (!isProtectedMutation(nested)) continue;
         if (nested.environmentRisk?.includes('GIT_INDEX_FILE')) return emitDecision('deny', INDEX_FILE_REASON);
         // A literal Git command that skips the hooks never gets here: it counts against the line.
         // An alias that skips them is no different.
@@ -1042,7 +1060,8 @@ function executorTargetSyntaxUncertain(executorName, value, parsed) {
     });
     return directoryCommand
         || parsed.prefixRisk
-        || parsed.commands.some((candidate) => candidate.explicitTargetOption);
+        || parsed.environmentRisk.length > 0
+        || parsed.commands.some((candidate) => candidate.explicitTargetOption || candidate.verb === 'script');
 }
 
 function nonPosixExecutor(executorName) {
@@ -1116,17 +1135,23 @@ function scriptCycleKey(script) {
 }
 
 // The text of a script as a line is read, aliases resolved.
-function parseScript(text, cwd, scripts) {
-    const key = `${cwd}\0${text}`;
+function parseScript(text, cwd, scripts, posix = true) {
+    const key = `${cwd}\0${posix ? '1' : '0'}\0${text}`;
     let parsed = scripts.parses.get(key);
     if (!parsed) {
-        parsed = parseGit(text, cwd);
+        parsed = parseGit(text, cwd, { posix });
         if (parsed.commands.some((candidate) => candidate.verb === 'unknown')) {
             parsed = resolveGitAliases(parsed, { resolvePrefixed: true });
         }
         scripts.parses.set(key, parsed);
     }
     return parsed;
+}
+
+function isNonPosixScript(script) {
+    if (script.kind === 'package') return false;
+    if (/^(?:pwsh|powershell|cmd|call)\b/i.test(script.label ?? '')) return true;
+    return (script.paths ?? []).some((path) => /\.(?:ps1|bat|cmd)$/i.test(path));
 }
 
 // Each script the line runs, under the name the line gives it, and then the scripts that one
@@ -1137,9 +1162,10 @@ function* scriptsRun(commands, scripts, depth = 0, visited = new Map()) {
         const key = scriptCycleKey(script);
         if ((visited.get(key) ?? Infinity) <= depth) continue;
         visited.set(key, depth);
+        const scriptPosix = !isNonPosixScript(script);
         for (const text of scriptTexts(script, scripts)) {
-            const parsed = parseScript(text, script.cwd, scripts);
-            yield { label: script.label, text, cwd: script.cwd, parsed };
+            const parsed = parseScript(text, script.cwd, scripts, scriptPosix);
+            yield { label: script.label, text, cwd: script.cwd, posix: scriptPosix, parsed };
             if (depth >= SCRIPT_MAX_DEPTH) {
                 if (parsed.commands.some((inner) => (
                     inner.verb === 'script'
@@ -1234,10 +1260,33 @@ function adminRefusal(admin, inScript) {
     return `aimhooman init --profile ${admin.profile} would change this repository's profile from ${current}; ask the user to run it.`;
 }
 
+const SHELL_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(?:ash|bash|dash|ksh|mksh|sh|zsh)\b/;
+
+function peekNonShellExecutable(full) {
+    const buf = Buffer.alloc(512);
+    let fd = null;
+    try {
+        fd = openSync(full, 'r');
+        const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead);
+        if (head.includes(0)) return true;
+        const header = head.toString('utf8');
+        if (header.startsWith('#!') && !SHELL_SHEBANG.test(header)) return true;
+        return false;
+    } catch {
+        return null;
+    } finally {
+        if (fd !== null) {
+            try { closeSync(fd); } catch { /* ignore */ }
+        }
+    }
+}
+
 function scriptTexts(script, scripts) {
-    const markUnread = () => {
+    const markUnread = (full = null) => {
         scripts.unreadScript = true;
         scripts.unverifiedCwds.push(script.cwd);
+        if (full) scripts.unverifiedCwds.push(dirname(full));
         return null;
     };
     const readFile = (full) => {
@@ -1247,19 +1296,27 @@ function scriptTexts(script, scripts) {
             // A named pipe or a device is no script to read: it would block or never end.
             info = statSync(full);
         } catch (error) {
-            return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : markUnread();
+            return error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? null : markUnread(full);
         }
-        if (!info.isFile() || info.size > SCRIPT_BYTES) return markUnread();
+        if (!info.isFile()) return markUnread(full);
+        // A directly executed binary (node, compiled CLI) or non-shell script (python/ruby)
+        // is not shell text regardless of size; skip it before enforcing SCRIPT_BYTES.
+        if (script.shebang) {
+            const nonShell = peekNonShellExecutable(full);
+            if (nonShell === true) return null;
+            if (nonShell === null) return markUnread(full);
+        }
+        if (info.size > SCRIPT_BYTES) return markUnread(full);
         const key = `${full}\0${info.size}\0${info.mtimeMs}`;
         if (scripts.files.has(key)) return scripts.files.get(key);
-        if (scripts.bytes + info.size > SCRIPT_BUDGET) return markUnread();
+        if (scripts.bytes + info.size > SCRIPT_BUDGET) return markUnread(full);
         try {
             const text = readFileSync(full, 'utf8');
             scripts.bytes += info.size;
             scripts.files.set(key, text);
             return text;
         } catch {
-            return markUnread();
+            return markUnread(full);
         }
     };
     // A leading ~ is the shell's to expand, or a directory of that name where it was quoted.
@@ -1284,7 +1341,7 @@ function scriptTexts(script, scripts) {
     }
     // A file run by its path is shell text when its #! names a shell or it has none.
     const texts = [...inline, ...script.paths.map(read).filter((text) => text !== null && (!script.shebang || !text.startsWith('#!')
-        || /^#!\s*(?:\S*\/)?(?:env\s+(?:-\S+\s+)*)?(?:ash|bash|dash|ksh|mksh|sh|zsh)\b/.test(text)))];
+        || SHELL_SHEBANG.test(text)))];
     return script.label === 'make' || script.label === 'gmake' ? texts.map(makefileText) : texts;
 }
 
@@ -1406,6 +1463,7 @@ function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) 
     // channel raises prefixRisk but never the hooks half, so a hooks-removing
     // prefix reached through an alias reads as an ordinary build step.
     let aliasHooksRisk = false;
+    let aliasHooksRenewed = false;
     for (const candidate of parsed.commands) {
         let resolved = candidate;
         let harvested = null;
@@ -1428,12 +1486,12 @@ function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) 
         }
         if (!resolved) continue;
         const commitLike = resolved.verb === 'commit' || resolved.verb === 'unknown';
-        const effective = commitLike ? {
+        const effective = isProtectedMutation(resolved) ? {
             ...resolved,
             policyTransitionRisk: Boolean(
                 resolved.policyTransitionRisk || aliasPolicyTransitionRisk
             ),
-            futureIndex: Boolean(resolved.futureIndex || aliasIndexMutationRisk),
+            ...(commitLike ? { futureIndex: Boolean(resolved.futureIndex || aliasIndexMutationRisk) } : {}),
             prefixRisk: Boolean(resolved.prefixRisk || aliasPrefixRisk),
         } : resolved;
         commands.push(effective);
@@ -1451,6 +1509,7 @@ function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) 
             || effective.indexMutationRisk
             || gitIndexMutationRisk(effective.verb, effective.args);
         aliasPrefixRisk ||= effective.verb === 'unknown' || effective.prefixMutationRisk;
+        aliasHooksRenewed ||= effective.verb === 'init' || harvested?.verb === 'init';
         const configSource = effective.verb === 'config' && effective.prefixMutationRisk
             ? effective
             : harvested?.verb === 'config' && harvested.prefixMutationRisk
@@ -1489,7 +1548,8 @@ function resolveGitAliases(parsed, { resolvePrefixed = false, depth = 0 } = {}) 
         commit: commitCommands.length > 0,
         noVerify,
         bypassHooks,
-        prefixHooksRisk: Boolean(parsed.prefixHooksRisk || parsed.hooksRenewed || aliasHooksRisk),
+        prefixHooksRisk: Boolean(parsed.prefixHooksRisk || parsed.hooksRenewed || aliasHooksRisk || aliasHooksRenewed),
+        hooksRenewed: Boolean(parsed.hooksRenewed || aliasHooksRenewed),
         addPaths: [...parsed.addPaths, ...aliasAddPaths],
         commands,
         environmentRisk: unique(commitCommands.flatMap((candidate) => candidate.environmentRisk || [])),
@@ -1778,8 +1838,11 @@ function readStdin(maxBytes = 32 * 1024 * 1024, timeoutMs = Infinity) {
         process.stdin.on('end', onEnd);
         process.stdin.on('close', onClose);
         process.stdin.on('error', fail);
-        if (Number.isFinite(timeoutMs)) {
-            timer = setTimeout(() => fail(new Error('timed out reading hook payload')), Math.max(1, Math.floor(timeoutMs)));
+        if (!settled && Number.isFinite(timeoutMs)) {
+            timer = setTimeout(
+                () => fail(new Error('timed out reading hook payload')),
+                Math.min(Math.max(1, Math.floor(timeoutMs)), 2 ** 31 - 1),
+            );
         }
     });
 }
