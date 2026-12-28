@@ -150,3 +150,39 @@ test('src/shell modules never import shell-parse and src/ has zero circular depe
 
     for (const file of files) visit(file);
 });
+
+test('parseGit handles null input, cutWhere imports, prefixHooksRisk merging, and bounded recursion', () => {
+    assert.equal(parseGit(null).classification, 'none');
+    assert.equal(parseGit(undefined).classification, 'none');
+
+    // Positional parameter spreading with spaces exercises cutWhere without ReferenceError.
+    const cfg = parseGit('set -- "user.name" "Jane Doe"; git config $1');
+    assert.equal(cfg.commands.some((c) => c.verb === 'aimhooman-hooks'), false);
+
+    // Nested hook-touching commands preserve prefixHooksRisk through mergeGitRun.
+    const nestedHooks = parseGit("eval 'rm -rf .git/hooks'");
+    assert.equal(nestedHooks.prefixHooksRisk, true);
+
+    // MAX_PARSE_DEPTH sets unreadCode: true.
+    const deep = parseGit(nestedBashCommand(20, 'echo hi'));
+    assert.equal(deep.unreadable, true);
+    assert.equal(deep.unreadCode, true);
+
+    // Nested cmd /c payloads stay linear instead of branching exponentially.
+    let nestedCmd = 'git status';
+    for (let i = 0; i < 12; i += 1) nestedCmd = `cmd /c "${nestedCmd.replaceAll('"', '\\"')}"`;
+    const t0 = performance.now();
+    parseGit(nestedCmd, process.cwd(), { posix: false });
+    assert.ok(performance.now() - t0 < 500, 'nested cmd /c should stay linear');
+
+    // Assignment-unit scanning stays linear on repeated '=' chains without terminators.
+    const redosStart = performance.now();
+    parseGit(`${'a='.repeat(40)}x; echo $a`);
+    assert.ok(performance.now() - redosStart < 200, 'assignment-unit scan should stay linear');
+
+    // Deeply nested $(...) in aimhooman name checks do not overflow the stack, and Windows shims match.
+    const deepAim = `${'$('.repeat(30)}aimhooman${')'.repeat(30)} uninstall`;
+    assert.doesNotThrow(() => parseGit(deepAim));
+    const winShim = parseGit('aimhooman.cmd uninstall', process.cwd(), { posix: false });
+    assert.equal(winShim.commands.some((c) => c.verb === 'aimhooman' && c.subcommand === 'uninstall'), true);
+});

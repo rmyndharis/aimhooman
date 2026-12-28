@@ -2751,3 +2751,61 @@ test('non-POSIX dynamic invocations, PowerShell -EncodedCommand, and script laun
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('non-POSIX continuations, groupings, env setters, PowerShell flags, copy targets, and config repair checks fail closed', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-nonposix-edges-');
+    try {
+        writeFileSync(join(dir, 'safe.ps1'), 'Write-Output "ok"\n');
+        const denied = [
+            ['powershell', 'g`it push --no-`verify origin main'],
+            ['powershell', '&{git push --no-verify origin main}'],
+            ['powershell', 'git push --no-`\nverify origin main'],
+            ['cmd', 'git push --no-^\nverify origin main'],
+            ['powershell', 'pwsh -WorkingDirectory -f -c "git push --no-verify origin main"'],
+            ['powershell', 'echo "git push --no-verify" | pwsh -c -'],
+            ['powershell', 'echo "git push --no-verify" | pwsh -NoProfile -ep Bypass'],
+            ['cmd', 'cmd < evil.bat'],
+            ['cmd', 'echo "git push --no-verify" | cmd /k'],
+            ['powershell', 'Set-Alias g git; g push --no-verify'],
+            ['powershell', '$env:GIT_DIR="/tmp/evil"; git commit -m x'],
+            ['cmd', 'set GIT_CONFIG_PARAMETERS=core.hooksPath=/dev/null & git commit -m x'],
+            ['fish', 'set -x PATH /tmp/evil; git commit -m x'],
+            ['powershell', 'Copy-Item config .git'],
+            ['cmd', 'copy config .git'],
+            ['powershell', 'Start-Process pwsh -ArgumentList "-c", "git push --no-verify"'],
+            ['bash', 'cmd /c "git push origin main"'],
+            ['bash', 'XDG_CONFIG_HOME=/tmp/xdg git status'],
+            ['powershell', 'aimhooman.cmd uninstall'],
+            ['bash', 'echo $(GIT_CONFIG_PARAMETERS="alias.zz=!git push --no-verify" git zz)'],
+        ];
+        for (const [tool, command] of denied) {
+            const res = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+            assert.equal(res?.permissionDecision, 'deny', `${tool}: ${command}`);
+        }
+
+        // pwsh -File:safe.ps1 is recognized as a file script rather than stdin execution.
+        assert.equal(
+            await invokePreToolUse(dir, { tool_name: 'powershell', tool_input: { command: 'pwsh -File:safe.ps1' } }),
+            null,
+            'pwsh -File:safe.ps1 must stay allowed on clean',
+        );
+
+        // When core.pager is risky, git config --list is NOT exempted as a repair,
+        // while git config --unset and git -C <dir> config --unset stay allowed.
+        execFileSync('git', ['config', 'core.pager', 'git commit -qm x --no-verify'], { cwd: dir });
+        const listRes = await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: 'git config --list' } });
+        assert.equal(listRes?.permissionDecision, 'deny', 'git config --list must not bypass configuredGitRisk');
+        assert.equal(
+            await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: 'git config --unset core.pager' } }),
+            null,
+            'git config --unset stays allowed as repair',
+        );
+        assert.equal(
+            await invokePreToolUse(dir, { tool_name: 'Bash', tool_input: { command: `git -C ${shellPath(dir)} config --unset core.pager` } }),
+            null,
+            'git -C dir config --unset stays allowed as repair',
+        );
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

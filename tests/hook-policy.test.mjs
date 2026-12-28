@@ -2362,3 +2362,68 @@ test('non-add index-modifying commands and expanded writers guard .aimhooman.jso
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('literal pathspecs, read-tree, apply filter order, patch mode, chmod, and nested rm protect .aimhooman.json', () => {
+    const dir = policyRepo('committed');
+    try {
+        const oid = execFileSync('git', ['rev-parse', 'HEAD:.aimhooman.json'], { cwd: dir, encoding: 'utf8' }).trim();
+        const refused = [
+            'git read-tree HEAD',
+            'git read-tree --reset -u HEAD',
+            'git apply --intent-to-add patch.diff',
+            'git apply -N patch.diff',
+            'git apply --cached --include=.aimhooman.json --exclude=.aimhooman.json patch.diff',
+            'patch -p1 < evil.patch && git add -A',
+            'git restore --source=HEAD~1 .aimhooman.json && git add -A',
+            'git checkout -p HEAD~1',
+            'git reset -p HEAD~1',
+            'git restore --staged --source=HEAD~1 -p',
+            'git checkout - -- .aimhooman.json',
+            'git reset - -- .aimhooman.json',
+            'git add --chmod=+x .aimhooman.json',
+            'echo $(git rm .aimhooman.json)',
+            "git mv .aimhooman.json ':!.aimhooman.json'",
+            "git update-index --force-remove .aimhooman.json ':!.aimhooman.json'",
+            `node -e "require('fs').promises.cp('a', '.aimhooman.json')" && git add -A`,
+            `node -e "require('fs').symlink('a', '.aimhooman.json', () => {})" && git add -A`,
+            `python3 -c "import os; os.symlink('a', '.aimhooman.json')" && git add -A`,
+        ];
+        for (const command of refused) {
+            assert.match(policyRule(dir, command) ?? '', /\.aimhooman\.json/, `refuse: ${command}`);
+        }
+
+        // Dirty policy file: literal pathspecs disable :! exclusions, and expansion/brace traversal inside src/ is blocked.
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+        for (const command of [
+            "git --literal-pathspecs add . ':!.aimhooman.json'",
+            "GIT_LITERAL_PATHSPECS=1 git add . ':!.aimhooman.json'",
+            'git add "src/$X"',
+            'git add "src/{../.aimhooman.json,a.js}"',
+        ]) {
+            assert.match(policyRule(dir, command) ?? '', /\.aimhooman\.json/, `dirty refuse: ${command}`);
+        }
+        assert.equal(policyRule(dir, 'git add "src/{a,b}.js"'), null, 'non-traversing brace inside src/ stays allowed');
+
+        // Non-POSIX backtick escapes and Windows backslash --cacheinfo targets are refused.
+        assert.match(policyRule(dir, 'git add --a`ll', { posix: false }) ?? '', /\.aimhooman\.json/);
+        assert.match(
+            policyRule(dir, `git update-index --cacheinfo 100644,${oid},sub\\..\\.aimhooman.json`, { posix: false }) ?? '',
+            /\.aimhooman\.json/,
+        );
+
+        // Benign forms stay allowed and malformed mv destinations never throw TypeError.
+        execFileSync('git', ['checkout', '--', '.aimhooman.json'], { cwd: dir });
+        for (const command of [
+            'git read-tree -n HEAD',
+            'git read-tree --dry-run HEAD',
+            'git read-tree --index-output=tmp.idx HEAD',
+            'git apply --cached --exclude=.aimhooman.json --include=.aimhooman.json patch.diff',
+            'git add --chmod=+x README.md',
+            "git mv README.md ':(bogus)'",
+        ]) {
+            assert.equal(policyRule(dir, command), null, `allow: ${command}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});

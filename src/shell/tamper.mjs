@@ -79,13 +79,33 @@ function expandedDirectory(cwd, path, said, ctx = null) {
     return cwd;
 }
 
-export function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecutionUncertain, unitInSubshell, said, ctx = null) {
-    const directoryTokens = directoryCommandTokens(tokens);
+export function applyDirectoryChange(state, tokens, unwrapped, operator, directoryExecutionUncertain, unitInSubshell, said, ctx = null, posix = true) {
+    const directoryTokens = directoryCommandTokens(tokens, posix);
     directoryExecutionUncertain ||= unwrapped.inProgram;
-    if (String(directoryTokens[0]).replace(/^[({]+/, '') === 'cd') {
+    const rawHead = unescapeNonPosix(String(directoryTokens[0] ?? ''), posix).replace(/^[({]+/, '');
+    const head = posix ? rawHead : rawHead.toLowerCase();
+    const isCd = head === 'cd' || (!posix && (head === 'chdir' || head === 'set-location' || head === 'sl'));
+    if (isCd) {
         // An option can lead elsewhere behind a link; what runs next still runs in that directory.
-        const words = directoryTokens.slice(1);
-        const args = words.slice(Math.max(0, words.findIndex((word) => !/^-[LPeqs@]+$/.test(word))));
+        const rawWords = directoryTokens.slice(1).map((word) => unescapeNonPosix(word, posix));
+        let words = rawWords;
+        if (!posix) {
+            const cleaned = [];
+            for (let idx = 0; idx < rawWords.length; idx += 1) {
+                const word = rawWords[idx];
+                if (/^\/d$/i.test(word)) continue;
+                const psPath = /^-(?:p|pa|pat|path|li|lit|lite|liter|litera|literal|literalp|literalpa|literalpat|literalpath)(?::(.*))?$/i.exec(word);
+                if (psPath) {
+                    if (psPath[1] !== undefined) cleaned.push(psPath[1]);
+                    else if (rawWords[idx + 1] !== undefined) cleaned.push(rawWords[++idx]);
+                    continue;
+                }
+                cleaned.push(word);
+            }
+            words = cleaned;
+        }
+        const firstNonOpt = words.findIndex((word) => !/^-[LPeqs@]+$/.test(word));
+        const args = firstNonOpt < 0 ? [] : words.slice(firstNonOpt);
         const hasEndOfOptions = args[0] === '--';
         const positionals = hasEndOfOptions ? args.slice(1) : args;
         const path = positionals[0];
@@ -121,11 +141,16 @@ export function applyDirectoryChange(state, tokens, unwrapped, operator, directo
         }
         return true;
     }
-    if ((unitInSubshell || unwrapped.targetUncertain)
-        && ['pushd', 'popd'].includes(shellExecutable(directoryTokens[0]))) {
+    const dirExec = shellExecutable(unescapeNonPosix(directoryTokens[0] ?? '', posix));
+    const isPushd = dirExec === 'pushd' || (!posix && dirExec === 'push-location');
+    const isPopd = dirExec === 'popd' || (!posix && dirExec === 'pop-location');
+    if ((unitInSubshell || unwrapped.targetUncertain) && (isPushd || isPopd)) {
         state.targetUncertain = true;
-        if (shellExecutable(directoryTokens[0]) === 'pushd'
-            && directoryTokens.slice(1).some((arg) => !arg.startsWith('-') && shellPathHasExpansion(arg))) {
+        if (isPushd
+            && directoryTokens.slice(1).some((arg) => {
+                const clean = unescapeNonPosix(arg, posix);
+                return !clean.startsWith('-') && shellPathHasExpansion(clean);
+            })) {
             state.expandedCwd = true;
         }
         return true;
@@ -137,6 +162,7 @@ export function applyDirectoryChange(state, tokens, unwrapped, operator, directo
         operator,
         said,
         ctx,
+        posix,
     );
     if (stackChange) {
         state.cwd = stackChange.cwd;
@@ -152,11 +178,30 @@ export function applyDirectoryChange(state, tokens, unwrapped, operator, directo
     return false;
 }
 
-function updateDirectoryStack(tokens, cwd, stack, followingOperator, said, ctx = null) {
-    const command = directoryCommandTokens(tokens);
-    const executable = shellExecutable(command[0]);
+function updateDirectoryStack(tokens, cwd, stack, followingOperator, said, ctx = null, posix = true) {
+    const command = directoryCommandTokens(tokens, posix);
+    const rawExec = shellExecutable(unescapeNonPosix(command[0] ?? '', posix));
+    const executable = !posix && rawExec === 'push-location'
+        ? 'pushd'
+        : !posix && rawExec === 'pop-location'
+            ? 'popd'
+            : rawExec;
     if (executable !== 'pushd' && executable !== 'popd') return null;
-    const args = command.slice(1);
+    const rawArgs = command.slice(1).map((arg) => unescapeNonPosix(arg, posix));
+    let args = rawArgs;
+    if (!posix && executable === 'pushd') {
+        args = [];
+        for (let idx = 0; idx < rawArgs.length; idx += 1) {
+            const word = rawArgs[idx];
+            const psPath = /^-(?:p|pa|pat|path|li|lit|lite|liter|litera|literal|literalp|literalpa|literalpat|literalpath)(?::(.*))?$/i.exec(word);
+            if (psPath) {
+                if (psPath[1] !== undefined) args.push(psPath[1]);
+                else if (rawArgs[idx + 1] !== undefined) args.push(rawArgs[++idx]);
+                continue;
+            }
+            args.push(word);
+        }
+    }
     const conditionalOnSuccess = followingOperator === '&&' || followingOperator === null;
     // The words of an unquoted $( ) are all of them one path: pushd $(git rev-parse --git-dir).
     const operand = args.findIndex((arg) => !arg.startsWith('-'));
@@ -195,12 +240,12 @@ function updateDirectoryStack(tokens, cwd, stack, followingOperator, said, ctx =
     return { cwd: stack.pop(), uncertain: !conditionalOnSuccess, pathDialectUncertain: false };
 }
 
-function directoryCommandTokens(tokens) {
+function directoryCommandTokens(tokens, posix = true) {
     let command = tokens;
-    let executable = shellExecutable(command[0]);
+    let executable = shellExecutable(unescapeNonPosix(command[0] ?? '', posix));
     while (executable === '-' || executable === 'nocorrect' || executable === 'noglob') {
         command = command.slice(1);
-        executable = shellExecutable(command[0]);
+        executable = shellExecutable(unescapeNonPosix(command[0] ?? '', posix));
     }
     if (executable === 'builtin') {
         command = command.slice(1);
@@ -297,15 +342,16 @@ export function writesProtectedPath(tokens, source, cwd = '', isPosix = true, ct
         ...sedWriteTargets(tokens),
     ];
     if (namesHooksPath(cwd, ctx) && (!reader || targets.some((target) => /[$`]/.test(target)))) return true;
-    const targetDirCopy = COPY_TARGET_DIR_COMMANDS.has(executable);
-    const hasTargetDirFlag = targetDirCopy || executable === 'mv';
+    const targetDirCopy = COPY_TARGET_DIR_COMMANDS.has(executable)
+        || (!isPosix && ['copy', 'copy-item', 'cpi', 'xcopy'].includes(executable));
+    const hasTargetDirFlag = COPY_TARGET_DIR_COMMANDS.has(executable) || executable === 'mv';
     const copyValueOptions = executable === 'install'
         ? INSTALL_VALUE_OPTIONS
         : executable === 'cp'
             ? COPY_VALUE_OPTIONS
             : LN_VALUE_OPTIONS;
     const copyValueShortChars = executable === 'install' ? 'Smog' : 'S';
-    const psCopyCommand = !isPosix && (executable === 'cp' || executable === 'copy');
+    const psCopyCommand = !isPosix && ['cp', 'copy', 'copy-item', 'cpi'].includes(executable);
     const written = [];
     const psSources = [];
     const optionValues = [];
@@ -324,11 +370,11 @@ export function writesProtectedPath(tokens, source, cwd = '', isPosix = true, ct
                 written.push(word);
                 continue;
             }
-            if (word === '--') {
+            if (cleanWord === '--') {
                 afterDoubleDash = true;
                 continue;
             }
-            if (targetDirCopy && written.length >= 2 && word.startsWith('-')) {
+            if (targetDirCopy && written.length >= 2 && cleanWord.startsWith('-')) {
                 sawTrailingOption = true;
             }
             const psDest = psCopyCommand ? PS_DEST_FLAG.exec(cleanWord) : null;
@@ -339,7 +385,7 @@ export function writesProtectedPath(tokens, source, cwd = '', isPosix = true, ct
             const attached = !targetDirCopy && cleanWord.startsWith('-') && !cleanWord.startsWith('--')
                 ? /^(-[A-Za-z][A-Za-z0-9_-]*)[:=](.+)$/.exec(cleanWord)
                 : null;
-            if (isPatternOption(word)) {
+            if (isPatternOption(cleanWord)) {
                 i += 1;
             } else if (psDest) {
                 if (psDest[1] !== undefined) targetDirs.push(psDest[1]);
@@ -353,20 +399,20 @@ export function writesProtectedPath(tokens, source, cwd = '', isPosix = true, ct
                 continue;
             } else if (attached) {
                 if (!isPatternOption(attached[1])) optionValues.push(attached[2]);
-            } else if (hasTargetDirFlag && (word === '-t' || isTargetDirLong(word))
+            } else if (hasTargetDirFlag && (cleanWord === '-t' || isTargetDirLong(cleanWord))
                 && typeof tokens[i + 1] === 'string') {
                 targetDirs.push(tokens[++i]);
-            } else if (hasTargetDirFlag && copyValueOptions.has(word) && typeof tokens[i + 1] === 'string') {
+            } else if (hasTargetDirFlag && copyValueOptions.has(cleanWord) && typeof tokens[i + 1] === 'string') {
                 i += 1;
-            } else if (word.startsWith('--') && word.includes('=')) {
-                const eq = word.indexOf('=');
-                const flag = word.slice(0, eq);
-                const value = word.slice(eq + 1);
+            } else if (cleanWord.startsWith('--') && cleanWord.includes('=')) {
+                const eq = cleanWord.indexOf('=');
+                const flag = cleanWord.slice(0, eq);
+                const value = cleanWord.slice(eq + 1);
                 if (isPatternOption(flag)) continue;
                 if (hasTargetDirFlag && isTargetDirLong(flag)) targetDirs.push(value);
                 else optionValues.push(value);
-            } else if (hasTargetDirFlag && word.startsWith('-') && !word.startsWith('--') && word.length > 2) {
-                const chars = word.slice(1);
+            } else if (hasTargetDirFlag && cleanWord.startsWith('-') && !cleanWord.startsWith('--') && cleanWord.length > 2) {
+                const chars = cleanWord.slice(1);
                 for (let j = 0; j < chars.length; j += 1) {
                     const ch = chars[j];
                     if (ch === 't') {
@@ -379,9 +425,9 @@ export function writesProtectedPath(tokens, source, cwd = '', isPosix = true, ct
                         break;
                     }
                 }
-            } else if (!hasTargetDirFlag && word.startsWith('-') && !word.startsWith('--')) {
+            } else if (!hasTargetDirFlag && cleanWord.startsWith('-') && !cleanWord.startsWith('--')) {
                 for (const val of attachedShortPathValues(executable, cleanWord)) optionValues.push(val);
-            } else if (!word.startsWith('-')) {
+            } else if (!cleanWord.startsWith('-')) {
                 written.push(word);
                 if (!targetDirCopy) {
                     const keyValue = /^[A-Za-z_][A-Za-z0-9_-]*=(.+)$/.exec(cleanWord);
@@ -922,7 +968,8 @@ export const AIMHOOMAN_LAUNCHERS = new Set(['bun', 'bunx', 'deno', 'node', 'node
 export const DIRECTORY_OPTION = /^(?:--cwd|--dir|--directory|--prefix|-C)$/;
 export const LOOSENING_WORD = /^(?:allow|review|policy-review|uninstall|override|--profile(?:=.*)?)$/;
 
-export function aimhoomanInvocation(tokens, { adjacent = false } = {}) {
+export function aimhoomanInvocation(rawTokens, { adjacent = false, posix = true } = {}) {
+    const tokens = posix ? rawTokens : rawTokens.map((word) => unescapeNonPosix(word, false));
     let at = 0;
     if (!namesAimhooman(tokens[0])) {
         if (!AIMHOOMAN_LAUNCHERS.has(shellExecutable(tokens[0]))) return null;
@@ -953,10 +1000,10 @@ export function namesAimhoomanState(word, ctx = null) {
     return Boolean(below?.length) && matchesName(below[0], 'aimhooman', ctx);
 }
 
-export function gitConfigStateRisk(verbArgs, cwd = '', ctx = null) {
+export function gitConfigStateRisk(verbArgs, cwd = '', ctx = null, posix = true) {
     const inGit = insideGitDirectory(cwd);
     const gitBase = inGit ? String(cwd).replace(/\\/g, '/') : '';
-    return parseGitConfigArgs(verbArgs).fileTargets.some((target) => {
+    return parseGitConfigArgs(verbArgs, posix).fileTargets.some((target) => {
         if (namesAimhoomanState(target, ctx)) return true;
         const text = String(target || '');
         if (!inGit || !text || /[\r\n\t]|^\s|\s$/.test(text) || /^[/~\\$]/.test(text)) return false;
@@ -1073,7 +1120,7 @@ function namesHooksPath(word, ctx = null) {
 const HOOK_CONFIG_KEYS = ['core.hookspath', 'include.path', 'includeif.x.path', 'hook.x.command', 'hook.x.event', 'protocol.allow', 'protocol.ext.allow'];
 
 export function gitConfigHookRisk(verbArgs, tokens, source, cwd = '', isPosix = true, ctx = null) {
-    const parsed = parseGitConfigArgs(verbArgs);
+    const parsed = parseGitConfigArgs(verbArgs, isPosix);
     const { subcommand, positionals: configPositionals, fileTargets } = parsed;
     const isEdit = parsed.editFlag || subcommand === 'edit';
     const sectionOp = parsed.sectionOpFlag || subcommand === 'remove-section' || subcommand === 'rename-section';

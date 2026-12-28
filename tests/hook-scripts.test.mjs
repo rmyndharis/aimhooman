@@ -1503,8 +1503,63 @@ test('script recursion handles cycles, allows depth 4, and fails closed on stric
                     assert.equal(out, null, `${profile}: allows ${command}`);
                 }
             }
+
+            // Directly executed compiled binaries and non-shell scripts > SCRIPT_BYTES stay allowed on strict,
+            // while an oversized directly-executed shell script still fails closed on strict.
+            const largeBinary = Buffer.alloc(256 * 1024 + 64, 0x41);
+            largeBinary[0] = 0x7f;
+            largeBinary[1] = 0x45;
+            largeBinary[2] = 0x4c;
+            largeBinary[3] = 0x46;
+            largeBinary[4] = 0x00;
+            writeFileSync(join(dir, 'compiled-bin'), largeBinary, { mode: 0o755 });
+            writeFileSync(
+                join(dir, 'large-tool.py'),
+                `#!/usr/bin/env python3\n# ${'p'.repeat(256 * 1024 + 32)}\nprint("ok")\n`,
+                { mode: 0o755 },
+            );
+            assert.equal(await decide('./compiled-bin --version'), null, `${profile}: large compiled binary allowed`);
+            assert.equal(await decide('./large-tool.py'), null, `${profile}: large python script allowed`);
+            const directShell = await decide('./oversized.sh');
+            if (profile === 'strict') {
+                assert.equal(directShell?.permissionDecision, 'deny', 'strict denies oversized direct shell script');
+            } else {
+                assert.equal(directShell, null, `${profile}: allows oversized direct shell script`);
+            }
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
+    }
+});
+
+test('scripts that renew hooks or use non-POSIX escapes propagate risk into hook enforcement', async () => {
+    const dir = makeHookRepo('clean', 'aim-hook-script-propagate-');
+    try {
+        // package.json script running git init sets hooksRenewed so a trailing git push is refused.
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({
+            scripts: { test: 'git init' },
+        }));
+        const renewed = await invokePreToolUse(dir, {
+            tool_name: 'Bash',
+            tool_input: { command: 'npm test && git push origin main' },
+        });
+        assert.equal(renewed?.permissionDecision, 'deny', 'git init inside npm test must block trailing git push');
+
+        // Non-POSIX scripts are parsed with { posix: false } so backtick/caret escapes and policy writes are caught.
+        writeFileSync(join(dir, 'escaped.ps1'), 'git push --no-`verify origin main\n');
+        writeFileSync(join(dir, 'escaped.bat'), 'git push --no-^verify origin main\n');
+        writeFileSync(join(dir, 'policy.ps1'), "echo '{}' > .aimhooman.json\ngit add -A\n");
+        writeFileSync(join(dir, '.aimhooman.json'), '{"schema_version":1,"profile":"clean"}\n');
+
+        for (const [tool, command] of [
+            ['powershell', 'pwsh -File escaped.ps1'],
+            ['cmd', 'call escaped.bat'],
+            ['powershell', 'pwsh -File policy.ps1'],
+        ]) {
+            const out = await invokePreToolUse(dir, { tool_name: tool, tool_input: { command } });
+            assert.equal(out?.permissionDecision, 'deny', `${tool}: ${command}`);
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
     }
 });

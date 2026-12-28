@@ -5,7 +5,6 @@ import {
     CHDIR,
     DOUBLE,
     ESCAPED,
-    EXPANDS,
     INSIDE_COMPOUND,
     LOOP_WORDS,
     SHELL_CONTROL_PREFIXES,
@@ -66,7 +65,7 @@ function wordHasNoBlank(line, marks, from, step) {
     return true;
 }
 
-function cutWhere(ctx) {
+export function cutWhere(ctx) {
     if (ctx.cutOnLine) return ctx.cutOnLine;
     const line = ctx.outerLine;
     const marks = quoting(line, true, ctx.memo);
@@ -617,7 +616,7 @@ function separatorsIn(line) {
 }
 
 const ASSIGNED_VALUE = String.raw`(?:[^\s;&|()<>'"\`$\\]|'[^'\n]*'|"[^"$\`\\\n]*")*`;
-const ASSIGNMENT_UNIT = new RegExp(String.raw`\s*(?:export[^\S\n]+)?((?:[A-Za-z_]\w*=${ASSIGNED_VALUE}[^\S\n]*)+)(?:;|\n|&&)`, 'y');
+const ASSIGNMENT_UNIT = new RegExp(String.raw`\s*(?:export[^\S\n]+)?([A-Za-z_]\w*=${ASSIGNED_VALUE}(?:[^\S\n]+[A-Za-z_]\w*=${ASSIGNED_VALUE})*)[^\S\n]*(?:;|\n|&&)`, 'y');
 const ASSIGNED_NAME = new RegExp(String.raw`([A-Za-z_]\w*)=${ASSIGNED_VALUE}`, 'g');
 const NAME_SETTERS = /\b(?:declare|export|getopts|let|local|mapfile|printf|read|readarray|readonly|typeset|unset)\b/;
 
@@ -727,9 +726,61 @@ function spellFinds(text, cwd, ctx, depth = 0) {
     return spelled;
 }
 
+function joinNonPosixContinuations(text) {
+    if (!text.includes('\n') || (!text.includes('`') && !text.includes('^'))) return text;
+    let out = '';
+    let quote = '';
+    for (let i = 0; i < text.length; i += 1) {
+        const c = text[i];
+        if (quote === "'") {
+            out += c;
+            if (c === "'") quote = '';
+            continue;
+        }
+        if (c === '`') {
+            if (text[i + 1] === '`') {
+                out += '``';
+                i += 1;
+                continue;
+            }
+            let j = i + 1;
+            while (text[j] === ' ' || text[j] === '\t') j += 1;
+            if (text[j] === '\r' && text[j + 1] === '\n') {
+                i = j + 1;
+                continue;
+            }
+            if (text[j] === '\n') {
+                i = j;
+                continue;
+            }
+        } else if (!quote && c === '^') {
+            if (text[i + 1] === '^') {
+                out += '^^';
+                i += 1;
+                continue;
+            }
+            if (text[i + 1] === '\r' && text[i + 2] === '\n') {
+                i += 2;
+                continue;
+            }
+            if (text[i + 1] === '\n') {
+                i += 1;
+                continue;
+            }
+        }
+        if (!quote && (c === "'" || c === '"')) quote = c;
+        else if (quote === '"' && c === '"') quote = '';
+        out += c;
+    }
+    return out;
+}
+
 export function readableLine(command, posix, spelled, cwd = '', ctx = null) {
     command = command.replace(CHDIR, '$1cd -L');
-    if (!posix) return normalizeAnsiCQuotes(command, ctx?.memo).replace(/\)\s*do\s+/gi, '); ');
+    if (!posix) {
+        return normalizeAnsiCQuotes(joinNonPosixContinuations(command), ctx?.memo)
+            .replace(/\)\s*do\s+/gi, '); ');
+    }
     const defaulted = [];
     const memo = ctx?.memo;
     const line = separateGroups(

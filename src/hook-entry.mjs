@@ -110,12 +110,12 @@ function readStdin(maxBytes, timeoutMs, stdin = process.stdin) {
         stdin.on('end', onEnd);
         stdin.on('close', onClose);
         stdin.on('error', fail);
-        if (Number.isFinite(timeoutMs)) {
+        if (!settled && Number.isFinite(timeoutMs)) {
             timer = setTimeout(() => {
                 const error = new Error('timed out reading hook payload');
                 error.code = 'AIMHOOMAN_STDIN_TIMEOUT';
                 fail(error);
-            }, Math.max(1, Math.floor(timeoutMs)));
+            }, Math.min(Math.max(1, Math.floor(timeoutMs)), 2 ** 31 - 1));
         }
     });
 }
@@ -163,16 +163,20 @@ export async function runHookEntry(args, { since = performance.now(), stdin = pr
         return emitDeny(`aimhooman cannot inspect this tool call because ${inputError}; retry the command so the host sends a complete JSON payload.`);
     }
 
-    // Fast-path: non-shell tools need no shell parser or repository checks.
-    if (!classifyExecutor(toolName(input))) return 0;
+    try {
+        // Fast-path: non-shell tools need no shell parser or repository checks.
+        if (!classifyExecutor(toolName(input))) return 0;
 
-    // Legacy Copilot payloads omit AIMHOOMAN_HOOK_SECONDS and use toolName; tighten to 5s.
-    const [seconds, advice] = hostTime(input);
-    const deadline = since + seconds * 800;
-    if (Math.floor(deadline - performance.now()) < 1) {
-        return emitDeny(`aimhooman could not check this command (the check ran out of the ${seconds} seconds its host allows); ${advice}`);
+        // Legacy Copilot payloads omit AIMHOOMAN_HOOK_SECONDS and use toolName; tighten to 5s.
+        const [seconds, advice] = hostTime(input);
+        const deadline = since + seconds * 800;
+        if (Math.floor(deadline - performance.now()) < 1) {
+            return emitDeny(`aimhooman could not check this command (the check ran out of the ${seconds} seconds its host allows); ${advice}`);
+        }
+
+        const { runHook } = await import('./hook.mjs');
+        return await runHook(args, { since, rawStdin, input });
+    } catch (error) {
+        return emitDeny(`aimhooman could not check this command (${error?.message || String(error)}); run it in simpler steps.`);
     }
-
-    const { runHook } = await import('./hook.mjs');
-    return runHook(args, { since, rawStdin, input });
 }

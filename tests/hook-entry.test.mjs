@@ -271,6 +271,28 @@ test('shell tools route through src/hook.mjs and bin router validates hook event
         assert.equal(closedOut.status, 0);
         assert.equal(JSON.parse(closedOut.stdout).permissionDecision, 'deny');
         assert.ok(elapsed < 5000, `abrupt stdin close took ${elapsed.toFixed(0)}ms`);
+
+        // Non-stringifiable tool_name values fail closed with valid deny JSON instead of crashing.
+        const weird = await captureRunHookEntry(['pre-tool-use'], {
+            stdin: Readable.from(['{"tool_name":{"toString":null},"tool_input":{"command":"git commit --no-verify -m x"}}']),
+        });
+        assert.equal(weird.status, 0);
+        assert.equal(JSON.parse(weird.stdout).permissionDecision, 'deny');
+
+        // Huge AIMHOOMAN_HOOK_SECONDS values clamp timer delay instead of overflowing to 1ms timeout.
+        const prevSec = process.env.AIMHOOMAN_HOOK_SECONDS;
+        process.env.AIMHOOMAN_HOOK_SECONDS = '1000000000';
+        try {
+            const slow = new PassThrough();
+            const pending = captureRunHookEntry(['pre-tool-use'], { stdin: slow });
+            setTimeout(() => slow.end(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: 'README.md' } })), 30);
+            const clamped = await pending;
+            assert.equal(clamped.status, 0);
+            assert.equal(clamped.stdout, '');
+        } finally {
+            if (prevSec === undefined) delete process.env.AIMHOOMAN_HOOK_SECONDS;
+            else process.env.AIMHOOMAN_HOOK_SECONDS = prevSec;
+        }
     } finally {
         rmSync(strictRepoDir, { recursive: true, force: true });
         rmSync(cleanRepoDir, { recursive: true, force: true });

@@ -86,6 +86,7 @@ export function createLexMemo() {
 export function createParseContext(cmd = '', initialCwd = '') {
     return {
         parseDepth: 0,
+        parseCalls: 0,
         writtenInLine: new Map(),
         valuesAround: null,
         spelledAround: null,
@@ -188,12 +189,17 @@ export function resolveShellPath(cwd, path) {
     return resolve(cwd, path);
 }
 
-export function namesAimhooman(word) {
+function namesAimhoomanInner(word, depth) {
+    if (depth >= 16) return false;
     const text = String(word ?? '');
     // A substitution that prints where the program is stands for it: $(which aimhooman).
     const printed = /^(?:\$\(([^]*)\)|`([^`]*)`)$/.exec(text);
-    if (printed) return shellWords(printed[1] ?? printed[2]).some(namesAimhooman);
-    return /^aimhooman(?:@\S*)?(?:\.[cm]?js)?$/i.test(text.replace(/\\/g, '/').split('/').at(-1));
+    if (printed) return shellWords(printed[1] ?? printed[2]).some((part) => namesAimhoomanInner(part, depth + 1));
+    return /^aimhooman(?:@\S*)?(?:\.(?:[cm]?js|cmd|bat|ps1|exe))?$/i.test(text.replace(/\\/g, '/').split('/').at(-1));
+}
+
+export function namesAimhooman(word) {
+    return namesAimhoomanInner(word, 0);
 }
 
 // Whether what was kept for one text serves a string: one with the same characters. Each pass
@@ -1428,21 +1434,21 @@ export function commandWords(input, text, { posix = true, memo = null } = {}) {
     // How many ( of the unit an ) of a later one closes, or below zero how many ) it holds that
     // close one of an earlier unit.
     const unclosed = posix ? shellSubshellState(text, memo).delta : 0;
-    const read = withoutGrouping(input, unclosed);
+    const read = withoutGrouping(input, unclosed, posix);
     // The ) of a case pattern closes none.
     const patterns = posix ? read.keywords.filter((word) => /^[^(]*\)$/.test(word)).length : 0;
-    return patterns ? withoutGrouping(input, unclosed + patterns) : read;
+    return patterns ? withoutGrouping(input, unclosed + patterns, posix) : read;
 }
 
-function withoutGrouping(input, unclosed) {
+function withoutGrouping(input, unclosed, posix = true) {
     let { tokens, keywords } = unwrapShellControl(input);
     const open = { count: unclosed };
-    tokens = stripCommandGrouping(tokens, open);
+    tokens = stripCommandGrouping(tokens, open, posix);
     for (let round = 0; round < MAX_NESTING; round += 1) {
         const control = unwrapShellControl(tokens);
         if (!control.keywords.length) break;
         keywords = [...keywords, ...control.keywords];
-        tokens = stripCommandGrouping(control.tokens, open);
+        tokens = stripCommandGrouping(control.tokens, open, posix);
     }
     return { tokens, keywords };
 }
@@ -1466,7 +1472,7 @@ export function opensGroupLater(line, memo = null) {
 // each ) that closes one, here or in an earlier unit: the subcommand of aimhooman uninstall) is
 // uninstall. Behind a ( that a later unit closes, the ) of "$(cat x)" is the word's own. (( is
 // arithmetic and stays. A lone } or ) only closes a group an earlier unit opened.
-function stripCommandGrouping(tokens, open) {
+function stripCommandGrouping(tokens, open, posix = true) {
     // Positions, not slices: a line of nothing but ( made every slice copy the rest.
     let start = 0;
     let first = tokens[0];
@@ -1475,6 +1481,10 @@ function stripCommandGrouping(tokens, open) {
     while (start < tokens.length) {
         if (first === '{') {
             braces += 1;
+        } else if (!posix && first.startsWith('{')) {
+            braces += 1;
+            first = first.slice(1);
+            if (first) continue;
         } else if (first !== '}' && first !== ')') {
             if (!first.startsWith('(') || first.startsWith('((')) break;
             parens += 1;
@@ -1488,20 +1498,25 @@ function stripCommandGrouping(tokens, open) {
     const words = tokens.slice(start);
     if (words.length) words[0] = first;
     let end = words.length;
-    while (braces && end > 0 && words[end - 1] === '}') {
-        end -= 1;
-        braces -= 1;
-    }
     let tail;
-    while (parens > 0 && end > 0) {
+    while ((braces > 0 || parens > 0) && end > 0) {
         const last = tail ?? words[end - 1];
-        if (!last.endsWith(')')) break;
-        parens -= 1;
-        if (last === ')') {
+        if (braces > 0 && last === '}') {
             end -= 1;
+            braces -= 1;
             tail = undefined;
-        } else {
+        } else if (braces > 0 && !posix && last.endsWith('}')) {
+            braces -= 1;
             tail = last.slice(0, -1);
+        } else if (parens > 0 && last === ')') {
+            end -= 1;
+            parens -= 1;
+            tail = undefined;
+        } else if (parens > 0 && last.endsWith(')')) {
+            parens -= 1;
+            tail = last.slice(0, -1);
+        } else {
+            break;
         }
     }
     words.length = end;
@@ -1623,7 +1638,7 @@ export function redirectTargets(text, { escape = true, memo = null } = {}) {
 // word before it, and a leading &, the number or {name} that opens its word and the
 // word after it belong to it. A quoted operator is an argument, and so is <( or >( .
 export function withoutRedirections(text, escape = true, memo = null) {
-    if (!escape || !/[<>]/.test(text)) return text;
+    if (!/[<>]/.test(text)) return text;
     const store = memo ?? createLexMemo();
     let out = '';
     let quote = '';
@@ -1631,19 +1646,20 @@ export function withoutRedirections(text, escape = true, memo = null) {
     // can open &> is, each -1 when there is none.
     let digits = -1;
     let amp = -1;
+    let star = -1;
     let boundary = true;
-    const closing = arithmeticReader(text, (line, at, s) => closingArithmetic(line, at, 0, s), closingArithmetic, store);
+    const closing = escape ? arithmeticReader(text, (line, at, s) => closingArithmetic(line, at, 0, s), closingArithmetic, store) : null;
     for (let i = 0; i < text.length; i += 1) {
         const c = text[i];
         if (quote) {
             out += c;
             if (c === quote) quote = '';
-            else if (c === '\\' && quote === '"' && i + 1 < text.length) out += text[++i];
+            else if (escape && c === '\\' && quote === '"' && i + 1 < text.length) out += text[++i];
             continue;
         }
         if (c !== '<' && c !== '>') {
             // A < or > in arithmetic compares two numbers: $((1>2)), ((x < 3)).
-            const arithmetic = c === '$' && text[i + 1] === '(' && text[i + 2] === '('
+            const arithmetic = !escape ? 0 : c === '$' && text[i + 1] === '(' && text[i + 2] === '('
                 ? 3
                 : c === '(' && text[i + 1] === '(' && boundary ? 2 : 0;
             const arithmeticEnd = arithmetic ? closing(i + arithmetic) : -1;
@@ -1652,14 +1668,16 @@ export function withoutRedirections(text, escape = true, memo = null) {
                 i = arithmeticEnd;
                 digits = -1;
                 amp = -1;
+                star = -1;
                 boundary = false;
                 continue;
             }
-            if (c === '\\') {
+            if (escape && c === '\\') {
                 out += c;
                 if (i + 1 < text.length) out += text[++i];
                 digits = -1;
                 amp = -1;
+                star = -1;
                 boundary = false;
                 continue;
             }
@@ -1667,10 +1685,13 @@ export function withoutRedirections(text, escape = true, memo = null) {
             if (/[\s(]/.test(c)) {
                 boundary = true;
                 digits = -1;
+                star = -1;
             } else if (c >= '0' && c <= '9') {
                 if (boundary) digits = out.length;
                 boundary = false;
+                star = -1;
             } else {
+                star = !escape && boundary && c === '*' ? out.length : -1;
                 boundary = false;
                 digits = -1;
             }
@@ -1682,12 +1703,14 @@ export function withoutRedirections(text, escape = true, memo = null) {
             out += c;
             digits = -1;
             amp = -1;
+            star = -1;
             boundary = false;
             continue;
         }
         if (c === '>' && amp >= 0 && amp === out.length - 1) out = out.slice(0, -1);
+        else if (c === '>' && star >= 0 && star === out.length - 1) out = out.slice(0, -1);
         else if (digits >= 0) out = out.slice(0, digits);
-        else if (out.endsWith('}')) {
+        else if (escape && out.endsWith('}')) {
             const tail = out.slice(-66);
             const open = out.length - tail.length + tail.lastIndexOf('{');
             if (tail.includes('{') && /^\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(out.slice(open)) && (open === 0 || /[\s(]/.test(out[open - 1]))) {
@@ -1704,6 +1727,7 @@ export function withoutRedirections(text, escape = true, memo = null) {
         out += ' ';
         digits = -1;
         amp = -1;
+        star = -1;
         boundary = true;
     }
     return out;
@@ -1762,31 +1786,31 @@ export function shellSubshellState(value, memo = null) {
 // the command word of $(which git) push reaches the checks as $(which, then
 // git). A substitution runs as one word however many blanks it holds, and the
 // word is put back together before it is read.
-export function wholeCommandWord(tokens) {
+export function wholeCommandWord(tokens, posix = true) {
     let word = tokens[0] ?? '';
     let at = 1;
     const depth = { parens: 0, braces: 0, ticks: 0 };
-    let open = opensSubstitution(word, depth);
+    let open = opensSubstitution(word, depth, posix);
     while (at < tokens.length && open) {
         const more = ` ${tokens[at++]}`;
         word += more;
-        open = opensSubstitution(more, depth);
+        open = opensSubstitution(more, depth, posix);
     }
     return at > 1 ? [word, ...tokens.slice(at)] : tokens;
 }
 
 // Whether text holds a $(, a ${ or a backtick that nothing in it closes yet. depth carries
 // what the words before it left open, so a word put together from many is read once.
-function opensSubstitution(text, depth) {
+function opensSubstitution(text, depth, posix = true) {
     for (let i = 0; i < text.length; i += 1) {
-        if (text[i] === '`') depth.ticks += 1;
+        if (posix && text[i] === '`') depth.ticks += 1;
         else if (text[i] === '$' && text[i + 1] === '(') { depth.parens += 1; i += 1; }
         else if (text[i] === '$' && text[i + 1] === '{') { depth.braces += 1; i += 1; }
         else if (depth.parens > 0 && text[i] === '(') depth.parens += 1;
         else if (depth.parens > 0 && text[i] === ')') depth.parens -= 1;
         else if (depth.braces > 0 && text[i] === '}') depth.braces -= 1;
     }
-    return depth.parens > 0 || depth.braces > 0 || depth.ticks % 2 === 1;
+    return depth.parens > 0 || depth.braces > 0 || (posix && depth.ticks % 2 === 1);
 }
 
 // Passthrough prefixes exec the inner command verbatim: the same argv, the same
